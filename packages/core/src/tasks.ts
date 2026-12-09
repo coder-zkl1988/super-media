@@ -14,6 +14,17 @@ export interface ImageRequest {
   skillId?: string;
   /** 引用的资产。它们的设定会附在提示词后面。 */
   assetIds?: string[];
+  /** 有这一项就是改一张已有的图，而不是从头生成。 */
+  edit?: ImageEdit;
+}
+
+export interface ImageEdit {
+  /** 用的哪个图片工具；"reference" 表示画布上拿上游图片当参考。 */
+  tool: string;
+  /** 要改的图，/media/ 下的地址。 */
+  source: string;
+  /** 涂抹区域（透明的地方是要改的），/media/ 下的地址。 */
+  mask?: string;
 }
 
 export interface TaskOutput {
@@ -38,6 +49,9 @@ export interface Task {
   projectId?: string;
   /** 从哪段对话里发起的。 */
   chatId?: string;
+  /** 从哪张画布的哪个节点发起的。结果会显示在那个节点上。 */
+  canvasId?: string;
+  nodeId?: string;
   status: TaskStatus;
   createdAt: string;
   startedAt?: string;
@@ -54,6 +68,8 @@ export interface Task {
   /** 真正发给生成模型的提示词。 */
   finalPrompt?: string;
   rewriteNote?: string;
+  /** 需要如实告诉用户的事，比如“上游的参考图没有用上”。 */
+  notes?: string[];
   outputs: TaskOutput[];
   /** 失败时的说明，raw 是模型服务返回的原文。 */
   error?: { message: string; raw?: string };

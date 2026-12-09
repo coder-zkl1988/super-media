@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { DEFAULT_SETTINGS, type Asset, type ChatSession, type ModelRecord, type Project, type Provider, type Settings, type Task } from "@super-media/core";
+import { DEFAULT_SETTINGS, type Asset, type CanvasDoc, type ChatSession, type ModelRecord, type Project, type Provider, type Settings, type Task } from "@super-media/core";
 
 interface Data {
   providers: Provider[];
@@ -11,6 +11,7 @@ interface Data {
   projects: Project[];
   assets: Asset[];
   chats: ChatSession[];
+  canvases: CanvasDoc[];
   /** 资产编号用到几了。只增不减，删掉的编号不复用。 */
   assetSeq: number;
 }
@@ -41,6 +42,7 @@ export class Store {
       projects: loaded.projects ?? [],
       assets: loaded.assets ?? [],
       chats: loaded.chats ?? [],
+      canvases: loaded.canvases ?? [],
       assetSeq: loaded.assetSeq ?? 0,
     };
     // 至少要有一个项目，任务、资产、对话都挂在项目下面。

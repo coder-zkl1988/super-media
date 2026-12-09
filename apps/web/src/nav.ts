@@ -36,8 +36,8 @@ export const AREAS: Area[] = [
   {
     label: "画布",
     screens: [
-      { path: "/canvas", label: "节点画布", phase: 3, will: ["文本、图片、视频等节点连线成流程", "助手围绕选中的节点和它的上游工作", "分镜组整组执行"] },
-      { path: "/canvas/image-tools", label: "图片工具", phase: 3, will: ["重绘、擦除、扩图、高清、抠图", "多角度、打光、九宫格", "图层分离、矢量化、样机"] },
+      { path: "/canvas", label: "节点画布" },
+      { path: "/canvas/image-tools", label: "图片工具" },
       { path: "/canvas/director-3d", label: "3D 导演台", phase: 10, will: ["摆人偶、道具、灯光和机位", "录运镜，输出参考帧和深度图"] },
     ],
   },

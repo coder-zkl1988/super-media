@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
-import type { Asset, ChatSession, ModelRecord, Project, Provider, Settings, Task } from "@super-media/core";
+import type { Asset, CanvasDoc, ChatSession, ModelRecord, Project, Provider, Settings, Task } from "@super-media/core";
 
 export interface AppState {
   providers: Array<Provider & { keyHint: string }>;
@@ -11,7 +11,32 @@ export interface AppState {
   projects: Project[];
   assets: Asset[];
   chats: ChatSession[];
+  canvases: CanvasDoc[];
+  /** 正在整组执行的分镜组，形如 "画布编号:分组编号"。 */
+  canvasRuns: string[];
+  /** 现在可以撤销的画布。 */
+  canvasUndo: string[];
   assistantModelId: string | null;
+}
+
+export interface Uploaded {
+  url: string;
+  width: number;
+  height: number;
+  bytes: number;
+}
+
+/** 把一张图片存到本地服务的媒体目录里。 */
+export async function upload(file: Blob): Promise<Uploaded> {
+  let response: Response;
+  try {
+    response = await fetch("/api/uploads", { method: "POST", headers: { "Content-Type": file.type || "application/octet-stream" }, body: file });
+  } catch {
+    throw new CallError("连不上本地服务。确认它还在运行。");
+  }
+  const data = (await response.json().catch(() => null)) as (Uploaded & { error?: string }) | null;
+  if (!response.ok || !data) throw new CallError(data?.error ?? `上传失败（${response.status}）`);
+  return data;
 }
 
 /** 接口报错。raw 是模型服务返回的原文，有就原样展示。 */

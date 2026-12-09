@@ -1,11 +1,14 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, join, resolve } from "node:path";
 import {
   MODES_BY_CATEGORY,
   assembleSystemPrompt,
+  imageTool,
+  imageToolPrompt,
   mergeDiscovered,
+  readImageInfo,
   parseSkill,
   ASSET_KIND_LABEL,
   type Asset,
@@ -21,6 +24,7 @@ import { Store } from "./store";
 import { RequestError, TaskManager } from "./tasks";
 import { verifyChatModel } from "./verify";
 import { ChatManager } from "./agent";
+import { CanvasManager } from "./canvas";
 
 export interface AppOptions {
   dataDir: string;
@@ -33,12 +37,13 @@ type Handler = (ctx: { req: IncomingMessage; res: ServerResponse; params: Record
 
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
-export function createApp(options: AppOptions): { server: Server; store: Store; tasks: TaskManager; chats: ChatManager } {
+export function createApp(options: AppOptions): { server: Server; store: Store; tasks: TaskManager; chats: ChatManager; canvases: CanvasManager } {
   const store = new Store(options.dataDir);
   const { skills, problems } = loadSkills(options.skillsDir);
   for (const problem of problems) console.warn(`技能文件有问题，已跳过：${problem}`);
   const tasks = new TaskManager(store, () => skills);
-  const chats = new ChatManager(store, tasks, () => skills);
+  const canvases = new CanvasManager(store, tasks);
+  const chats = new ChatManager(store, tasks, () => skills, canvases);
   const routes: Array<{ method: string; pattern: RegExp; keys: string[]; handler: Handler }> = [];
 
   const on = (method: string, path: string, handler: Handler) => {
@@ -57,6 +62,11 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     projects: store.data.projects,
     assets: store.data.assets,
     chats: store.data.chats,
+    canvases: store.data.canvases,
+    /** 正在整组执行的分镜组，形如 "画布编号:分组编号"。 */
+    canvasRuns: canvases.runningGroups,
+    /** 哪些画布现在可以撤销。 */
+    canvasUndo: store.data.canvases.filter((c) => canvases.canUndo(c.id)).map((c) => c.id),
     /** 助手会用哪个对话模型。没有能调工具的就是 null。 */
     assistantModelId: chats.pickModel()?.id ?? null,
   });
@@ -266,8 +276,62 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
   });
 
   // ---- 创作对话 ----
-  on("POST", "/api/chats", ({ body }) => chats.create(text(asObject(body).projectId)));
-  on("POST", "/api/chats/:id/messages", ({ params, body }) => chats.send(params.id!, text(asObject(body).text)));
+  on("POST", "/api/chats", ({ body }) => chats.create(text(asObject(body).projectId), text(asObject(body).canvasId) || undefined));
+  on("POST", "/api/chats/:id/messages", ({ params, body }) => {
+    const input = asObject(body);
+    const selected = Array.isArray(input.selected) ? input.selected.filter((id): id is string => typeof id === "string").slice(0, 50) : [];
+    return chats.send(params.id!, text(input.text), selected);
+  });
+  on("POST", "/api/chats/:id/proposals/:item", ({ params, body }) => chats.decide(params.id!, params.item!, asObject(body).accept === true));
+
+  // ---- 画布 ----
+
+  on("POST", "/api/canvases", ({ body }) => canvases.create(text(asObject(body).projectId), text(asObject(body).title)));
+  on("PATCH", "/api/canvases/:id", ({ params, body }) => canvases.rename(params.id!, text(asObject(body).title)));
+  on("DELETE", "/api/canvases/:id", ({ params }) => {
+    canvases.remove(params.id!);
+    // 画布没了，它的助手对话也跟着删，不留一段连不上画布的对话。
+    for (const chat of store.data.chats.filter((c) => c.canvasId === params.id)) chats.remove(chat.id);
+    return { ok: true };
+  });
+  on("POST", "/api/canvases/:id/ops", ({ params, body }) => canvases.apply(params.id!, asObject(body).ops));
+  on("POST", "/api/canvases/:id/undo", ({ params }) => canvases.undo(params.id!));
+  on("POST", "/api/canvases/:id/nodes/:node/run", ({ params }) => canvases.runNode(params.id!, params.node!));
+  on("POST", "/api/canvases/:id/groups/:node/run", ({ params }) => canvases.runGroup(params.id!, params.node!));
+  on("POST", "/api/canvases/:id/groups/:node/stop", ({ params }) => (canvases.stopGroup(params.id!, params.node!), { ok: true }));
+
+  // ---- 图片工具 ----
+
+  on("POST", "/api/image-tools", ({ body }) => {
+    const input = asObject(body);
+    const tool = imageTool(text(input.tool));
+    if (!tool) throw new RequestError("没有这个图片工具。");
+    if (tool.how === "none") throw new RequestError(`“${tool.label}”现在做不了：${tool.missing}。`);
+    if (tool.how === "local") throw new RequestError(`“${tool.label}”在浏览器里直接完成，不需要调模型。`);
+    const source = text(input.source);
+    const mask = text(input.mask) || undefined;
+    if (tool.needsMask && !mask) throw new RequestError(`“${tool.label}”要先涂出要处理的地方。`);
+    const info = readImageInfo(readFileSync(tasks.mediaFile(source)));
+    if (!info) throw new RequestError("这个文件不是能识别的图片。");
+    let prompt: string;
+    try {
+      prompt = imageToolPrompt(tool, {
+        prompt: text(input.prompt),
+        preset: text(input.preset),
+        strength: typeof input.strength === "number" ? input.strength : undefined,
+        tone: input.tone === "warm" || input.tone === "cool" ? input.tone : "neutral",
+      });
+    } catch (error) {
+      throw new RequestError((error as Error).message);
+    }
+    // 九宫格和设定图是把多个画面排在一张方图上，其余的保持原图的比例。
+    const ratio = tool.id === "grid9" ? "1:1" : tool.id === "sheet" ? "3:2" : `${info.width}:${info.height}`;
+    const canvasId = text(input.canvasId) || undefined;
+    return tasks.createImage(
+      { prompt, ratio, count: typeof input.count === "number" ? input.count : 1, modelId: text(input.modelId) || "auto", rewrite: false, edit: { tool: tool.id, source, mask } },
+      { projectId: text(input.projectId) || undefined, canvasId, nodeId: canvasId ? text(input.nodeId) || undefined : undefined },
+    );
+  });
   on("POST", "/api/chats/:id/stop", ({ params }) => (chats.stop(params.id!), { ok: true }));
   on("DELETE", "/api/chats/:id", ({ params }) => (chats.remove(params.id!), { ok: true }));
 
@@ -303,6 +367,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     const path = url.pathname;
 
     if (path === "/api/events") return events(req, res);
+    if (path === "/api/uploads" && req.method === "POST") return upload(req, res);
     if (path.startsWith("/api/")) {
       for (const route of routes) {
         const match = route.method === req.method ? route.pattern.exec(path) : null;
@@ -329,6 +394,27 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     json(res, 404, { error: "页面还没构建。开发时请打开 Vite 的地址。" });
   }
 
+  /**
+   * 收一张图片（请求体就是文件本身），存进媒体目录。
+   * 用户上传的素材、浏览器里裁好或垫好边的图、涂抹出来的遮罩都走这里。
+   */
+  async function upload(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of req) {
+      size += (chunk as Buffer).length;
+      if (size > 40_000_000) return json(res, 400, { error: "图片太大了，最多 40MB。" });
+      chunks.push(chunk as Buffer);
+    }
+    const bytes = Buffer.concat(chunks);
+    // 不信请求头说的类型，看文件本身是不是图片。
+    const info = readImageInfo(bytes);
+    if (!info) return json(res, 400, { error: "这个文件不是能识别的图片。支持 PNG、JPEG、WebP。" });
+    const name = `up-${randomUUID()}.${info.format === "jpeg" ? "jpg" : info.format}`;
+    writeFileSync(join(store.mediaDir, name), bytes);
+    json(res, 200, { url: `/media/${name}`, width: info.width, height: info.height, bytes: bytes.length });
+  }
+
   function events(req: IncomingMessage, res: ServerResponse): void {
     res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
     res.write("retry: 2000\n\n");
@@ -341,7 +427,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     });
   }
 
-  return { server, store, tasks, chats };
+  return { server, store, tasks, chats, canvases };
 }
 
 function loadSkills(dir: string): { skills: Skill[]; problems: string[] } {

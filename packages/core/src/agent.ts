@@ -97,3 +97,48 @@ export function chatTaskText(projectName: string, autonomy: Autonomy, canSee: bo
     "一次生成失败时，把原因告诉用户并给出下一步选择，不要自己换模型反复重试。",
   ].join("\n");
 }
+
+/** 画布助手多出来的工具。 */
+export const CANVAS_TOOLS: ToolSpec[] = [
+  {
+    type: "function",
+    function: {
+      name: "canvas_get_state",
+      description: "读画布现在的样子：每个节点的编号、类型、标题、位置、内容摘要、生成状态，以及连线。系统提示里的概览是这一轮开始时的，改过画布之后要再读一次。",
+      parameters: obj({}),
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "canvas_apply",
+      description:
+        "改画布。把这次要做的所有改动写成一批操作一起交上来，不要一个操作调一次。用户没有设成“尽量自己做”时，这批改动会先给用户看，他同意了才执行；这时调用会立刻返回“等用户决定”，你就停下来等，不要重复提交。" +
+        "操作类型：add_node（type 为 text、image、note、group；文本和备忘用 text 填内容；图片用 prompt、ratio、count；可给 id、title、x、y，不给位置就自动排在右边）、" +
+        "update_node（id 加要改的字段）、move_nodes（items 里每项 id 加 x、y 或 dx、dy）、delete_nodes（ids）、connect（from 上游、to 下游）、disconnect（id，或 from 加 to）、" +
+        "group（ids、title，storyboard 为 true 就是按序号整组执行的分镜组）、ungroup（id）、set_group（ids、groupId，groupId 为 null 表示移出分组）。" +
+        "规则：只有文本和图片能当上游，只有图片节点能接上游；文本上游的内容会拼进下游图片的提示词，图片上游会当参考图。同一批里后面的操作可以引用前面新加节点的 id，所以要连线的新节点请自己起 id。" +
+        "run 里列出改完后要马上生成的图片节点编号，会花用户的钱。图片节点的 prompt 写用户想要的画面即可，生成时程序会再按目标模型改写。",
+      parameters: obj(
+        {
+          summary: { type: "string", description: "一句话告诉用户你打算怎么改、为什么" },
+          ops: { type: "array", items: { type: "object" } },
+          run: { type: "array", items: { type: "string" } },
+        },
+        ["summary", "ops"],
+      ),
+    },
+  },
+];
+
+/** 画布助手的任务说明，接在 chatTaskText 后面。 */
+export function canvasTaskText(overview: string, autonomy: Autonomy): string {
+  return [
+    "你现在是一张节点画布的助手。用户在画布上用节点和连线搭生成流程，你帮他看懂、修改和执行这张画布。",
+    "在这里，生成图片优先通过画布来做：用 canvas_apply 加图片节点、连上游，并把要生成的节点放进 run。这样结果会留在画布上，用户能接着用。只有用户明确说不要放到画布上时才用 generate_image。",
+    autonomy === "free" ? "用户让你尽量自己做，canvas_apply 会直接执行。" : "canvas_apply 交上去的改动会先给用户看，他同意了才执行，这一轮到你提交为止。所以调用 canvas_apply 的同一条回复里，先用一两句话说清楚你打算怎么改、为什么。",
+    "用户说“这个节点”“它”时，指的是概览里标着“用户正选中它”的节点。",
+    "画布现在的样子：",
+    overview,
+  ].join("\n");
+}

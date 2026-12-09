@@ -12,6 +12,9 @@ import { Assets } from "./pages/Assets";
 import { Projects } from "./pages/Projects";
 import { Agents } from "./pages/Agents";
 
+import { Canvas } from "./pages/Canvas";
+import { ImageTools } from "./pages/ImageTools";
+
 const BUILT: Record<string, ReactNode> = {
   "/": <QuickGenerate />,
   "/settings/models": <Models />,
@@ -19,6 +22,8 @@ const BUILT: Record<string, ReactNode> = {
   "/assets": <Assets />,
   "/assets/projects": <Projects />,
   "/settings/agents": <Agents />,
+  "/canvas": <Canvas />,
+  "/canvas/image-tools": <ImageTools />,
 };
 
 export function App() {

@@ -1,3 +1,4 @@
+import type { CanvasOp } from "./canvas";
 /** 项目、资产、对话：第 2 阶段的数据。 */
 
 export interface Project {
@@ -66,11 +67,25 @@ export interface ToolCall {
   arguments: string;
 }
 
+/** 助手想对画布做的一批改动。先给用户看，同意了才执行。 */
+export interface CanvasProposal {
+  /** 一句话说明为什么这样改。 */
+  summary: string;
+  /** 每个操作说成一句人话。 */
+  lines: string[];
+  ops: CanvasOp[];
+  /** 改完后要接着生成的图片节点。 */
+  run: string[];
+  status: "pending" | "applied" | "rejected" | "failed";
+  /** 这次改动之后各节点对应的任务，界面用来显示结果。 */
+  taskIds?: string[];
+}
+
 /** 对话里的一条。除了你和助手说的话，还有助手的计划、它调的工具、它看的图。 */
 export type ChatItem =
   | { id: string; at: string; role: "user"; text: string }
   | { id: string; at: string; role: "assistant"; text: string; toolCalls?: ToolCall[] }
-  | { id: string; at: string; role: "tool"; callId: string; name: string; args: Record<string, unknown>; result: string; taskId?: string; assetId?: string; plan?: PlanStep[] }
+  | { id: string; at: string; role: "tool"; callId: string; name: string; args: Record<string, unknown>; result: string; taskId?: string; assetId?: string; plan?: PlanStep[]; proposal?: CanvasProposal }
   | { id: string; at: string; role: "look"; taskId: string }
   | { id: string; at: string; role: "error"; text: string; raw?: string };
 
@@ -82,6 +97,10 @@ export interface ChatSession {
   items: ChatItem[];
   /** 助手正在干活。 */
   running: boolean;
+  /** 这段对话是哪张画布的助手。普通的创作对话没有。 */
+  canvasId?: string;
+  /** 用户发上一句话时在画布上选中的节点。 */
+  selected?: string[];
 }
 
 /** 解析助手交上来的计划，丢掉格式不对的步骤。 */
