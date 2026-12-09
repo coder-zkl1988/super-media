@@ -1,0 +1,99 @@
+import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
+import type { ModelRecord, Provider, Settings, Task } from "@super-media/core";
+
+export interface AppState {
+  providers: Array<Provider & { keyHint: string }>;
+  models: ModelRecord[];
+  settings: Settings;
+  tasks: Task[];
+  spent: number;
+  skills: Array<{ id: string; name: string; description: string; when: string }>;
+}
+
+/** 接口报错。raw 是模型服务返回的原文，有就原样展示。 */
+export class CallError extends Error {
+  constructor(
+    message: string,
+    readonly raw?: string,
+  ) {
+    super(message);
+  }
+}
+
+export async function call<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method,
+      headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch {
+    throw new CallError("连不上本地服务。确认它还在运行。");
+  }
+  const data = (await response.json().catch(() => null)) as { error?: string; raw?: string } | null;
+  if (!response.ok) throw new CallError(data?.error ?? `请求失败（${response.status}）`, data?.raw);
+  return data as T;
+}
+
+interface Ctx {
+  state: AppState | null;
+  /** 本地服务连不上时的说明。 */
+  offline: string | null;
+  refresh: () => Promise<void>;
+}
+
+const StateContext = createContext<Ctx>({ state: null, offline: null, refresh: async () => {} });
+
+/**
+ * 全局状态：启动时取一次，之后服务端每有变化就通过事件流通知，再重新取。
+ * 任务进度、模型验证结果都靠这个更新，页面不用各自轮询。
+ */
+export function StateProvider({ children }: { children: ReactNode }) {
+  const [state, setState] = useState<AppState | null>(null);
+  const [offline, setOffline] = useState<string | null>(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      setState(await call<AppState>("GET", "/api/state"));
+      setOffline(null);
+    } catch (error) {
+      setOffline(error instanceof Error ? error.message : "连不上本地服务。");
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+    const source = new EventSource("/api/events");
+    source.onmessage = () => void refresh();
+    source.onerror = () => setOffline("和本地服务的连接断了，正在重连。");
+    source.onopen = () => void refresh();
+    return () => source.close();
+  }, [refresh]);
+
+  return <StateContext.Provider value={{ state, offline, refresh }}>{children}</StateContext.Provider>;
+}
+
+export function useApp(): Ctx {
+  return useContext(StateContext);
+}
+
+/** 包一层异步操作：管 loading 和报错，页面里少写重复代码。 */
+export function useAction(): { busy: boolean; error: CallError | null; run: (fn: () => Promise<unknown>) => Promise<boolean>; clear: () => void } {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<CallError | null>(null);
+  const run = useCallback(async (fn: () => Promise<unknown>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await fn();
+      return true;
+    } catch (e) {
+      setError(e instanceof CallError ? e : new CallError(e instanceof Error ? e.message : "出错了"));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+  return { busy, error, run, clear: () => setError(null) };
+}
