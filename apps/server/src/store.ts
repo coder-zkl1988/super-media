@@ -1,0 +1,82 @@
+import { mkdirSync, readFileSync, renameSync, writeFileSync, chmodSync } from "node:fs";
+import { join } from "node:path";
+import { DEFAULT_SETTINGS, type ModelRecord, type Provider, type Settings, type Task } from "@super-media/core";
+
+interface Data {
+  providers: Provider[];
+  models: ModelRecord[];
+  settings: Settings;
+  tasks: Task[];
+}
+
+/**
+ * 本机数据。两个文件：
+ * - db.json：接口、模型记录、设置、任务。
+ * - secrets.json：每个接口的密钥，单独放，权限收紧到只有当前用户可读。
+ *
+ * 密钥只在调用模型时在服务端读出来，任何接口都不把它返回给浏览器。
+ */
+export class Store {
+  readonly dir: string;
+  readonly mediaDir: string;
+  data: Data;
+  private secrets: Record<string, string>;
+
+  constructor(dir: string) {
+    this.dir = dir;
+    this.mediaDir = join(dir, "media");
+    mkdirSync(this.mediaDir, { recursive: true });
+    const loaded = readJson<Partial<Data>>(join(dir, "db.json")) ?? {};
+    this.data = {
+      providers: loaded.providers ?? [],
+      models: loaded.models ?? [],
+      settings: { ...DEFAULT_SETTINGS, ...loaded.settings, preference: { ...DEFAULT_SETTINGS.preference, ...loaded.settings?.preference } },
+      tasks: loaded.tasks ?? [],
+    };
+    this.secrets = readJson<Record<string, string>>(join(dir, "secrets.json")) ?? {};
+  }
+
+  save(): void {
+    writeAtomic(join(this.dir, "db.json"), JSON.stringify(this.data, null, 2));
+  }
+
+  key(providerId: string): string | undefined {
+    return this.secrets[providerId];
+  }
+
+  setKey(providerId: string, key: string | null): void {
+    if (key === null) delete this.secrets[providerId];
+    else this.secrets[providerId] = key;
+    const file = join(this.dir, "secrets.json");
+    writeAtomic(file, JSON.stringify(this.secrets, null, 2));
+    try {
+      chmodSync(file, 0o600);
+    } catch {
+      // 有些文件系统不支持改权限（比如部分 Windows 盘），不影响使用。
+    }
+  }
+
+  /** 给界面看的密钥提示：只露最后四位。 */
+  keyHint(providerId: string): string {
+    const key = this.secrets[providerId];
+    if (!key) return "";
+    return key.length > 8 ? `…${key.slice(-4)}` : "已保存";
+  }
+}
+
+function readJson<T>(file: string): T | null {
+  try {
+    return JSON.parse(readFileSync(file, "utf8")) as T;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    // 文件在但读不出来：不要悄悄当成空的再覆盖掉，那会把用户的数据抹了。
+    throw new Error(`读不了 ${file}：${(error as Error).message}。请先处理这个文件再启动。`);
+  }
+}
+
+/** 先写临时文件再改名，写到一半断电也不会留下半个文件。 */
+function writeAtomic(file: string, content: string): void {
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, content, "utf8");
+  renameSync(tmp, file);
+}

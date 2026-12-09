@@ -1,0 +1,142 @@
+import type { ChatMessage } from "@super-media/core";
+
+/** 调用模型服务失败。raw 是对方返回的原文，界面会原样给用户看。 */
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number | null,
+    readonly raw?: string,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+export interface Endpoint {
+  baseUrl: string;
+  apiKey: string;
+}
+
+interface CallOptions {
+  method?: "GET" | "POST";
+  body?: unknown;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}
+
+async function call(endpoint: Endpoint, path: string, options: CallOptions): Promise<unknown> {
+  const url = endpoint.baseUrl.replace(/\/+$/, "") + path;
+  const timeout = AbortSignal.timeout(options.timeoutMs);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: options.method ?? "POST",
+      headers: { Authorization: `Bearer ${endpoint.apiKey}`, "Content-Type": "application/json" },
+      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      signal,
+    });
+  } catch (error) {
+    if (options.signal?.aborted) throw new ApiError("已取消", null);
+    if (timeout.aborted) throw new ApiError(`等了 ${Math.round(options.timeoutMs / 1000)} 秒没有回应`, null);
+    throw new ApiError(`连不上 ${url}：${(error as Error).message}`, null);
+  }
+  const text = await response.text();
+  if (!response.ok) {
+    throw new ApiError(`模型服务返回 ${response.status}`, response.status, text.slice(0, 2000));
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new ApiError("模型服务返回的不是 JSON", response.status, text.slice(0, 2000));
+  }
+}
+
+/** 列出这个接口下的模型名。 */
+export async function listModels(endpoint: Endpoint): Promise<string[]> {
+  const body = (await call(endpoint, "/models", { method: "GET", timeoutMs: 20_000 })) as { data?: Array<{ id?: unknown }> };
+  if (!Array.isArray(body.data)) throw new ApiError("模型列表的格式不认识", 200, JSON.stringify(body).slice(0, 2000));
+  return body.data.map((m) => m.id).filter((id): id is string => typeof id === "string" && id !== "").sort();
+}
+
+export interface ChatTool {
+  type: "function";
+  function: { name: string; description: string; parameters: Record<string, unknown> };
+}
+
+export type ChatContent = string | Array<{ type: "text"; text: string } | { type: "image_url"; image_url: { url: string } }>;
+
+export interface ChatResult {
+  text: string;
+  toolCalls: Array<{ name: string; arguments: string }>;
+}
+
+export async function chat(
+  endpoint: Endpoint,
+  model: string,
+  messages: Array<{ role: ChatMessage["role"]; content: ChatContent }>,
+  options: { tools?: ChatTool[]; signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<ChatResult> {
+  // 不传 max_tokens：新旧接口对这个参数的名字不一致，传错会直接报 400。
+  const body = (await call(endpoint, "/chat/completions", {
+    body: { model, messages, ...(options.tools ? { tools: options.tools } : {}) },
+    timeoutMs: options.timeoutMs ?? 60_000,
+    signal: options.signal,
+  })) as { choices?: Array<{ message?: { content?: unknown; tool_calls?: Array<{ function?: { name?: string; arguments?: string } }> } }> };
+  const message = body.choices?.[0]?.message;
+  if (!message) throw new ApiError("对话接口没有返回内容", 200, JSON.stringify(body).slice(0, 2000));
+  return {
+    text: typeof message.content === "string" ? message.content : "",
+    toolCalls: (message.tool_calls ?? []).map((c) => ({ name: c.function?.name ?? "", arguments: c.function?.arguments ?? "" })),
+  };
+}
+
+export interface GeneratedImage {
+  bytes: Uint8Array;
+}
+
+/**
+ * 出图。接口可能返回 base64，也可能返回一个地址，两种都接。
+ * 不传 response_format：较新的图片模型不认这个参数。
+ * 有的模型一次只出一张，所以拿到的不够数时再补请求，直到够数或者不再有进展。
+ */
+export async function generateImages(
+  endpoint: Endpoint,
+  request: { model: string; prompt: string; count: number; size: string },
+  signal?: AbortSignal,
+): Promise<GeneratedImage[]> {
+  const images: GeneratedImage[] = [];
+  let attempts = 0;
+  while (images.length < request.count && attempts < request.count + 1) {
+    attempts += 1;
+    const want = attempts === 1 ? request.count : 1;
+    const body = (await call(endpoint, "/images/generations", {
+      body: { model: request.model, prompt: request.prompt, n: want, size: request.size },
+      timeoutMs: 300_000,
+      signal,
+    })) as { data?: Array<{ b64_json?: unknown; url?: unknown }> };
+    if (!Array.isArray(body.data) || body.data.length === 0) {
+      throw new ApiError("出图接口没有返回图片", 200, JSON.stringify(body).slice(0, 2000));
+    }
+    for (const item of body.data) {
+      if (images.length >= request.count) break;
+      if (typeof item.b64_json === "string") {
+        images.push({ bytes: new Uint8Array(Buffer.from(item.b64_json, "base64")) });
+      } else if (typeof item.url === "string" && /^https?:\/\//.test(item.url)) {
+        images.push({ bytes: await download(item.url, signal) });
+      } else {
+        throw new ApiError("出图接口返回的图片既没有数据也没有地址", 200, JSON.stringify(item).slice(0, 500));
+      }
+    }
+  }
+  return images;
+}
+
+async function download(url: string, signal?: AbortSignal): Promise<Uint8Array> {
+  const timeout = AbortSignal.timeout(120_000);
+  const response = await fetch(url, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout }).catch((error: Error) => {
+    throw new ApiError(`图片生成了但下载不下来：${error.message}`, null);
+  });
+  if (!response.ok) throw new ApiError(`图片生成了但下载时返回 ${response.status}`, response.status);
+  return new Uint8Array(await response.arrayBuffer());
+}
