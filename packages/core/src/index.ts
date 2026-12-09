@@ -6,3 +6,5 @@ export * from "./context";
 export * from "./budget";
 export * from "./image";
 export * from "./tasks";
+export * from "./library";
+export * from "./agent";

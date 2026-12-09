@@ -155,3 +155,38 @@ details > summary { cursor: pointer; font-size: 12.5px; font-weight: 600; color:
 .stack > .tag, .stack > .btn { align-self: flex-start; }
 /* 墨色按钮上的计数：反过来用绿底墨字，才看得见 */
 .btn.primary .tag.ink { background: var(--lime); color: var(--ink); }
+
+/* 引用资产的下拉 */
+.pick-assets { position: relative; }
+.pick-assets > summary { list-style: none; cursor: pointer; font-size: 13px; color: var(--text-body); }
+.pick-assets > summary::-webkit-details-marker { display: none; }
+.pick-list { position: absolute; z-index: 5; top: 38px; left: 0; width: 300px; max-height: 280px; overflow: auto; padding: 10px 12px; border-radius: 12px; background: var(--card); box-shadow: 0 14px 40px rgba(16, 19, 20, 0.22); display: flex; flex-direction: column; gap: 8px; }
+.pick-list label { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; }
+.pick-list input { margin-top: 3px; accent-color: var(--ink); }
+
+/* 创作对话 */
+.lab { flex: 1; display: flex; flex-wrap: wrap; gap: 10px; padding: 10px; min-height: 0; }
+.lab > .card { align-self: stretch; }
+.sessions { flex: 1 1 220px; max-width: 280px; }
+.sessions a, .navlist button { all: unset; cursor: pointer; display: flex; justify-content: space-between; gap: 8px; padding: 8px 10px; border-radius: 10px; font-size: 13.5px; font-weight: 600; color: var(--text-body); }
+.navlist button[aria-pressed="true"], .navlist button[aria-current="true"] { background: var(--ink); color: var(--lime); }
+.navlist button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.navlist { display: flex; flex-direction: column; gap: 2px; }
+.thread { flex: 999 1 480px; min-height: 520px; }
+.items { flex: 1; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; min-height: 200px; }
+.bubble { max-width: 82%; padding: 9px 12px; border-radius: 12px; font-size: 13.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.bubble.me { align-self: flex-end; background: var(--surface); }
+.bubble.ai { align-self: flex-start; border: 1px solid rgba(16, 19, 20, 0.1); color: var(--text-body); }
+.step { align-self: flex-start; display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-body); }
+.plan { align-self: flex-start; min-width: 240px; padding: 10px 12px; border-radius: 12px; background: var(--surface); display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.plan .done { color: var(--text-2); text-decoration: line-through; }
+.composer { display: flex; align-items: center; gap: 8px; padding: 6px 6px 6px 12px; border-radius: 12px; background: var(--surface); }
+.composer input { flex: 1; min-width: 0; height: 36px; border: none; background: transparent; font-size: 13.5px; }
+.inline-task { align-self: flex-start; width: min(360px, 100%); }
+
+/* 资产库 */
+.assets-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(170px, 100%), 1fr)); gap: 10px; }
+.asset { all: unset; cursor: pointer; box-sizing: border-box; background: var(--card); border-radius: var(--r-lg); padding: 10px; display: flex; flex-direction: column; gap: 8px; border: 2px solid transparent; }
+.asset[aria-pressed="true"] { border-color: var(--ink); }
+.asset:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.asset .thumb { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; border-radius: 8px; background: var(--surface-active); display: flex; align-items: center; justify-content: center; color: var(--text-2); font-size: 12px; }

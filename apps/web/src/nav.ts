@@ -21,7 +21,7 @@ export const AREAS: Area[] = [
     label: "生成",
     screens: [
       { path: "/", label: "快速生成" },
-      { path: "/lab", label: "创作对话", phase: 2, will: ["图片和视频在同一段对话里做", "出图后直接当首帧做视频", "动手前先给计划让你确认"] },
+      { path: "/lab", label: "创作对话" },
     ],
   },
   {
@@ -66,8 +66,8 @@ export const AREAS: Area[] = [
   {
     label: "资产",
     screens: [
-      { path: "/assets", label: "资产库", phase: 2, will: ["角色、场景、风格等带编号的资产", "提示词库"] },
-      { path: "/assets/projects", label: "项目", phase: 2, will: ["全部项目，从模板新建", "做过的流程可以重用"] },
+      { path: "/assets", label: "资产库" },
+      { path: "/assets/projects", label: "项目" },
       { path: "/assets/import", label: "导入", phase: 10, will: ["设计稿、网址、演示稿导入"] },
     ],
   },
@@ -76,7 +76,7 @@ export const AREAS: Area[] = [
 /** 右上角的入口，不属于六个工作区。 */
 export const SETTINGS: Screen[] = [
   { path: "/settings/models", label: "模型与接口" },
-  { path: "/settings/agents", label: "智能体与技能", phase: 2, will: ["选智能体和放手程度", "技能库和自定义动作", "让外面的智能体通过 MCP 连进来"] },
+  { path: "/settings/agents", label: "智能体与技能" },
   { path: "/settings/plugins", label: "插件与存储", phase: 10, will: ["插件市场", "存储占用、回收站、备份"] },
   { path: "/settings/render", label: "渲染", phase: 8, will: ["本机、云端、分段并行", "渲染前检查"] },
 ];

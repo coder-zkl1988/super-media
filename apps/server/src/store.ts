@@ -1,12 +1,18 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync, chmodSync } from "node:fs";
 import { join } from "node:path";
-import { DEFAULT_SETTINGS, type ModelRecord, type Provider, type Settings, type Task } from "@super-media/core";
+import { randomUUID } from "node:crypto";
+import { DEFAULT_SETTINGS, type Asset, type ChatSession, type ModelRecord, type Project, type Provider, type Settings, type Task } from "@super-media/core";
 
 interface Data {
   providers: Provider[];
   models: ModelRecord[];
   settings: Settings;
   tasks: Task[];
+  projects: Project[];
+  assets: Asset[];
+  chats: ChatSession[];
+  /** 资产编号用到几了。只增不减，删掉的编号不复用。 */
+  assetSeq: number;
 }
 
 /**
@@ -32,8 +38,22 @@ export class Store {
       models: loaded.models ?? [],
       settings: { ...DEFAULT_SETTINGS, ...loaded.settings, preference: { ...DEFAULT_SETTINGS.preference, ...loaded.settings?.preference } },
       tasks: loaded.tasks ?? [],
+      projects: loaded.projects ?? [],
+      assets: loaded.assets ?? [],
+      chats: loaded.chats ?? [],
+      assetSeq: loaded.assetSeq ?? 0,
     };
+    // 至少要有一个项目，任务、资产、对话都挂在项目下面。
+    if (this.data.projects.length === 0) {
+      this.data.projects.push({ id: randomUUID().slice(0, 8), name: "我的第一个项目", note: "", createdAt: new Date().toISOString(), archived: false });
+    }
     this.secrets = readJson<Record<string, string>>(join(dir, "secrets.json")) ?? {};
+  }
+
+  /** 发一个新的资产编号，例如 A-0007。 */
+  nextAssetCode(): string {
+    this.data.assetSeq += 1;
+    return `A-${String(this.data.assetSeq).padStart(4, "0")}`;
   }
 
   save(): void {
