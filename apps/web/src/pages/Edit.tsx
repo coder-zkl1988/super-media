@@ -1,0 +1,879 @@
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { Link } from "react-router";
+import { KEY_LABEL, KEY_PROPS, TRANSITION_LABEL, timelineDuration, valueAt, visibleAt, type ChatSession, type Clip, type KeyProp, type Timeline, type Track } from "@super-media/core";
+import { call, upload, useAction, useApp, type AppState, type ExportRecord } from "../api";
+import { ErrorNote, Icon, Num, Seg } from "../ui";
+import { Thread } from "./Lab";
+
+const TIMELINE_KEY = "super-media.timeline";
+const fmt = (s: number) => `${String(Math.floor(s / 60)).padStart(2, "0")}:${(s % 60).toFixed(2).padStart(5, "0")}`;
+type Ops = (list: unknown[]) => Promise<boolean>;
+
+/** 把一段文字画成一张透明底的图。文字片段就是这张图，预览和导出用的是同一张，所以两边一定一样。 */
+async function renderText(text: NonNullable<Clip["text"]>, width: number, height: number): Promise<Blob> {
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d")!;
+  const size = (text.size * height) / 1080;
+  ctx.font = `700 ${size}px "PingFang SC", "Noto Sans SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.lineJoin = "round";
+  const lines = text.content.split("\n");
+  const centre = text.position === "top" ? height * 0.14 : text.position === "middle" ? height / 2 : height * 0.86;
+  lines.forEach((line, i) => {
+    const y = centre + (i - (lines.length - 1) / 2) * size * 1.3;
+    // 先描一圈深色的边，放在亮的画面上也看得清。
+    ctx.strokeStyle = "rgba(0,0,0,0.75)";
+    ctx.lineWidth = size * 0.14;
+    ctx.strokeText(line, width / 2, y);
+    ctx.fillStyle = text.color;
+    ctx.fillText(line, width / 2, y);
+  });
+  return new Promise((resolve, reject) => canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("浏览器没能画出这段文字。"))), "image/png"));
+}
+
+/** 剪辑：多轨时间线、预览、导出、版本。 */
+export function Edit() {
+  const { state, project } = useApp();
+  const [picked, setPicked] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(TIMELINE_KEY);
+    } catch {
+      return null;
+    }
+  });
+  const action = useAction();
+  if (!state || !project) return <main className="lab" aria-busy="true" />;
+  const timelines = state.timelines.filter((t) => t.projectId === project.id);
+  const timeline = timelines.find((t) => t.id === picked) ?? timelines[0] ?? null;
+  const pick = (id: string) => {
+    setPicked(id);
+    try {
+      localStorage.setItem(TIMELINE_KEY, id);
+    } catch {
+      // 记不住就算了。
+    }
+  };
+  const create = () => action.run(async () => pick((await call<Timeline>("POST", "/api/timelines", { projectId: project.id, title: "" })).id));
+
+  if (!timeline) {
+    return (
+      <main className="page">
+        <section className="card" style={{ flex: 1, alignItems: "flex-start" }}>
+          <h1 className="title-xl">把素材剪成一条片子</h1>
+          <p className="muted">新建一条时间线，把生成的视频、图片、配音和音乐排上去。也可以在镜头表里点“排成一条时间线”，按镜头顺序自动排好。</p>
+          <div className="row">
+            <button type="button" className="btn primary" onClick={() => void create()} disabled={action.busy}>
+              <Icon name="plus" size={14} />
+              新建时间线
+            </button>
+            <Link className="btn" to="/story">
+              去镜头表
+            </Link>
+          </div>
+          <ErrorNote error={action.error} />
+        </section>
+      </main>
+    );
+  }
+  return <Workspace key={timeline.id} timeline={timeline} timelines={timelines} state={state} onPick={pick} onCreate={() => void create()} />;
+}
+
+function Workspace({ timeline, timelines, state, onPick, onCreate }: { timeline: Timeline; timelines: Timeline[]; state: AppState; onPick: (id: string) => void; onCreate: () => void }) {
+  const [time, setTime] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [pps, setPps] = useState(60);
+  const [side, setSide] = useState<"clip" | "export" | "versions" | "assistant">("clip");
+  const action = useAction();
+  const total = timelineDuration(timeline);
+  const ops: Ops = (list) => action.run(() => call("POST", `/api/timelines/${timeline.id}/ops`, { ops: list }));
+
+  useEffect(() => setSelected((ids) => ids.filter((id) => timeline.clips.some((c) => c.id === id))), [timeline.clips]);
+
+  // 播放：按真实时间往前走，到头就停。
+  useEffect(() => {
+    if (!playing) return;
+    let last = performance.now();
+    let frame = requestAnimationFrame(function tick(now) {
+      const delta = (now - last) / 1000;
+      last = now;
+      setTime((t) => {
+        const next = t + delta;
+        if (next >= total) {
+          setPlaying(false);
+          return total;
+        }
+        return next;
+      });
+      frame = requestAnimationFrame(tick);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [playing, total]);
+
+  const clip = selected.length === 1 ? timeline.clips.find((c) => c.id === selected[0]) : undefined;
+  const lockedTrack = (c: Clip) => timeline.tracks.find((t) => t.id === c.trackId)?.locked;
+  const split = () => {
+    const targets = (selected.length ? timeline.clips.filter((c) => selected.includes(c.id)) : timeline.clips).filter((c) => !lockedTrack(c) && time > c.start + 0.1 && time < c.start + c.duration - 0.1);
+    if (targets.length) void ops(targets.map((c) => ({ type: "split_clip", id: c.id, at: Math.round(time * 100) / 100 })));
+  };
+  const remove = (ripple: boolean) => selected.length && void ops([{ type: "delete_clips", ids: selected, ripple }]);
+  const addText = () =>
+    action.run(async () => {
+      const text = { content: "在右边改这段文字", size: 64, color: "#ffffff", position: "bottom" as const };
+      const saved = await upload(await renderText(text, timeline.width, timeline.height));
+      // 文字要盖在画面上面，所以放最上面那条画面轨；那条轨这段时间被占了就新开一条。
+      const top = timeline.tracks.find((t) => t.kind === "video" && !t.locked);
+      const busy = top && timeline.clips.some((c) => c.trackId === top.id && time < c.start + c.duration && time + 3 > c.start);
+      const trackId = !top || busy ? `v-${Math.random().toString(36).slice(2, 8)}` : top.id;
+      await call("POST", `/api/timelines/${timeline.id}/ops`, { ops: [...(!top || busy ? [{ type: "add_track", kind: "video", id: trackId, name: "文字" }] : []), { type: "add_clip", kind: "text", src: saved.url, trackId, start: Math.round(time * 100) / 100, duration: 3, name: "文字", text }] });
+    });
+
+  const onKey = (e: React.KeyboardEvent) => {
+    const tag = (e.target as HTMLElement).tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (e.key === " ") {
+      e.preventDefault();
+      setPlaying((p) => !p && total > 0);
+    } else if (e.key === "Delete" || e.key === "Backspace") {
+      e.preventDefault();
+      remove(e.shiftKey);
+    } else if (e.key.toLowerCase() === "s" && !e.ctrlKey && !e.metaKey) split();
+    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+      e.preventDefault();
+      void action.run(() => call("POST", `/api/timelines/${timeline.id}/undo`));
+    }
+  };
+
+  return (
+    <main className="lab edit-page" onKeyDown={onKey}>
+      <aside className="card sessions" aria-label="时间线和素材">
+        <button type="button" className="btn" onClick={onCreate}>
+          <Icon name="plus" size={14} />
+          新时间线
+        </button>
+        <div className="navlist">
+          {timelines.map((t) => (
+            <button key={t.id} type="button" aria-pressed={t.id === timeline.id} onClick={() => onPick(t.id)}>
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{t.title}</span>
+              <Num>{timelineDuration(t).toFixed(0)}s</Num>
+            </button>
+          ))}
+        </div>
+        <div className="hr" />
+        <Bin timeline={timeline} state={state} time={time} />
+      </aside>
+
+      <div className="col" style={{ flex: "999 1 560px", gap: 10, minWidth: 0 }}>
+        <section className="card" aria-label="预览">
+          <Preview timeline={timeline} time={time} playing={playing} />
+          <div className="row between">
+            <div className="row">
+              <button type="button" className="btn primary sm" disabled={total === 0} onClick={() => (time >= total ? (setTime(0), setPlaying(true)) : setPlaying(!playing))}>
+                {playing ? "暂停" : "播放"}
+              </button>
+              <button type="button" className="btn sm" onClick={() => (setPlaying(false), setTime(0))}>
+                回到开头
+              </button>
+              <span className="num">
+                {fmt(time)} / {fmt(total)}
+              </span>
+            </div>
+            <span className="meta">
+              {timeline.width}×{timeline.height} · {timeline.fps} 帧。预览里转场显示成硬切，声音是各放各的；以导出的文件为准。
+            </span>
+          </div>
+        </section>
+
+        <section className="card" aria-label="时间线">
+          <div className="row between">
+            <div className="row" style={{ gap: 6 }}>
+              <button type="button" className="btn sm" onClick={split} title="快捷键 S">
+                切开
+              </button>
+              <button type="button" className="btn sm" disabled={!selected.length} onClick={() => remove(false)} title="快捷键 Delete">
+                提走
+              </button>
+              <button type="button" className="btn sm" disabled={!selected.length} onClick={() => remove(true)} title="快捷键 Shift + Delete">
+                抽掉并合拢
+              </button>
+              <button type="button" className="btn sm" disabled={!state.timelineUndo.includes(timeline.id) || action.busy} onClick={() => void action.run(() => call("POST", `/api/timelines/${timeline.id}/undo`))}>
+                撤销
+              </button>
+              <button type="button" className="btn sm" disabled={action.busy} onClick={() => void addText()}>
+                + 文字
+              </button>
+              <button type="button" className="btn sm" onClick={() => void ops([{ type: "add_track", kind: "video" }])}>
+                + 画面轨
+              </button>
+              <button type="button" className="btn sm" onClick={() => void ops([{ type: "add_track", kind: "audio" }])}>
+                + 声音轨
+              </button>
+            </div>
+            <label className="row" style={{ gap: 6 }}>
+              <span className="meta">缩放</span>
+              <input type="range" min={15} max={200} value={pps} onChange={(e) => setPps(Number(e.target.value))} />
+            </label>
+          </div>
+          <ErrorNote error={action.error} />
+          <Tracks timeline={timeline} time={time} pps={pps} selected={selected} onSelect={setSelected} onSeek={(t) => (setPlaying(false), setTime(t))} ops={ops} />
+          {timeline.clips.length === 0 && <p className="muted">时间线是空的。从左边的素材里点“加到时间线”。</p>}
+        </section>
+      </div>
+
+      <aside className="card side-panel" aria-label="属性、导出、版本、助手">
+        <Seg
+          label="右侧面板"
+          value={side}
+          onChange={setSide}
+          small
+          options={[
+            { value: "clip", label: "片段" },
+            { value: "export", label: "导出" },
+            { value: "versions", label: `版本${timeline.versions.length ? ` ${timeline.versions.length}` : ""}` },
+            { value: "assistant", label: "助手" },
+          ]}
+        />
+        {side === "clip" && (clip ? <Inspector key={clip.id} clip={clip} timeline={timeline} time={time} ops={ops} /> : <Settings timeline={timeline} selected={selected.length} />)}
+        {side === "export" && <ExportPanel timeline={timeline} state={state} />}
+        {side === "versions" && <Versions timeline={timeline} />}
+        {side === "assistant" && <Assistant timeline={timeline} state={state} selected={selected} />}
+      </aside>
+    </main>
+  );
+}
+
+/** 这个项目里能放上时间线的东西：生成的视频、图片、声音，加上传的文件。 */
+function Bin({ timeline, state, time }: { timeline: Timeline; state: AppState; time: number }) {
+  const [filter, setFilter] = useState<"video" | "image" | "audio">("video");
+  const [uploaded, setUploaded] = useState<Array<{ url: string; kind: string; name: string }>>([]);
+  const input = useRef<HTMLInputElement>(null);
+  const action = useAction();
+  const used = new Set(timeline.clips.map((c) => c.src));
+  const generated = state.tasks
+    .filter((t) => t.projectId === timeline.projectId && t.status === "succeeded")
+    .flatMap((t) => t.outputs.map((o, i) => ({ url: o.url, kind: o.kind ?? "image", name: `${t.request.prompt.slice(0, 14)}${t.outputs.length > 1 ? ` ${i + 1}` : ""}` })));
+  const items = [...uploaded, ...generated].filter((item) => item.kind === filter).slice(0, 40);
+  const add = (item: { url: string; name: string }, atPlayhead: boolean) => action.run(() => call("POST", `/api/timelines/${timeline.id}/media`, { src: item.url, name: item.name, start: atPlayhead ? Math.round(time * 100) / 100 : undefined }));
+
+  return (
+    <>
+      <div className="row between">
+        <span className="meta">素材</span>
+        <button type="button" className="btn sm" disabled={action.busy} onClick={() => input.current?.click()}>
+          导入文件
+        </button>
+        <input
+          ref={input}
+          type="file"
+          accept="video/*,audio/*,image/png,image/jpeg,image/webp"
+          hidden
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = "";
+            if (!file) return;
+            void action.run(async () => {
+              const saved = await upload(file);
+              setUploaded((list) => [{ url: saved.url, kind: saved.kind ?? "image", name: file.name.replace(/\.[^.]+$/, "").slice(0, 30) }, ...list]);
+              setFilter((saved.kind ?? "image") as "video" | "image" | "audio");
+            });
+          }}
+        />
+      </div>
+      <Seg
+        label="素材类型"
+        value={filter}
+        onChange={setFilter}
+        small
+        options={[
+          { value: "video", label: "视频" },
+          { value: "image", label: "图片" },
+          { value: "audio", label: "声音" },
+        ]}
+      />
+      <ErrorNote error={action.error} />
+      <div className="bin">
+        {items.length === 0 && <p className="meta">这个项目里还没有这类素材。去生成，或者导入文件。</p>}
+        {items.map((item) => (
+          <div key={item.url} className="bin-item">
+            {item.kind === "image" ? <img src={item.url} alt="" loading="lazy" /> : item.kind === "video" ? <video src={item.url} preload="metadata" muted /> : <audio src={item.url} controls preload="none" />}
+            <span className="meta" title={item.name}>
+              {item.name}
+              {used.has(item.url) ? " · 用过" : ""}
+            </span>
+            <div className="row" style={{ gap: 4 }}>
+              <button type="button" className="btn sm" disabled={action.busy} onClick={() => void add(item, false)} title="接在对应轨道的末尾">
+                加到末尾
+              </button>
+              <button type="button" className="btn quiet sm" disabled={action.busy} onClick={() => void add(item, true)} title="放在播放头的位置；那里已经有片段的话会提示你">
+                放到播放头
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </>
+  );
+}
+
+/** 预览：把这一刻该看见的片段按上下顺序摆出来。视频和声音各自播放，所以只是个大概，以导出为准。 */
+function Preview({ timeline, time, playing }: { timeline: Timeline; time: number; playing: boolean }) {
+  const frame = useRef<HTMLDivElement>(null);
+  const visuals = visibleAt(timeline, time);
+  const audioTracks = timeline.tracks.filter((t) => t.kind === "audio" && !t.off).map((t) => t.id);
+  const sounds = timeline.clips.filter((c) => c.kind === "audio" && audioTracks.includes(c.trackId) && time >= c.start && time < c.start + c.duration);
+
+  // 让每个视频和声音元素对上时间线的时间，并跟着播放或暂停。
+  useEffect(() => {
+    for (const el of frame.current?.querySelectorAll<HTMLMediaElement>("[data-clip]") ?? []) {
+      const clip = timeline.clips.find((c) => c.id === el.dataset.clip);
+      if (!clip) continue;
+      const want = clip.offset + (time - clip.start);
+      if (Math.abs(el.currentTime - want) > (playing ? 0.3 : 0.04)) el.currentTime = want;
+      el.volume = Math.min(1, clip.volume);
+      if (playing && el.paused) void el.play().catch(() => {});
+      if (!playing && !el.paused) el.pause();
+    }
+  });
+
+  return (
+    <div ref={frame} className="preview" style={{ aspectRatio: `${timeline.width} / ${timeline.height}` }}>
+      {visuals.map((clip) => {
+        const t = time - clip.start;
+        const mask = clip.mask.shape === "ellipse" ? `radial-gradient(ellipse ${clip.mask.size * 50}% ${clip.mask.size * 50}% at center, #000 ${(1 - clip.mask.feather) * 100}%, transparent 100%)` : undefined;
+        const inset = clip.mask.shape === "rect" ? `inset(${((1 - clip.mask.size) / 2) * 100}%)` : undefined;
+        const style = {
+          transform: `translate(${valueAt(clip, "x", t) * 100}%, ${valueAt(clip, "y", t) * 100}%) scale(${valueAt(clip, "scale", t)})`,
+          opacity: valueAt(clip, "opacity", t),
+          maskImage: mask,
+          WebkitMaskImage: mask,
+          clipPath: inset,
+        };
+        return clip.kind === "video" ? <video key={clip.id} data-clip={clip.id} src={clip.src} style={style} muted={!clip.hasAudio || clip.volume === 0} playsInline preload="auto" /> : <img key={clip.id} src={clip.src} alt={clip.name} style={style} />;
+      })}
+      {sounds.map((clip) => (
+        <audio key={clip.id} data-clip={clip.id} src={clip.src} preload="auto" />
+      ))}
+      {visuals.length === 0 && <span className="preview-empty">{timeline.clips.length ? "这一刻没有画面" : "还没有内容"}</span>}
+    </div>
+  );
+}
+
+function Tracks({ timeline, time, pps, selected, onSelect, onSeek, ops }: { timeline: Timeline; time: number; pps: number; selected: string[]; onSelect: (ids: string[]) => void; onSeek: (t: number) => void; ops: Ops }) {
+  const [drag, setDrag] = useState<{ id: string; start: number; duration: number; trackId: string } | null>(null);
+  useEffect(() => setDrag(null), [timeline.revision]);
+  const total = Math.max(10, timelineDuration(timeline) + 5);
+  const width = total * pps;
+  const step = pps >= 80 ? 1 : pps >= 30 ? 5 : 10;
+
+  /** 吸附：靠近别的片段的头尾、播放头或者 0 的时候贴上去。 */
+  const snap = (value: number, self: string) => {
+    const points = [0, time, ...timeline.clips.filter((c) => c.id !== self).flatMap((c) => [c.start, c.start + c.duration])];
+    const near = points.find((p) => Math.abs(p - value) * pps < 8);
+    return Math.max(0, Math.round((near ?? value) * 100) / 100);
+  };
+
+  const startMove = (e: ReactPointerEvent, clip: Clip, mode: "move" | "start" | "end") => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    onSelect(e.shiftKey ? (selected.includes(clip.id) ? selected.filter((x) => x !== clip.id) : [...selected, clip.id]) : [clip.id]);
+    if (e.shiftKey || timeline.tracks.find((t) => t.id === clip.trackId)?.locked) return;
+    const from = e.clientX;
+    let next = { id: clip.id, start: clip.start, duration: clip.duration, trackId: clip.trackId };
+    let moved = false;
+    const move = (m: PointerEvent) => {
+      const delta = (m.clientX - from) / pps;
+      if (Math.abs(m.clientX - from) > 3) moved = true;
+      if (mode === "move") {
+        const start = snap(clip.start + delta, clip.id);
+        // 挪到别的轨：看指针落在哪条同类的轨上。
+        const lane = (document.elementFromPoint(m.clientX, m.clientY) as HTMLElement | null)?.closest<HTMLElement>("[data-track]")?.dataset.track;
+        const target = timeline.tracks.find((t) => t.id === lane);
+        const sameKind = target && !target.locked && (target.kind === "audio") === (clip.kind === "audio");
+        next = { ...next, start, trackId: sameKind ? target.id : next.trackId };
+      } else if (mode === "end") {
+        next = { ...next, duration: Math.max(0.1, snap(clip.start + clip.duration + delta, clip.id) - clip.start) };
+      } else {
+        const start = Math.min(snap(clip.start + delta, clip.id), clip.start + clip.duration - 0.1);
+        next = { ...next, start, duration: clip.start + clip.duration - start };
+      }
+      if (moved) setDrag(next);
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      if (!moved) return setDrag(null);
+      const op = mode === "move" ? { type: "move_clip", id: clip.id, start: next.start, trackId: next.trackId } : mode === "end" ? { type: "trim_clip", id: clip.id, edge: "end", to: next.start + next.duration } : { type: "trim_clip", id: clip.id, edge: "start", to: next.start };
+      void ops([op]).then((ok) => !ok && setDrag(null));
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
+
+  const seek = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const box = e.currentTarget.getBoundingClientRect();
+    const at = (clientX: number) => onSeek(Math.max(0, Math.min(total, (clientX - box.left) / pps)));
+    at(e.clientX);
+    const move = (m: PointerEvent) => at(m.clientX);
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
+
+  return (
+    <div className="tl">
+      <div className="tl-heads">
+        <div className="tl-ruler-head" />
+        {timeline.tracks.map((track) => (
+          <TrackHead key={track.id} track={track} empty={!timeline.clips.some((c) => c.trackId === track.id)} ops={ops} />
+        ))}
+      </div>
+      <div className="tl-scroll">
+        <div className="tl-body" style={{ width }}>
+          <div className="tl-ruler" onPointerDown={seek} role="slider" aria-label="播放头" aria-valuemin={0} aria-valuemax={Math.round(total)} aria-valuenow={Math.round(time)} tabIndex={0} onKeyDown={(e) => (e.key === "ArrowRight" ? onSeek(Math.min(total, time + 1 / timeline.fps)) : e.key === "ArrowLeft" ? onSeek(Math.max(0, time - 1 / timeline.fps)) : undefined)}>
+            {Array.from({ length: Math.floor(total / step) + 1 }, (_, i) => (
+              <span key={i} className="tick" style={{ left: i * step * pps }}>
+                {Math.floor((i * step) / 60)}:{String((i * step) % 60).padStart(2, "0")}
+              </span>
+            ))}
+          </div>
+          {timeline.tracks.map((track) => (
+            <div key={track.id} className={`tl-lane ${track.kind}${track.off ? " off" : ""}${track.locked ? " locked" : ""}`} data-track={track.id} onPointerDown={() => onSelect([])}>
+              {timeline.clips
+                .filter((c) => (drag?.id === c.id ? drag.trackId : c.trackId) === track.id)
+                .map((c) => {
+                  const shown = drag?.id === c.id ? { ...c, ...drag } : c;
+                  return (
+                    <div key={c.id} className={`tl-clip ${c.kind}${selected.includes(c.id) ? " on" : ""}`} style={{ left: shown.start * pps, width: Math.max(6, shown.duration * pps) }} onPointerDown={(e) => startMove(e, c, "move")} title={`${c.name} · ${shown.duration.toFixed(2)} 秒`}>
+                      <span className="grip l" onPointerDown={(e) => startMove(e, c, "start")} />
+                      <span className="label">
+                        {c.transition.type !== "none" && <b>{TRANSITION_LABEL[c.transition.type]} · </b>}
+                        {c.kind === "text" ? c.text?.content : c.name}
+                        {Object.keys(c.keys).length > 0 && " ◆"}
+                      </span>
+                      <span className="grip r" onPointerDown={(e) => startMove(e, c, "end")} />
+                    </div>
+                  );
+                })}
+            </div>
+          ))}
+          <div className="tl-playhead" style={{ left: time * pps }} aria-hidden="true" />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function TrackHead({ track, empty, ops }: { track: Track; empty: boolean; ops: Ops }) {
+  const [name, setName] = useState(track.name);
+  useEffect(() => setName(track.name), [track.name]);
+  const patch = (body: Record<string, unknown>) => void ops([{ type: "update_track", id: track.id, ...body }]);
+  return (
+    <div className="tl-head">
+      <input aria-label="轨道名字" value={name} onChange={(e) => setName(e.target.value)} onBlur={() => name.trim() && name !== track.name && patch({ name })} />
+      <button type="button" className={`mini${track.locked ? " on" : ""}`} aria-pressed={track.locked} title="锁住后这条轨上的片段不能改，助手也改不了" onClick={() => patch({ locked: !track.locked })}>
+        锁
+      </button>
+      <button type="button" className={`mini${track.off ? " on" : ""}`} aria-pressed={track.off} title={track.kind === "video" ? "隐藏：预览和导出都不算它" : "静音：预览和导出都不算它"} onClick={() => patch({ off: !track.off })}>
+        {track.kind === "video" ? "隐" : "静"}
+      </button>
+      {empty && (
+        <button type="button" className="mini" title="删掉这条空轨" aria-label={`删掉轨道 ${track.name}`} onClick={() => void ops([{ type: "remove_track", id: track.id }])}>
+          ×
+        </button>
+      )}
+    </div>
+  );
+}
+
+function Field({ label, value, onCommit, step = 0.1, min = 0, unit = "秒" }: { label: string; value: number; onCommit: (v: number) => void; step?: number; min?: number; unit?: string }) {
+  const [text, setText] = useState(String(value));
+  useEffect(() => setText(String(value)), [value]);
+  const commit = () => {
+    const v = Number(text);
+    if (Number.isFinite(v) && v >= min && v !== value) onCommit(v);
+    else setText(String(value));
+  };
+  return (
+    <label className="row" style={{ gap: 6, flexWrap: "nowrap" }}>
+      <span className="meta" style={{ width: 56 }}>{label}</span>
+      <input className="input sm" style={{ width: 84 }} type="number" step={step} min={min} value={text} onChange={(e) => setText(e.target.value)} onBlur={commit} onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()} />
+      <span className="meta">{unit}</span>
+    </label>
+  );
+}
+
+function Inspector({ clip, timeline, time, ops }: { clip: Clip; timeline: Timeline; time: number; ops: Ops }) {
+  const [name, setName] = useState(clip.name);
+  const [content, setContent] = useState(clip.text?.content ?? "");
+  useEffect(() => setName(clip.name), [clip.name]);
+  useEffect(() => setContent(clip.text?.content ?? ""), [clip.text?.content]);
+  const action = useAction();
+  const update = (patch: Record<string, unknown>) => void ops([{ type: "update_clip", id: clip.id, ...patch }]);
+  const local = Math.max(0, Math.min(clip.duration, time - clip.start));
+  const inside = time >= clip.start && time <= clip.start + clip.duration;
+  const track = timeline.tracks.find((t) => t.id === clip.trackId)!;
+  const retext = (text: NonNullable<Clip["text"]>) =>
+    action.run(async () => {
+      const saved = await upload(await renderText(text, timeline.width, timeline.height));
+      await call("POST", `/api/timelines/${timeline.id}/ops`, { ops: [{ type: "update_clip", id: clip.id, text, src: saved.url }] });
+    });
+
+  return (
+    <div className="stack" style={{ gap: 10 }}>
+      {track.locked && <div className="notice warn">“{track.name}”这条轨锁住了，这个片段现在改不了。</div>}
+      <div className="field">
+        <label htmlFor="cl-name">片段的名字</label>
+        <input id="cl-name" className="input" value={name} onChange={(e) => setName(e.target.value)} onBlur={() => name.trim() && name !== clip.name && update({ name })} />
+      </div>
+      {clip.text && (
+        <>
+          <div className="field">
+            <label htmlFor="cl-text">文字</label>
+            <textarea id="cl-text" className="input" style={{ height: 64, padding: "8px 12px" }} value={content} onChange={(e) => setContent(e.target.value)} onBlur={() => content !== clip.text!.content && void retext({ ...clip.text!, content })} />
+          </div>
+          <div className="row">
+            <label className="pill">
+              位置
+              <select value={clip.text.position} onChange={(e) => void retext({ ...clip.text!, position: e.target.value as "top" | "middle" | "bottom" })}>
+                <option value="top">靠上</option>
+                <option value="middle">中间</option>
+                <option value="bottom">靠下</option>
+              </select>
+            </label>
+            <label className="pill">
+              字号
+              <select value={clip.text.size} onChange={(e) => void retext({ ...clip.text!, size: Number(e.target.value) })}>
+                {[36, 48, 64, 80, 96, 128].map((s) => (
+                  <option key={s}>{s}</option>
+                ))}
+              </select>
+            </label>
+            <label className="pill">
+              颜色
+              <input type="color" value={clip.text.color} onChange={(e) => void retext({ ...clip.text!, color: e.target.value })} style={{ width: 28, height: 20, border: "none", background: "none", padding: 0 }} />
+            </label>
+          </div>
+          <ErrorNote error={action.error} />
+        </>
+      )}
+
+      <div className="stack">
+        <Field label="开始" value={clip.start} onCommit={(v) => void ops([{ type: "move_clip", id: clip.id, start: v }])} />
+        <Field label="长度" value={clip.duration} min={0.1} onCommit={(v) => void ops([{ type: "trim_clip", id: clip.id, edge: "end", to: clip.start + v }])} />
+        {clip.sourceDuration !== undefined && (
+          <>
+            <Field label="素材起点" value={clip.offset} onCommit={(v) => void ops([{ type: "slip_clip", id: clip.id, offset: v }])} />
+            <span className="meta">素材一共 {clip.sourceDuration} 秒。改“素材起点”是错位：片段的位置和长度不变，换一段内容。</span>
+          </>
+        )}
+      </div>
+
+      {clip.kind !== "audio" && (
+        <>
+          <div className="stack">
+            <span className="meta">入场转场（和前面紧挨着的片段之间）</span>
+            <div className="row">
+              <label className="pill">
+                <span className="sr">转场</span>
+                <select value={clip.transition.type} onChange={(e) => update({ transition: { type: e.target.value, duration: clip.transition.duration } })}>
+                  {Object.entries(TRANSITION_LABEL).map(([value, label]) => (
+                    <option key={value} value={value}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {clip.transition.type !== "none" && <Field label="时长" value={clip.transition.duration} min={0.1} onCommit={(v) => update({ transition: { type: clip.transition.type, duration: v } })} />}
+            </div>
+            {clip.transition.type === "dissolve" && clip.sourceDuration !== undefined && clip.offset < clip.transition.duration && <span className="meta">交叉溶解要用到这个片段开头前面的素材，现在不够（素材起点要大于转场时长），导出时会改成淡入。</span>}
+          </div>
+
+          <div className="stack">
+            <span className="meta">关键帧：把播放头停在片段里的某一刻，设一个值。两帧之间直线过渡。</span>
+            {KEY_PROPS.map((prop) => (
+              <KeyRow key={prop} prop={prop} clip={clip} local={local} inside={inside} ops={ops} />
+            ))}
+          </div>
+
+          <div className="stack">
+            <span className="meta">蒙版：只露出中间的一块</span>
+            <div className="row">
+              <label className="pill">
+                <span className="sr">蒙版形状</span>
+                <select value={clip.mask.shape} onChange={(e) => update({ mask: { ...clip.mask, shape: e.target.value } })}>
+                  <option value="none">不用</option>
+                  <option value="ellipse">椭圆</option>
+                  <option value="rect">矩形</option>
+                </select>
+              </label>
+            </div>
+            {clip.mask.shape !== "none" && (
+              <>
+                <Field label="大小" value={Math.round(clip.mask.size * 100)} step={5} min={5} unit="%" onCommit={(v) => update({ mask: { ...clip.mask, size: v / 100 } })} />
+                <Field label="羽化" value={Math.round(clip.mask.feather * 100)} step={1} unit="%" onCommit={(v) => update({ mask: { ...clip.mask, feather: v / 100 } })} />
+                <span className="meta">蒙版跟踪和按画面抠像还没做。</span>
+              </>
+            )}
+          </div>
+        </>
+      )}
+
+      {(clip.kind === "audio" || clip.hasAudio) && (
+        <div className="stack">
+          <span className="meta">声音</span>
+          <label className="row" style={{ flexWrap: "nowrap" }}>
+            <span className="meta" style={{ width: 56 }}>音量</span>
+            <input type="range" min={0} max={2} step={0.05} defaultValue={clip.volume} key={clip.volume} onPointerUp={(e) => update({ volume: Number((e.target as HTMLInputElement).value) })} onKeyUp={(e) => update({ volume: Number((e.target as HTMLInputElement).value) })} style={{ flex: 1 }} />
+            <Num>{Math.round(clip.volume * 100)}%</Num>
+          </label>
+          <Field label="淡入" value={clip.fadeIn} onCommit={(v) => update({ fadeIn: v })} />
+          <Field label="淡出" value={clip.fadeOut} onCommit={(v) => update({ fadeOut: v })} />
+        </div>
+      )}
+      <p className="meta">变速、倒放、调整层、每轨效果链放在第 7 阶段。</p>
+    </div>
+  );
+}
+
+function KeyRow({ prop, clip, local, inside, ops }: { prop: KeyProp; clip: Clip; local: number; inside: boolean; ops: Ops }) {
+  const keys = clip.keys[prop] ?? [];
+  const here = keys.find((k) => Math.abs(k.t - local) < 0.03);
+  const current = valueAt(clip, prop, local);
+  const percent = prop !== "x" && prop !== "y";
+  const set = (v: number | null) => void ops([{ type: "set_key", id: clip.id, prop, t: Math.round(local * 100) / 100, v }]);
+  return (
+    <div className="row between" style={{ flexWrap: "nowrap" }}>
+      <Field label={KEY_LABEL[prop]} value={Math.round(current * 100)} step={5} min={-200} unit={percent ? "%" : "% 画面"} onCommit={(v) => inside && set(v / 100)} />
+      <span className="row" style={{ gap: 4, flexWrap: "nowrap" }}>
+        <span className="meta">{keys.length ? `${keys.length} 帧` : "没有"}</span>
+        {here ? (
+          <button type="button" className="btn quiet sm" onClick={() => set(null)}>
+            删这一帧
+          </button>
+        ) : (
+          <button type="button" className="btn sm" disabled={!inside} title={inside ? "在播放头这一刻记下现在的值" : "先把播放头移到这个片段里"} onClick={() => set(current)}>
+            打一帧
+          </button>
+        )}
+      </span>
+    </div>
+  );
+}
+
+function Settings({ timeline, selected }: { timeline: Timeline; selected: number }) {
+  const [title, setTitle] = useState(timeline.title);
+  useEffect(() => setTitle(timeline.title), [timeline.title]);
+  const action = useAction();
+  const patch = (body: Record<string, unknown>) => void action.run(() => call("PATCH", `/api/timelines/${timeline.id}`, body));
+  const ratio = ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"].find((r) => {
+    const [w, h] = r.split(":").map(Number);
+    return Math.abs(w! / h! - timeline.width / timeline.height) < 0.01;
+  });
+  return (
+    <div className="stack" style={{ gap: 10 }}>
+      <p className="muted">{selected > 1 ? `选中了 ${selected} 个片段，可以一起提走或抽掉。` : "点一个片段看它的属性。拖片段挪位置，拖两头修剪，按 S 在播放头切开。"}</p>
+      <div className="field">
+        <label htmlFor="tl-title">这条时间线的名字</label>
+        <input id="tl-title" className="input" value={title} onChange={(e) => setTitle(e.target.value)} onBlur={() => title.trim() && title !== timeline.title && patch({ title })} />
+      </div>
+      <div className="row">
+        <label className="pill">
+          画幅
+          <select value={ratio ?? ""} onChange={(e) => e.target.value && patch({ ratio: e.target.value })}>
+            {!ratio && <option value="">自定义</option>}
+            {["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"].map((r) => (
+              <option key={r}>{r}</option>
+            ))}
+          </select>
+        </label>
+        <label className="pill">
+          帧率
+          <select value={timeline.fps} onChange={(e) => patch({ fps: Number(e.target.value) })}>
+            {[24, 25, 30, 50, 60].map((f) => (
+              <option key={f}>{f}</option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <span className="meta">换画幅不会重新构图：素材按原来的比例放进新画面，放不满的地方是黑的。</span>
+      <button type="button" className="btn quiet sm" style={{ alignSelf: "flex-start" }} onClick={() => window.confirm(`删除时间线“${timeline.title}”？它的版本也会一起删掉，找不回来。素材和导出的文件不受影响。`) && void action.run(() => call("DELETE", `/api/timelines/${timeline.id}`))}>
+        删除这条时间线
+      </button>
+      <ErrorNote error={action.error} />
+    </div>
+  );
+}
+
+function ExportPanel({ timeline, state }: { timeline: Timeline; state: AppState }) {
+  const [short, setShort] = useState(1080);
+  const action = useAction();
+  const mine = state.exports.filter((e) => e.timelineId === timeline.id);
+  const total = timelineDuration(timeline);
+  return (
+    <div className="stack" style={{ gap: 10 }}>
+      {!state.ffmpeg.available && <div className="notice warn">这台电脑上没有找到 ffmpeg，导不出视频。装好 ffmpeg（在命令行里能直接运行 ffmpeg）后重启本程序。剪辑不受影响。</div>}
+      <div className="row">
+        <label className="pill">
+          清晰度
+          <select value={short} onChange={(e) => setShort(Number(e.target.value))}>
+            {[480, 720, 1080, 1440, 2160].map((s) => (
+              <option key={s} value={s}>
+                {s === 2160 ? "4K" : `${s}p`}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button type="button" className="btn primary" disabled={!state.ffmpeg.available || total === 0 || action.busy || mine.some((e) => e.status === "running")} onClick={() => void action.run(() => call("POST", `/api/timelines/${timeline.id}/export`, { short }))}>
+          导出 MP4
+        </button>
+      </div>
+      <span className="meta">
+        {total > 0 ? `一共 ${total.toFixed(1)} 秒，${timeline.fps} 帧。在本机渲染，不花钱。` : "时间线是空的。"}
+        {state.ffmpeg.version ? ` ffmpeg ${state.ffmpeg.version}` : ""}
+      </span>
+      <ErrorNote error={action.error} />
+      {mine.map((record) => (
+        <ExportRow key={record.id} record={record} />
+      ))}
+      <p className="meta">一次出多个画幅、平台预设、把字幕单独导出、导出成别的剪辑软件的工程，放在第 8 阶段。</p>
+    </div>
+  );
+}
+
+function ExportRow({ record }: { record: ExportRecord }) {
+  const action = useAction();
+  return (
+    <article className="stack" style={{ padding: 10, borderRadius: 10, background: "var(--surface)" }}>
+      <div className="row between">
+        <span className="name">
+          {record.width}×{record.height}
+        </span>
+        <span className={`tag ${record.status === "succeeded" ? "ok" : record.status === "failed" ? "bad" : record.status === "running" ? "ink" : ""}`}>{{ running: `导出中 ${record.progress}%`, succeeded: "导好了", failed: "没成功", cancelled: "已取消" }[record.status]}</span>
+      </div>
+      {record.status === "running" && (
+        <div className="bar" aria-hidden="true">
+          <div style={{ width: `${record.progress}%` }} />
+        </div>
+      )}
+      {record.url && <video src={record.url} controls preload="metadata" style={{ width: "100%", borderRadius: 8, background: "var(--ink)" }} aria-label="导出的视频" />}
+      {record.check && (
+        <span className="meta">
+          核对过文件：{record.check.seconds.toFixed(2)} 秒，{record.check.width}×{record.check.height}，{record.check.hasAudio ? "有声音" : "没有声音"}
+          {record.bytes ? `，${(record.bytes / 1e6).toFixed(1)} MB` : ""}
+          {record.check.problems.length === 0 ? "。和时间线对得上。" : ""}
+        </span>
+      )}
+      {record.status === "succeeded" && !record.check && <span className="meta">没有 ffprobe，导出的文件没有核对。</span>}
+      {[...(record.check?.problems ?? []), ...record.notes].map((note) => (
+        <div key={note} className="notice warn" style={{ fontWeight: 400 }}>
+          {note}
+        </div>
+      ))}
+      {record.error && <ErrorNote error={record.error} />}
+      <div className="row">
+        {record.url && (
+          <a className="btn sm primary" href={record.url} download={`${record.title}.mp4`}>
+            下载
+          </a>
+        )}
+        {record.status === "running" ? (
+          <button type="button" className="btn sm" onClick={() => void action.run(() => call("POST", `/api/exports/${record.id}/cancel`))}>
+            取消
+          </button>
+        ) : (
+          <button type="button" className="btn quiet sm" onClick={() => void action.run(() => call("DELETE", `/api/exports/${record.id}`))}>
+            删掉{record.url ? "这个文件" : "这条记录"}
+          </button>
+        )}
+      </div>
+      <ErrorNote error={action.error} />
+    </article>
+  );
+}
+
+function Versions({ timeline }: { timeline: Timeline }) {
+  const [name, setName] = useState("");
+  const action = useAction();
+  const base = `/api/timelines/${timeline.id}/versions`;
+  return (
+    <div className="stack" style={{ gap: 10 }}>
+      <form
+        className="row"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void action.run(async () => {
+            await call("POST", base, { name });
+            setName("");
+          });
+        }}
+      >
+        <input className="input" style={{ flex: 1 }} aria-label="版本的名字" placeholder="给这一版起个名字，比如：粗剪完成" value={name} onChange={(e) => setName(e.target.value)} />
+        <button type="submit" className="btn primary" disabled={action.busy}>
+          存一版
+        </button>
+      </form>
+      <span className="meta">助手动手改之前会自动留一版；恢复到某一版之前，也会先把当时的样子存下来。最多留 30 版，满了先挤掉最旧的自动留底。</span>
+      <ErrorNote error={action.error} />
+      {timeline.versions.length === 0 && <p className="muted">还没有存过版本。</p>}
+      {timeline.versions.map((v) => (
+        <div key={v.id} className="stack" style={{ padding: "8px 0", borderTop: "1px solid var(--divider)" }}>
+          <div className="row between">
+            <span className="name">{v.name}</span>
+            <span className="tag">{v.kind === "auto" ? "自动" : "你存的"}</span>
+          </div>
+          <span className="meta">
+            {new Date(v.at).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })} · {v.clips.length} 个片段，{timelineDuration(v).toFixed(1)} 秒
+          </span>
+          <div className="row">
+            <button type="button" className="btn sm" disabled={action.busy} onClick={() => void action.run(() => call("POST", `${base}/${v.id}/restore`))}>
+              恢复到这一版
+            </button>
+            <button type="button" className="btn quiet sm" disabled={action.busy} onClick={() => void action.run(() => call("DELETE", `${base}/${v.id}`))}>
+              删掉
+            </button>
+          </div>
+        </div>
+      ))}
+      <p className="meta">每隔一段时间自动存、两版之间逐条对比、给人审片，还没做。</p>
+    </div>
+  );
+}
+
+function Assistant({ timeline, state, selected }: { timeline: Timeline; state: AppState; selected: string[] }) {
+  const action = useAction();
+  const session = state.chats.find((c) => c.timelineId === timeline.id);
+  const names = useMemo(() => selected.flatMap((id) => timeline.clips.find((c) => c.id === id)?.name ?? []), [selected, timeline.clips]);
+  if (!state.assistantModelId) {
+    return (
+      <div className="notice warn stack">
+        <span>助手需要一个能调用工具的对话模型。接好后在模型列表里点“测一下”。</span>
+        <Link to="/settings/models" className="btn primary sm">
+          去接模型
+        </Link>
+      </div>
+    );
+  }
+  if (!session) {
+    return (
+      <div className="stack" style={{ gap: 10 }}>
+        <p className="muted">助手能看到每条轨上有哪些片段、多长、怎么接的，但它看不了画面、听不了声音。它要改时间线时会先把打算怎么改给你看；锁住的轨道它改不了。</p>
+        <button type="button" className="btn primary" disabled={action.busy} onClick={() => void action.run(() => call<ChatSession>("POST", "/api/chats", { projectId: timeline.projectId, timelineId: timeline.id }))}>
+          叫助手来
+        </button>
+        <ErrorNote error={action.error} />
+      </div>
+    );
+  }
+  return (
+    <>
+      <span className="meta">{names.length ? `正在看：${names.join("、")}` : "没选片段时，助手看的是整条时间线"}</span>
+      <Thread session={session} state={state} selected={selected} compact hint="比如：把每个镜头都剪到 3 秒以内；或者选中一个片段说“给它加个交叉溶解”。" />
+    </>
+  );
+}

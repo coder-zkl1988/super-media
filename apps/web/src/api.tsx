@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
-import type { Asset, CanvasDoc, ChatSession, ModelRecord, Script, Project, Provider, Settings, Task } from "@super-media/core";
+import type { Asset, CanvasDoc, ChatSession, ModelRecord, Script, Timeline, Project, Provider, Settings, Task } from "@super-media/core";
 
 export interface AppState {
   providers: Array<Provider & { keyHint: string }>;
@@ -13,6 +13,11 @@ export interface AppState {
   chats: ChatSession[];
   canvases: CanvasDoc[];
   scripts: Script[];
+  timelines: Timeline[];
+  exports: ExportRecord[];
+  timelineUndo: string[];
+  /** 这台电脑上有没有 ffmpeg。没有就不能导出。 */
+  ffmpeg: { available: boolean; version?: string };
   /** 正在整组执行的分镜组，形如 "画布编号:分组编号"。 */
   canvasRuns: string[];
   /** 现在可以撤销的画布。 */
@@ -22,9 +27,31 @@ export interface AppState {
 
 export interface Uploaded {
   url: string;
+  kind?: "image" | "video" | "audio";
   width: number;
   height: number;
+  seconds?: number | null;
   bytes: number;
+}
+
+/** 一次导出。和服务端 timeline.ts 里的 ExportRecord 是同一个形状。 */
+export interface ExportRecord {
+  id: string;
+  timelineId: string;
+  title: string;
+  status: "running" | "succeeded" | "failed" | "cancelled";
+  progress: number;
+  width: number;
+  height: number;
+  fps: number;
+  duration: number;
+  url?: string;
+  bytes?: number;
+  notes: string[];
+  check?: { seconds: number; width: number; height: number; hasAudio: boolean; problems: string[] };
+  error?: { message: string; raw?: string };
+  createdAt: string;
+  finishedAt?: string;
 }
 
 /** 把一张图片存到本地服务的媒体目录里。 */

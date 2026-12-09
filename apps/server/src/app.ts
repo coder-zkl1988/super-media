@@ -32,6 +32,7 @@ import { verifyChatModel } from "./verify";
 import { ChatManager } from "./agent";
 import { CanvasManager } from "./canvas";
 import { StoryManager } from "./story";
+import { TimelineManager } from "./timeline";
 
 export interface AppOptions {
   dataDir: string;
@@ -40,20 +41,24 @@ export interface AppOptions {
   webDir?: string;
   /** 多久去问一次模型服务做完了没有（毫秒）。测试里调小。 */
   pollMs?: number;
+  /** ffmpeg 和 ffprobe 的命令名或路径。不给就用环境里的。 */
+  bin?: { ffmpeg: string; ffprobe: string };
 }
 
 type Handler = (ctx: { req: IncomingMessage; res: ServerResponse; params: Record<string, string>; body: unknown }) => Promise<unknown> | unknown;
 
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
-export function createApp(options: AppOptions): { server: Server; store: Store; tasks: TaskManager; chats: ChatManager; canvases: CanvasManager; story: StoryManager } {
+export function createApp(options: AppOptions): { server: Server; store: Store; tasks: TaskManager; chats: ChatManager; canvases: CanvasManager; story: StoryManager; timelines: TimelineManager; ready: Promise<void> } {
   const store = new Store(options.dataDir);
   const { skills, problems } = loadSkills(options.skillsDir);
   for (const problem of problems) console.warn(`技能文件有问题，已跳过：${problem}`);
   const tasks = new TaskManager(store, () => skills, options.pollMs);
   const canvases = new CanvasManager(store, tasks);
-  const chats = new ChatManager(store, tasks, () => skills, canvases);
+  const timelines = new TimelineManager(store, tasks, options.bin);
+  const chats = new ChatManager(store, tasks, () => skills, canvases, timelines);
   const story = new StoryManager(store, tasks, () => skills, canvases);
+  const ready = timelines.detect();
   const routes: Array<{ method: string; pattern: RegExp; keys: string[]; handler: Handler }> = [];
 
   const on = (method: string, path: string, handler: Handler) => {
@@ -74,6 +79,12 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     chats: store.data.chats,
     canvases: store.data.canvases,
     scripts: store.data.scripts,
+    timelines: store.data.timelines,
+    exports: store.data.exports.slice(0, 30),
+    /** 现在可以撤销的时间线。 */
+    timelineUndo: store.data.timelines.filter((t) => timelines.canUndo(t.id)).map((t) => t.id),
+    /** 这台电脑上有没有 ffmpeg。没有就不能导出。 */
+    ffmpeg: timelines.ffmpeg,
     /** 正在整组执行的分镜组，形如 "画布编号:分组编号"。 */
     canvasRuns: canvases.runningGroups,
     /** 哪些画布现在可以撤销。 */
@@ -386,7 +397,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
   });
 
   // ---- 创作对话 ----
-  on("POST", "/api/chats", ({ body }) => chats.create(text(asObject(body).projectId), text(asObject(body).canvasId) || undefined));
+  on("POST", "/api/chats", ({ body }) => chats.create(text(asObject(body).projectId), text(asObject(body).canvasId) || undefined, text(asObject(body).timelineId) || undefined));
   on("POST", "/api/chats/:id/messages", ({ params, body }) => {
     const input = asObject(body);
     const selected = Array.isArray(input.selected) ? input.selected.filter((id): id is string => typeof id === "string").slice(0, 50) : [];
@@ -434,6 +445,33 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     const ids = asObject(body).shotIds;
     return story.keyframes(params.id!, Array.isArray(ids) ? ids.filter((x): x is string => typeof x === "string") : []);
   });
+
+  on("POST", "/api/scripts/:id/timeline", async ({ params }) => timelines.fromScript(story.find(params.id!)));
+
+  // ---- 时间线 ----
+
+  on("POST", "/api/timelines", ({ body }) => timelines.create(text(asObject(body).projectId), text(asObject(body).title), text(asObject(body).ratio) || "16:9"));
+  on("PATCH", "/api/timelines/:id", ({ params, body }) => {
+    const input = asObject(body);
+    return timelines.update(params.id!, { title: text(input.title) || undefined, ratio: text(input.ratio) || undefined, fps: typeof input.fps === "number" ? input.fps : undefined });
+  });
+  on("DELETE", "/api/timelines/:id", ({ params }) => {
+    timelines.remove(params.id!);
+    for (const chat of store.data.chats.filter((c) => c.timelineId === params.id)) chats.remove(chat.id);
+    return { ok: true };
+  });
+  on("POST", "/api/timelines/:id/ops", ({ params, body }) => timelines.apply(params.id!, asObject(body).ops));
+  on("POST", "/api/timelines/:id/undo", ({ params }) => timelines.undo(params.id!));
+  on("POST", "/api/timelines/:id/media", ({ params, body }) => {
+    const input = asObject(body);
+    return timelines.addMedia(params.id!, { src: text(input.src), name: text(input.name) || undefined, trackId: text(input.trackId) || undefined, start: typeof input.start === "number" ? input.start : undefined, duration: typeof input.duration === "number" ? input.duration : undefined });
+  });
+  on("POST", "/api/timelines/:id/versions", ({ params, body }) => timelines.saveVersion(params.id!, text(asObject(body).name)));
+  on("POST", "/api/timelines/:id/versions/:version/restore", ({ params }) => timelines.restoreVersion(params.id!, params.version!));
+  on("DELETE", "/api/timelines/:id/versions/:version", ({ params }) => timelines.removeVersion(params.id!, params.version!));
+  on("POST", "/api/timelines/:id/export", ({ params, body }) => timelines.startExport(params.id!, typeof asObject(body).short === "number" ? (asObject(body).short as number) : 1080));
+  on("POST", "/api/exports/:id/cancel", ({ params }) => (timelines.cancelExport(params.id!), { ok: true }));
+  on("DELETE", "/api/exports/:id", ({ params }) => (timelines.removeExport(params.id!), { ok: true }));
 
   // ---- 图片工具 ----
 
@@ -549,7 +587,9 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     if (!info && !media) return json(res, 400, { error: "这个文件认不出来。图片支持 PNG、JPEG、WebP；声音支持 MP3、WAV、M4A、OGG、FLAC；视频支持 MP4、MOV、WebM。" });
     const name = `up-${randomUUID()}.${info ? (info.format === "jpeg" ? "jpg" : info.format) : media!.ext}`;
     writeFileSync(join(store.mediaDir, name), bytes);
-    json(res, 200, { url: `/media/${name}`, kind: info ? "image" : media!.kind, width: info?.width ?? null, height: info?.height ?? null, seconds: media?.seconds ?? null, bytes: bytes.length });
+    // 非 MP4 的时长文件头里读不出来，有 ffprobe 就让它读。
+    const probed = media && media.seconds === null ? await timelines.probe(`/media/${name}`).catch(() => null) : null;
+    json(res, 200, { url: `/media/${name}`, kind: info ? "image" : media!.kind, width: info?.width ?? probed?.width ?? null, height: info?.height ?? probed?.height ?? null, seconds: media?.seconds ?? probed?.seconds ?? null, bytes: bytes.length });
   }
 
   function events(req: IncomingMessage, res: ServerResponse): void {
@@ -564,7 +604,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     });
   }
 
-  return { server, store, tasks, chats, canvases, story };
+  return { server, store, tasks, chats, canvases, story, timelines, ready };
 }
 
 function loadSkills(dir: string): { skills: Skill[]; problems: string[] } {

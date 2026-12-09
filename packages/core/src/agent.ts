@@ -181,3 +181,36 @@ export function canvasTaskText(overview: string, autonomy: Autonomy): string {
     overview,
   ].join("\n");
 }
+
+/** 时间线助手多出来的工具。 */
+export const TIMELINE_TOOLS: ToolSpec[] = [
+  {
+    type: "function",
+    function: { name: "timeline_get_state", description: "读时间线现在的样子：每条轨、每个片段的编号、起止时间、素材长度、转场和关键帧。系统提示里的概览是这一轮开始时的，改过之后要再读一次。", parameters: obj({}) },
+  },
+  {
+    type: "function",
+    function: {
+      name: "timeline_apply",
+      description:
+        "改时间线。把这次要做的所有改动写成一批操作一起交上来。用户没有设成“尽量自己做”时，这批改动会先给用户看，他同意了才执行；执行前程序会自动留一个版本，可以恢复。" +
+        "时间单位都是秒。操作类型：add_clip（kind 为 video、image、audio；src 用任务结果或素材的 /media/ 地址；可给 trackId、start、duration、offset，不给 start 就接在那条轨的末尾；视频和声音要给 sourceDuration）、" +
+        "move_clip（id、start，可加 trackId 换轨）、trim_clip（id、edge 为 start 或 end、to 是时间线上的秒数）、slip_clip（id、offset 是从素材的第几秒用起）、split_clip（id、at）、delete_clips（ids，ripple 为 true 时后面的片段往前合拢）、" +
+        "update_clip（id 加要改的：name、volume、fadeIn、fadeOut、transition{type: none|dissolve|dip, duration}、mask{shape: none|ellipse|rect, size, feather}）、set_key（id、prop 为 x|y|scale|opacity、t 是片段里的第几秒、v 是值，v 为 null 表示删掉这一帧）、" +
+        "add_track（kind 为 video 或 audio、name）、update_track（id 加 name、locked、off）、remove_track（id）。" +
+        "规则：同一条轨上的片段不能重叠；画面片段放画面轨，声音片段放声音轨；锁住的轨道你改不了，不要去试，告诉用户。靠上的画面轨盖住靠下的。",
+      parameters: obj({ summary: { type: "string", description: "一句话告诉用户你打算怎么改、为什么" }, ops: { type: "array", items: { type: "object" } } }, ["summary", "ops"]),
+    },
+  },
+];
+
+export function timelineTaskText(overview: string, autonomy: Autonomy): string {
+  return [
+    "你现在是一条时间线的剪辑助手。用户在时间线上排片段、修剪、加转场，你帮他看懂、修改这条时间线。",
+    autonomy === "free" ? "用户让你尽量自己做，timeline_apply 会直接执行。" : "timeline_apply 交上去的改动会先给用户看，他同意了才执行，这一轮到你提交为止。所以调用 timeline_apply 的同一条回复里，先用一两句话说清楚你打算怎么改、为什么。",
+    "你看不了视频、听不了声音。剪在哪、节奏对不对，只能根据片段的名字、时长和用户的描述来判断；拿不准就问，不要假装看过。",
+    "用户说“这个片段”“它”时，指的是概览后面列出的选中片段。",
+    "时间线现在的样子：",
+    overview,
+  ].join("\n");
+}

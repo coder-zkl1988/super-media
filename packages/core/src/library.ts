@@ -1,4 +1,5 @@
 import type { CanvasOp } from "./canvas";
+import type { TimelineOp } from "./timeline";
 /** 项目、资产、对话：第 2 阶段的数据。 */
 
 export interface Project {
@@ -80,7 +81,9 @@ export interface CanvasProposal {
   summary: string;
   /** 每个操作说成一句人话。 */
   lines: string[];
-  ops: CanvasOp[];
+  ops: CanvasOp[] | TimelineOp[];
+  /** 改的是什么。不写就是画布。 */
+  target?: "canvas" | "timeline";
   /** 改完后要接着生成的图片节点。 */
   run: string[];
   status: "pending" | "applied" | "rejected" | "failed";
@@ -106,7 +109,9 @@ export interface ChatSession {
   running: boolean;
   /** 这段对话是哪张画布的助手。普通的创作对话没有。 */
   canvasId?: string;
-  /** 用户发上一句话时在画布上选中的节点。 */
+  /** 这段对话是哪条时间线的助手。 */
+  timelineId?: string;
+  /** 用户发上一句话时在画布上选中的节点（或时间线上选中的片段）。 */
   selected?: string[];
 }
 
