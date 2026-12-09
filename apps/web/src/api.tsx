@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
-import type { Asset, CanvasDoc, ChatSession, ModelRecord, Project, Provider, Settings, Task } from "@super-media/core";
+import type { Asset, CanvasDoc, ChatSession, ModelRecord, Script, Project, Provider, Settings, Task } from "@super-media/core";
 
 export interface AppState {
   providers: Array<Provider & { keyHint: string }>;
@@ -12,6 +12,7 @@ export interface AppState {
   assets: Asset[];
   chats: ChatSession[];
   canvases: CanvasDoc[];
+  scripts: Script[];
   /** 正在整组执行的分镜组，形如 "画布编号:分组编号"。 */
   canvasRuns: string[];
   /** 现在可以撤销的画布。 */

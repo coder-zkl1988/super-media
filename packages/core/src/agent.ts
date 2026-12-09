@@ -153,7 +153,7 @@ export const CANVAS_TOOLS: ToolSpec[] = [
       name: "canvas_apply",
       description:
         "改画布。把这次要做的所有改动写成一批操作一起交上来，不要一个操作调一次。用户没有设成“尽量自己做”时，这批改动会先给用户看，他同意了才执行；这时调用会立刻返回“等用户决定”，你就停下来等，不要重复提交。" +
-        "操作类型：add_node（type 为 text、image、video、audio、note、group；文本和备忘用 text 填内容；图片用 prompt、ratio、count；视频用 prompt、ratio、seconds；声音节点 audioKind 为 speech 时用 text 填要念的稿子并用 voice 指定音色，为 music 时用 prompt 描述、seconds 定时长；可给 id、title、x、y，不给位置就自动排在右边）、" +
+        "操作类型：add_node（type 为 text、script、image、video、audio、note、group；文本、剧本和备忘用 text 填内容；图片用 prompt、ratio、count；视频用 prompt、ratio、seconds；声音节点 audioKind 为 speech 时用 text 填要念的稿子并用 voice 指定音色，为 music 时用 prompt 描述、seconds 定时长；可给 id、title、x、y，不给位置就自动排在右边）、" +
         "update_node（id 加要改的字段）、move_nodes（items 里每项 id 加 x、y 或 dx、dy）、delete_nodes（ids）、connect（from 上游、to 下游）、disconnect（id，或 from 加 to）、" +
         "group（ids、title，storyboard 为 true 就是按序号整组执行的分镜组）、ungroup（id）、set_group（ids、groupId，groupId 为 null 表示移出分组）。" +
         "规则：只有文本和图片能当上游；图片、视频、声音节点能接上游，声音节点只能接文本。文本上游的内容会拼进下游的提示词；图片连到图片是当参考图，图片连到视频是当首帧（连两张就是首帧和尾帧）。同一批里后面的操作可以引用前面新加节点的 id，所以要连线的新节点请自己起 id。" +

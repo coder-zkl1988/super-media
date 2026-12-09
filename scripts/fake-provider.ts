@@ -86,6 +86,46 @@ function canvasScripted(messages: Wire[]) {
   return { content: "（假接口的固定回复）画布已经改好，主图节点也生成了。假接口出的是纯色块。" };
 }
 
+/**
+ * 剧本和分镜的固定回答。这不是在“理解”剧本：划场是每两段一场，认对象是按几个写死的词去原文里找，
+ * 拆镜头是一句一个镜头，审看是每隔一个镜头判一次不过。只为了把流程和界面跑通。
+ */
+let reviewed = 0;
+function storyAnswer(text: string, hasImage: boolean): string | null {
+  if (text.includes("划成场")) {
+    const count = [...text.matchAll(/^\[(\d+)\] /gm)].length;
+    const scenes = [];
+    for (let start = 0; start < count; start += 2) scenes.push({ title: `第 ${scenes.length + 1} 场（假接口划的）`, start, end: Math.min(start + 1, count - 1) });
+    return JSON.stringify({ scenes });
+  }
+  if (text.includes("保持一致的东西")) {
+    const body = text.slice(text.lastIndexOf("{") + 1);
+    const sentence = (word: string) => body.split(/[。！？\n]/).find((s) => s.includes(word))?.trim();
+    const guesses: Array<[string, string, string]> = [["character", "阿岳", "男性，红色围巾"], ["character", "小满", "柴犬"], ["prop", "红色围巾", "红色"], ["scene", "雪山顶", "清晨，云海"]];
+    const objects = guesses.flatMap(([kind, name, look]) => (sentence(name) ? [{ kind, name, excerpt: sentence(name), look }] : []));
+    // 故意带一个原文里没有的，演示它会被去掉。
+    objects.push({ kind: "character", name: "向导老陈", excerpt: "老陈在营地等他们", look: "" });
+    return JSON.stringify({ objects });
+  }
+  if (text.includes("拆成镜头")) {
+    const source = text.slice(text.lastIndexOf("原文：") + 3);
+    const names = [...text.matchAll(/^- (\S+?)（/gm)].map((m) => m[1]!);
+    const sentences = source.split(/[。！？\n]/).map((s) => s.trim()).filter(Boolean).slice(0, 8);
+    const sizes = ["远景", "中景", "近景", "全景"];
+    const cameras = ["static", "push", "handheld", "follow"];
+    return JSON.stringify({
+      shots: sentences.map((s, i) => ({ excerpt: s, description: s, size: sizes[i % 4], camera: cameras[i % 4], objects: names.filter((n) => s.includes(n)), line: "", seconds: 4, acceptance: [`画面符合“${s.slice(0, 12)}”`, "没有多余的文字"] })),
+    });
+  }
+  if (hasImage && text.includes("验收要求")) {
+    reviewed += 1;
+    const criteria = [...text.matchAll(/^\d+\. (.+)$/gm)].map((m) => m[1]!);
+    const fail = reviewed % 2 === 0;
+    return JSON.stringify({ findings: criteria.map((criterion, i) => ({ criterion, ok: !(fail && i === 0), note: fail && i === 0 ? "（假接口）画面是一块纯色，看不到要求的内容。把主体和位置写得更具体" : "（假接口）没有真的看图" })) });
+  }
+  return null;
+}
+
 createServer(async (req, res) => {
   const chunks: Buffer[] = [];
   for await (const chunk of req) chunks.push(chunk as Buffer);
@@ -139,7 +179,10 @@ createServer(async (req, res) => {
     if (names.includes("canvas_apply")) return send({ choices: [{ message: canvasScripted(body.messages ?? []) }] });
     if (names.includes("generate_image")) return send({ choices: [{ message: scripted(body.messages ?? []) }] });
     if (body.tools) return send({ choices: [{ message: { content: null, tool_calls: [{ function: { name: "ping", arguments: '{"word":"hello"}' } }] } }] });
-    const last = String(body.messages?.at(-1)?.content ?? "");
+    const tail = body.messages?.at(-1)?.content;
+    const last = typeof tail === "string" ? tail : Array.isArray(tail) ? tail.filter((p: { type: string }) => p.type === "text").map((p: { text: string }) => p.text).join("\n") : "";
+    const story = storyAnswer(last, Array.isArray(tail) && tail.some((p: { type: string }) => p.type === "image_url"));
+    if (story) return send({ choices: [{ message: { content: story } }] });
     if (last.includes("改写成")) return send({ choices: [{ message: { content: JSON.stringify({ prompt: "(fake rewrite) a detailed English prompt would be here", note: "假接口：没有真的改写" }) } }] });
     return send({ choices: [{ message: { content: "收到" } }] });
   }

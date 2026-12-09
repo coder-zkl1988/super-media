@@ -235,6 +235,9 @@ function Board({ doc, docs, state, onPick, onCreate }: { doc: CanvasDoc; docs: C
           <button type="button" className="btn sm" onClick={() => add("text")}>
             文本
           </button>
+          <button type="button" className="btn sm" onClick={() => add("script")}>
+            剧本
+          </button>
           <button type="button" className="btn sm" onClick={() => add("image", { ratio: "1:1", count: 1 })}>
             图片
           </button>
@@ -265,7 +268,7 @@ function Board({ doc, docs, state, onPick, onCreate }: { doc: CanvasDoc; docs: C
             }}
           />
         </div>
-        <span className="meta">剧本节点在第 5 阶段加。</span>
+        <span className="meta">剧本节点可以把一段文字拆成一个分镜组。3D 节点在第 10 阶段加。</span>
         <CanvasMenu doc={doc} />
       </aside>
 
@@ -473,7 +476,7 @@ function NodeText({ node, ops }: { node: CanvasNode; ops: Ops }) {
     <textarea
       className="node-input"
       aria-label={`${node.title}的内容`}
-      placeholder={node.type === "note" ? "写给自己或同事看的，不会发给模型" : "写提示词。连到图片节点上会带进去"}
+      placeholder={node.type === "note" ? "写给自己或同事看的，不会发给模型" : node.type === "script" ? "贴一段剧本，然后在右边点“拆成分镜组”" : "写提示词。连到图片节点上会带进去"}
       value={text}
       onChange={(e) => setText(e.target.value)}
       onBlur={() => text !== (node.text ?? "") && void ops([{ type: "update_node", id: node.id, text }])}
@@ -502,6 +505,15 @@ function Inspector({ node, doc, state, ops }: { node: CanvasNode; doc: CanvasDoc
         <label htmlFor="n-title">{NODE_TYPE_LABEL[node.type]}节点的名字</label>
         <input id="n-title" className="input" value={title} onChange={(e) => setTitle(e.target.value)} onBlur={() => title.trim() && title !== node.title && patch({ title })} />
       </div>
+
+      {node.type === "script" && (
+        <>
+          <p className="muted">把这段文字拆成镜头，在画布上建一个分镜组，每个镜头一个图片节点，可以整组执行。要认真做一整集（划场、认角色、验收审看），去“分镜 · 剧本划场”。</p>
+          <button type="button" className="btn primary sm" style={{ alignSelf: "flex-start" }} disabled={action.busy || !node.text?.trim()} onClick={() => void action.run(() => call("POST", `/api/canvases/${doc.id}/nodes/${node.id}/breakdown`))}>
+            {action.busy ? "正在拆" : "拆成分镜组"}
+          </button>
+        </>
+      )}
 
       {node.type === "group" && (
         <>
