@@ -8,10 +8,11 @@
  * 做法参考了 infinite-canvas 的 packages/shared/src/canvas/ops。
  */
 
-export type CanvasNodeType = "text" | "image" | "video" | "audio" | "note" | "group";
+export type CanvasNodeType = "text" | "script" | "image" | "video" | "audio" | "note" | "group";
 
 export const NODE_TYPE_LABEL: Record<CanvasNodeType, string> = {
   text: "文本",
+  script: "剧本",
   image: "图片",
   video: "视频",
   audio: "声音",
@@ -90,6 +91,7 @@ export class CanvasError extends Error {}
 
 const SIZE: Record<CanvasNodeType, { w: number; h: number }> = {
   text: { w: 260, h: 150 },
+  script: { w: 320, h: 260 },
   image: { w: 280, h: 340 },
   video: { w: 300, h: 320 },
   audio: { w: 260, h: 200 },
@@ -171,7 +173,7 @@ export function normalizeOps(doc: CanvasDoc, input: unknown, makeId: () => strin
       case "add_node": {
         const from = ((op.node as Record<string, unknown> | undefined) ?? op) as Record<string, unknown>;
         const type = (from.type === "add_node" ? from.nodeType : from.type) as CanvasNodeType;
-        if (!(type in SIZE)) fail("节点类型只能是 text、image、video、audio、note、group。");
+        if (!(type in SIZE)) fail("节点类型只能是 text、script、image、video、audio、note、group。");
         const size = SIZE[type];
         const patch = readPatch(from);
         const node: CanvasNode = {
@@ -420,7 +422,7 @@ export function describeCanvas(doc: CanvasDoc, statusOf: (node: CanvasNode) => s
   const lines = doc.nodes.map((n) => {
     const parts = [`${n.id}`, NODE_TYPE_LABEL[n.type] + (n.storyboard ? "（分镜组）" : ""), `「${n.title}」`, `位置 ${Math.round(n.x)},${Math.round(n.y)} 大小 ${Math.round(n.w)}×${Math.round(n.h)}`];
     if (n.groupId) parts.push(`在分组 ${n.groupId} 里${n.order ? `，第 ${n.order} 个` : ""}`);
-    if (n.type === "text" || n.type === "note") parts.push(`内容：${clip(n.text, 120) || "空"}`);
+    if (n.type === "text" || n.type === "note" || n.type === "script") parts.push(`内容：${clip(n.text, 120) || "空"}`);
     if (n.type === "image") parts.push(`提示词：${clip(n.prompt, 120) || "空"}`, `比例 ${n.ratio ?? "1:1"}，${n.count ?? 1} 张`, statusOf(n));
     if (n.type === "video") parts.push(`提示词：${clip(n.prompt, 120) || "空"}`, `比例 ${n.ratio ?? "16:9"}，${n.seconds ?? 5} 秒`, statusOf(n));
     if (n.type === "audio") parts.push(n.audioKind === "music" ? `音乐：${clip(n.prompt, 120) || "空"}，${n.seconds ?? 30} 秒` : `配音稿：${clip(n.text, 120) || "空"}，音色 ${n.voice || "没选"}`, statusOf(n));

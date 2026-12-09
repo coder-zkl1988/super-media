@@ -15,6 +15,8 @@ import { Agents } from "./pages/Agents";
 import { Canvas } from "./pages/Canvas";
 import { ImageTools } from "./pages/ImageTools";
 import { VideoGen } from "./pages/VideoGen";
+import { Scenes } from "./pages/Scenes";
+import { Shots } from "./pages/Shots";
 import { Audio } from "./pages/Audio";
 import { Character } from "./pages/Character";
 
@@ -27,6 +29,8 @@ const BUILT: Record<string, ReactNode> = {
   "/settings/agents": <Agents />,
   "/canvas": <Canvas />,
   "/canvas/image-tools": <ImageTools />,
+  "/story": <Shots />,
+  "/story/scenes": <Scenes />,
   "/story/video": <VideoGen />,
   "/story/audio": <Audio />,
   "/story/character": <Character />,

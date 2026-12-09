@@ -1,0 +1,486 @@
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import {
+  StoryError,
+  assembleSystemPrompt,
+  clampScenes,
+  divideMessages,
+  extractMessages,
+  mergeScene,
+  nextSpot,
+  paragraphs,
+  readDivision,
+  readObjects,
+  readReview,
+  readShots,
+  reviewMessages,
+  sceneText,
+  selectModel,
+  shotPrompt,
+  shotsMessages,
+  splitScene,
+  SHOT_SIZES,
+  CAMERA_MOVES,
+  type Asset,
+  type CanvasDoc,
+  type ModelRecord,
+  type PlannedShot,
+  type Script,
+  type Shot,
+  type ShotPlanInput,
+  type ShotReview,
+  type ShotSize,
+  type Skill,
+  type StoryObject,
+  type Task,
+} from "@super-media/core";
+import type { CanvasManager } from "./canvas";
+import { ApiError, chat, type ChatContent, type Endpoint } from "./openai";
+import type { Store } from "./store";
+import { RequestError, type TaskManager } from "./tasks";
+
+const id = () => randomUUID().slice(0, 8);
+
+/**
+ * 剧本和分镜的服务端。
+ *
+ * 划场、认对象、拆镜头这三步要问对话模型，可能要等几十秒，所以都是“先标记正在做、做完写回”，
+ * 界面靠事件推送看到结果。模型交回来的东西一律先过 core 里的检查再用。
+ * 关键帧一出来就自动让能看图的模型对着验收要求审一遍，不过关的镜头会被标出来。
+ */
+export class StoryManager {
+  /** 正在审的关键帧任务，避免同一张图审两遍。 */
+  private reviewing = new Set<string>();
+
+  constructor(
+    private store: Store,
+    private tasks: TaskManager,
+    private skills: () => Skill[],
+    private canvases: CanvasManager,
+  ) {
+    for (const script of store.data.scripts) {
+      if (script.working) {
+        script.working = undefined;
+        script.error = { message: "上次程序关掉时这一步还没做完，再点一次。" };
+      }
+    }
+    tasks.on("change", () => this.reviewFinished());
+  }
+
+  find(scriptId: string): Script {
+    const script = this.store.data.scripts.find((s) => s.id === scriptId);
+    if (!script) throw new RequestError("找不到这份剧本。");
+    return script;
+  }
+
+  create(projectId: string, title: string, text: string): Script {
+    if (!this.store.data.projects.some((p) => p.id === projectId)) throw new RequestError("找不到这个项目。");
+    const now = new Date().toISOString();
+    const count = this.store.data.scripts.filter((s) => s.projectId === projectId).length;
+    const script: Script = { id: id(), projectId, title: title.trim().slice(0, 80) || `剧本 ${count + 1}`, text: text.slice(0, 200_000), scenes: [], objects: [], shots: [], ratio: "16:9", stale: false, createdAt: now, updatedAt: now };
+    this.store.data.scripts.unshift(script);
+    this.changed(script);
+    return script;
+  }
+
+  update(scriptId: string, input: { title?: string; text?: string; ratio?: string }): Script {
+    const script = this.find(scriptId);
+    if (script.working) throw new RequestError(`${script.working}，等它做完再改。`);
+    if (input.title?.trim()) script.title = input.title.trim().slice(0, 80);
+    if (input.ratio && /^\d+:\d+$/.test(input.ratio)) script.ratio = input.ratio;
+    if (typeof input.text === "string" && input.text !== script.text) {
+      script.text = input.text.slice(0, 200_000);
+      if (script.scenes.length) {
+        // 场次是按段落编号记的。原文一改，范围可能就对不上了：先保证不越界，再提醒用户重新确认。
+        script.scenes = clampScenes(script.scenes, paragraphs(script.text).length);
+        const alive = new Set(script.scenes.map((s) => s.id));
+        script.shots = script.shots.filter((shot) => alive.has(shot.sceneId));
+        script.stale = true;
+      }
+    }
+    this.changed(script);
+    return script;
+  }
+
+  remove(scriptId: string): void {
+    this.find(scriptId);
+    this.store.data.scripts = this.store.data.scripts.filter((s) => s.id !== scriptId);
+    this.store.save();
+    this.tasks.emit("change");
+  }
+
+  /** 手动改场次：拆开、并入上一场、改名、写怎么拍、确认范围没问题。 */
+  sceneOp(scriptId: string, input: Record<string, unknown>): Script {
+    const script = this.find(scriptId);
+    const sceneId = String(input.sceneId ?? "");
+    try {
+      if (input.op === "split") {
+        script.scenes = splitScene(script.scenes, sceneId, Number(input.at), id());
+      } else if (input.op === "merge") {
+        const merged = mergeScene(script.scenes, sceneId);
+        script.scenes = merged.scenes;
+        script.shots = script.shots.map((shot) => (shot.sceneId === sceneId ? { ...shot, sceneId: merged.into } : shot));
+      } else if (input.op === "edit") {
+        const scene = script.scenes.find((s) => s.id === sceneId);
+        if (!scene) throw new StoryError("找不到这一场。");
+        if (typeof input.title === "string" && input.title.trim()) scene.title = input.title.trim().slice(0, 80);
+        if (typeof input.note === "string") scene.note = input.note.slice(0, 2000);
+      } else if (input.op === "confirm") {
+        script.stale = false;
+      } else if (input.op === "whole") {
+        // 不想让模型划，整篇当一场。
+        const count = paragraphs(script.text).length;
+        if (count === 0) throw new StoryError("剧本还是空的。");
+        script.scenes = [{ id: id(), title: "第 1 场", start: 0, end: count - 1, note: "" }];
+        script.shots = [];
+        script.stale = false;
+      } else {
+        throw new StoryError("不认识的操作。");
+      }
+    } catch (error) {
+      throw error instanceof StoryError ? new RequestError(error.message) : error;
+    }
+    this.changed(script);
+    return script;
+  }
+
+  private chatModel(vision = false): { model: ModelRecord; endpoint: Endpoint } | null {
+    const { models, settings, providers } = this.store.data;
+    const pool = vision ? models.filter((m) => m.modes.includes("vision")) : models;
+    const model = selectModel(pool, { category: "chat", mode: vision ? "vision" : "text", preference: settings.preference.chat }).chosen?.model;
+    const provider = model && providers.find((p) => p.id === model.providerId);
+    const apiKey = model && this.store.key(model.providerId);
+    return model && provider && apiKey ? { model, endpoint: { baseUrl: provider.baseUrl, apiKey } } : null;
+  }
+
+  private async ask(task: string, messages: Array<{ role: "user"; content: ChatContent }>, vision = false): Promise<string> {
+    const picked = this.chatModel(vision);
+    if (!picked) throw new RequestError(vision ? "没有能看图的对话模型。" : "这一步需要一个对话模型。去“设置 · 模型与接口”接一个。");
+    const system = assembleSystemPrompt({ models: this.store.data.models, skills: this.skills(), task });
+    return (await chat(picked.endpoint, picked.model.name, [{ role: "system", content: system }, ...messages], { timeoutMs: 180_000 })).text;
+  }
+
+  /** 标记“正在做”，在后台做完，把结果或者失败原因写回剧本。 */
+  private work(script: Script, label: string, job: () => Promise<void>): Script {
+    if (script.working) throw new RequestError(`${script.working}，等它做完。`);
+    if (!this.chatModel()) throw new RequestError("这一步需要一个对话模型。去“设置 · 模型与接口”接一个。");
+    script.working = label;
+    script.error = undefined;
+    this.changed(script);
+    void job()
+      .catch((error: unknown) => {
+        script.error =
+          error instanceof StoryError || error instanceof ApiError ? { message: error.message, raw: error.raw } : { message: error instanceof Error ? error.message : String(error) };
+      })
+      .finally(() => {
+        script.working = undefined;
+        // 剧本可能在等的时候被删了。
+        if (this.store.data.scripts.includes(script)) this.changed(script);
+      });
+    return script;
+  }
+
+  divide(scriptId: string): Script {
+    const script = this.find(scriptId);
+    const count = paragraphs(script.text).length;
+    if (count === 0) throw new RequestError("先把剧本贴进来。");
+    return this.work(script, "正在划场", async () => {
+      const text = script.text;
+      const scenes = readDivision(await this.ask("把一份剧本划成场。", divideMessages(text)), count);
+      if (script.text !== text) throw new StoryError("划场的时候原文被改了，这次的结果没有用上。再点一次。");
+      // 重新划场后，原来的镜头对不上新的场了，清掉。已经生成的图还在任务里。
+      script.scenes = scenes.map((s) => ({ ...s, id: id(), note: "" }));
+      script.shots = [];
+      script.stale = false;
+    });
+  }
+
+  /** 这个项目里和认出来的对象同名同类的资产。 */
+  private matchAsset(script: Script, kind: StoryObject["kind"], name: string): Asset | undefined {
+    return this.store.data.assets.find((a) => !a.deletedAt && a.kind === kind && a.name === name && (a.projectId === null || a.projectId === script.projectId));
+  }
+
+  extract(scriptId: string): Script {
+    const script = this.find(scriptId);
+    if (!script.text.trim()) throw new RequestError("先把剧本贴进来。");
+    return this.work(script, "正在从原文里认角色、场景和道具", async () => {
+      const known = this.store.data.assets.filter((a) => !a.deletedAt && ["character", "scene", "prop"].includes(a.kind) && (a.projectId === null || a.projectId === script.projectId)).map((a) => ({ kind: a.kind, name: a.name }));
+      const { objects, dropped } = readObjects(await this.ask("从剧本里认出要保持一致的角色、场景和道具。", extractMessages(script.text, known)), script.text);
+      // 用户已经表过态的（采用或忽略）保留原样，只补新认出来的。
+      const kept = script.objects.filter((o) => o.status !== "found");
+      const fresh = objects
+        .filter((o) => !kept.some((k) => k.kind === o.kind && k.name === o.name))
+        .map((o): StoryObject => {
+          const asset = this.matchAsset(script, o.kind, o.name);
+          return { ...o, id: id(), status: asset ? "adopted" : "found", assetId: asset?.id };
+        });
+      script.objects = [...kept, ...fresh];
+      if (dropped > 0) script.error = { message: `模型列的对象里有 ${dropped} 个在原文里找不到出处，已经去掉了。` };
+    });
+  }
+
+  objectAction(scriptId: string, objectId: string, action: string, assetId?: string): Script {
+    const script = this.find(scriptId);
+    const object = script.objects.find((o) => o.id === objectId);
+    if (!object) throw new RequestError("找不到这个对象。");
+    if (action === "ignore") {
+      object.status = "ignored";
+      object.assetId = undefined;
+    } else if (action === "restore") {
+      object.status = "found";
+    } else if (action === "link") {
+      const asset = this.store.data.assets.find((a) => a.id === assetId && !a.deletedAt);
+      if (!asset) throw new RequestError("找不到要关联的资产。");
+      object.status = "adopted";
+      object.assetId = asset.id;
+    } else if (action === "adopt") {
+      // 同名同类的已经有了就直接关联，不重复建。
+      const existing = this.matchAsset(script, object.kind, object.name);
+      const asset: Asset = existing ?? {
+        id: id(),
+        code: this.store.nextAssetCode(),
+        projectId: script.projectId,
+        kind: object.kind,
+        name: object.name,
+        description: object.look,
+        tags: ["来自剧本"],
+        images: [],
+        rating: 0,
+        createdAt: new Date().toISOString(),
+      };
+      if (!existing) this.store.data.assets.unshift(asset);
+      object.status = "adopted";
+      object.assetId = asset.id;
+    } else {
+      throw new RequestError("不认识的操作。");
+    }
+    this.changed(script);
+    return script;
+  }
+
+  /** 一段视频最长能几秒：看接的视频模型，没接或没填就按 10 秒。 */
+  private maxSeconds(): number {
+    const limits = this.store.data.models.filter((m) => m.category === "video" && m.enabled).map((m) => m.limits.maxSeconds ?? 10);
+    return limits.length ? Math.max(...limits) : 10;
+  }
+
+  private planInput(script: Script, text: string, title: string, note: string): ShotPlanInput {
+    const objects = script.objects.filter((o) => o.status === "adopted").map((o) => ({ name: o.name, kind: o.kind, look: this.store.data.assets.find((a) => a.id === o.assetId)?.description || o.look }));
+    return { text, title, note, objects, maxSeconds: this.maxSeconds() };
+  }
+
+  planShots(scriptId: string, sceneId: string): Script {
+    const script = this.find(scriptId);
+    const scene = script.scenes.find((s) => s.id === sceneId);
+    if (!scene) throw new RequestError("找不到这一场。");
+    return this.work(script, `正在给“${scene.title}”拆镜头`, async () => {
+      const input = this.planInput(script, sceneText(script, scene), scene.title, scene.note);
+      const planned = readShots(await this.ask("把一场戏拆成镜头。", shotsMessages(input)), input);
+      const shots = planned.map((p) => this.toShot(script, scene.id, p));
+      // 这一场原来的镜头整组换掉，别的场不动。
+      const at = script.shots.findIndex((s) => s.sceneId === scene.id);
+      const others = script.shots.filter((s) => s.sceneId !== scene.id);
+      const insert = at < 0 ? this.insertIndex(script, scene.id, others) : Math.min(at, others.length);
+      script.shots = [...others.slice(0, insert), ...shots, ...others.slice(insert)];
+      const unquoted = planned.filter((p) => p.unquoted).length;
+      if (unquoted > 0) script.error = { message: `有 ${unquoted} 个镜头，模型给的出处在原文里找不到，出处已清空。看看这几个镜头是不是原文里有的。` };
+    });
+  }
+
+  /** 新一场的镜头该插在哪：排在它前面那些场的镜头之后。 */
+  private insertIndex(script: Script, sceneId: string, shots: Shot[]): number {
+    const order = script.scenes.map((s) => s.id);
+    const mine = order.indexOf(sceneId);
+    const index = shots.findIndex((s) => order.indexOf(s.sceneId) > mine);
+    return index < 0 ? shots.length : index;
+  }
+
+  private toShot(script: Script, sceneId: string, p: PlannedShot): Shot {
+    const { objects, unquoted: _unquoted, ...rest } = p;
+    return { ...rest, id: id(), sceneId, objectIds: objects.flatMap((name) => script.objects.find((o) => o.name === name && o.status === "adopted")?.id ?? []) };
+  }
+
+  addShot(scriptId: string, sceneId: string): Script {
+    const script = this.find(scriptId);
+    if (!script.scenes.some((s) => s.id === sceneId)) throw new RequestError("找不到这一场。");
+    const shot: Shot = { id: id(), sceneId, excerpt: "", description: "", size: "中景", camera: "static", objectIds: [], line: "", seconds: 4, acceptance: [] };
+    const lastOfScene = script.shots.map((s) => s.sceneId).lastIndexOf(sceneId);
+    const at = lastOfScene < 0 ? this.insertIndex(script, sceneId, script.shots) : lastOfScene + 1;
+    script.shots.splice(at, 0, shot);
+    this.changed(script);
+    return script;
+  }
+
+  patchShot(scriptId: string, shotId: string, input: Record<string, unknown>): Script {
+    const script = this.find(scriptId);
+    const shot = this.shot(script, shotId);
+    if (typeof input.description === "string") shot.description = input.description.slice(0, 1000);
+    if (typeof input.line === "string") shot.line = input.line.slice(0, 500);
+    if ((SHOT_SIZES as readonly string[]).includes(input.size as string)) shot.size = input.size as ShotSize;
+    if (CAMERA_MOVES.some((c) => c.id === input.camera)) shot.camera = input.camera as string;
+    if (typeof input.seconds === "number" && Number.isFinite(input.seconds)) shot.seconds = Math.min(120, Math.max(1, Math.round(input.seconds)));
+    if (Array.isArray(input.acceptance)) shot.acceptance = input.acceptance.filter((a): a is string => typeof a === "string").map((a) => a.trim().slice(0, 200)).filter(Boolean).slice(0, 8);
+    if (Array.isArray(input.objectIds)) shot.objectIds = input.objectIds.filter((o): o is string => typeof o === "string" && script.objects.some((x) => x.id === o));
+    if (input.move === "up" || input.move === "down") {
+      const i = script.shots.indexOf(shot);
+      const j = input.move === "up" ? i - 1 : i + 1;
+      // 只在同一场里挪，不跨场。
+      if (script.shots[j]?.sceneId === shot.sceneId) [script.shots[i], script.shots[j]] = [script.shots[j]!, script.shots[i]!];
+    }
+    this.changed(script);
+    return script;
+  }
+
+  removeShot(scriptId: string, shotId: string): Script {
+    const script = this.find(scriptId);
+    this.shot(script, shotId);
+    script.shots = script.shots.filter((s) => s.id !== shotId);
+    this.changed(script);
+    return script;
+  }
+
+  private shot(script: Script, shotId: string): Shot {
+    const shot = script.shots.find((s) => s.id === shotId);
+    if (!shot) throw new RequestError("找不到这个镜头。");
+    return shot;
+  }
+
+  /** 出一个镜头的关键帧。出场对象关联的资产会被引用，设定和参考图由任务那边附上。 */
+  keyframe(scriptId: string, shotId: string, count = 1): Task {
+    const script = this.find(scriptId);
+    const shot = this.shot(script, shotId);
+    if (!shot.description.trim()) throw new RequestError("这个镜头还没写画面。");
+    const assetIds = shot.objectIds.flatMap((o) => script.objects.find((x) => x.id === o)?.assetId ?? []);
+    const task = this.tasks.createImage({ prompt: shotPrompt(shot), ratio: script.ratio, count, modelId: "auto", rewrite: true, assetIds }, { projectId: script.projectId });
+    shot.keyframeTaskId = task.id;
+    shot.review = undefined;
+    this.changed(script);
+    return task;
+  }
+
+  /** 批量出关键帧。某一个发不出去（比如没写画面）不影响别的，把原因一起带回去。 */
+  keyframes(scriptId: string, shotIds: string[]): { started: number; skipped: Array<{ shotId: string; reason: string }> } {
+    const skipped: Array<{ shotId: string; reason: string }> = [];
+    let started = 0;
+    for (const shotId of shotIds) {
+      try {
+        this.keyframe(scriptId, shotId);
+        started += 1;
+      } catch (error) {
+        if (!(error instanceof RequestError)) throw error;
+        // 没有图片模型这种谁都过不去的问题，第一个就直接报出来。
+        if (started === 0 && skipped.length === 0 && shotIds.length > 0 && /模型/.test(error.message)) throw error;
+        skipped.push({ shotId, reason: error.message });
+      }
+    }
+    return { started, skipped };
+  }
+
+  /** 用关键帧当首帧出这个镜头的视频。 */
+  video(scriptId: string, shotId: string): Task {
+    const script = this.find(scriptId);
+    const shot = this.shot(script, shotId);
+    const keyframe = this.tasks.tasks.find((t) => t.id === shot.keyframeTaskId);
+    const first = keyframe?.outputs[(keyframe.pick ?? 1) - 1]?.url ?? keyframe?.outputs[0]?.url;
+    if (!first) throw new RequestError("先出这个镜头的关键帧，视频要拿它当首帧。");
+    const assetIds = shot.objectIds.flatMap((o) => script.objects.find((x) => x.id === o)?.assetId ?? []);
+    const task = this.tasks.createVideo(
+      { prompt: shot.description, ratio: script.ratio, count: 1, modelId: "auto", rewrite: true, assetIds, video: { mode: "image", seconds: shot.seconds, resolution: "720p", withAudio: false, camera: shot.camera, first } },
+      { projectId: script.projectId },
+    );
+    shot.videoTaskId = task.id;
+    this.changed(script);
+    return task;
+  }
+
+  /** 关键帧一出来就审。每次任务状态有变化都会来看一眼有没有新出的图。 */
+  private reviewFinished(): void {
+    for (const script of this.store.data.scripts) {
+      for (const shot of script.shots) {
+        const taskId = shot.keyframeTaskId;
+        if (!taskId || shot.review?.taskId === taskId || this.reviewing.has(taskId)) continue;
+        const task = this.tasks.tasks.find((t) => t.id === taskId);
+        if (task?.status === "succeeded" && task.outputs.length > 0) void this.review(script.id, shot.id);
+      }
+    }
+  }
+
+  /** 让能看图的模型对着验收要求看关键帧。审不成（没有模型、回的看不懂）就如实记成“没审成”，不当成通过。 */
+  async review(scriptId: string, shotId: string): Promise<Script> {
+    const script = this.find(scriptId);
+    const shot = this.shot(script, shotId);
+    const task = this.tasks.tasks.find((t) => t.id === shot.keyframeTaskId);
+    if (!task || task.status !== "succeeded" || task.outputs.length === 0) throw new RequestError("这个镜头还没有出好的关键帧。");
+    if (this.reviewing.has(task.id)) return script;
+    this.reviewing.add(task.id);
+    const index = task.pick ?? 1;
+    const base = { at: new Date().toISOString(), taskId: task.id, index };
+    let review: ShotReview;
+    try {
+      if (shot.acceptance.length === 0) {
+        review = { ...base, verdict: "unknown", findings: [], reason: "这个镜头没有写验收要求，没法审。" };
+      } else if (!this.chatModel(true)) {
+        review = { ...base, verdict: "unknown", findings: [], reason: "没有能看图的对话模型，画面内容没有检查。接一个并点“测一下”。" };
+      } else {
+        const output = task.outputs[index - 1] ?? task.outputs[0]!;
+        const file = this.tasks.mediaFile(output.url);
+        const type = file.endsWith(".jpg") ? "image/jpeg" : file.endsWith(".webp") ? "image/webp" : "image/png";
+        const objects = shot.objectIds.flatMap((o) => {
+          const object = script.objects.find((x) => x.id === o);
+          return object ? [{ name: object.name, look: this.store.data.assets.find((a) => a.id === object.assetId)?.description || object.look }] : [];
+        });
+        const reply = await this.ask(
+          "审看一张生成的关键帧：对照验收要求逐条给结论。",
+          [{ role: "user", content: [{ type: "text", text: reviewMessages(shot, objects, 1) }, { type: "image_url", image_url: { url: `data:${type};base64,${readFileSync(file).toString("base64")}` } }] }],
+          true,
+        );
+        review = { ...base, ...readReview(reply, shot.acceptance) };
+        if (review.verdict === "unknown") review.reason = "有的要求模型说看不出来，或者没给结论。你自己看一眼。";
+      }
+    } catch (error) {
+      review = { ...base, verdict: "unknown", findings: [], reason: `没审成：${error instanceof Error ? error.message : String(error)}` };
+    } finally {
+      this.reviewing.delete(task.id);
+    }
+    // 等模型的时候镜头可能被删了，或者又重新出了图。
+    const current = this.store.data.scripts.find((s) => s.id === scriptId)?.shots.find((s) => s.id === shotId);
+    if (current && current.keyframeTaskId === review.taskId) {
+      current.review = review;
+      this.changed(script);
+    }
+    return script;
+  }
+
+  /**
+   * 画布上的剧本节点：把它的文字拆成镜头，在画布上建一个分镜组，每个镜头一个图片节点。
+   * 这里不经过划场和认对象，是给“贴一小段就想看分镜”的人用的；要认真做一集，去剧本划场。
+   */
+  async breakdown(canvasId: string, nodeId: string): Promise<CanvasDoc> {
+    const doc = this.canvases.find(canvasId);
+    const node = doc.nodes.find((n) => n.id === nodeId);
+    if (!node || node.type !== "script") throw new RequestError("找不到这个剧本节点。");
+    const text = node.text?.trim() ?? "";
+    if (!text) throw new RequestError("剧本节点里还没有文字。");
+    const input: ShotPlanInput = { text, title: node.title, note: "", objects: [], maxSeconds: this.maxSeconds() };
+    let planned: PlannedShot[];
+    try {
+      planned = readShots(await this.ask("把一段剧本拆成镜头。", shotsMessages(input)), input);
+    } catch (error) {
+      if (error instanceof StoryError) throw new ApiError(error.message, null, error.raw);
+      throw error;
+    }
+    const spot = nextSpot(doc);
+    const tag = id();
+    const ids = planned.map((_, i) => `shot-${tag}-${i + 1}`);
+    return this.canvases.apply(canvasId, [
+      ...planned.map((p, i) => ({ type: "add_node", nodeType: "image", id: ids[i], title: `镜头 ${String(i + 1).padStart(2, "0")}`, prompt: shotPrompt(p), ratio: "16:9", count: 1, x: spot.x + (i % 4) * 310, y: spot.y + Math.floor(i / 4) * 390 })),
+      { type: "group", ids, title: `分镜 · ${node.title}`, storyboard: true },
+    ]);
+  }
+
+  private changed(script: Script): void {
+    script.updatedAt = new Date().toISOString();
+    this.store.save();
+    this.tasks.emit("change");
+  }
+}

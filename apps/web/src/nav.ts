@@ -44,8 +44,8 @@ export const AREAS: Area[] = [
   {
     label: "分镜",
     screens: [
-      { path: "/story/scenes", label: "剧本划场", phase: 5, will: ["把剧本划成场次并对上原文", "智能体改稿逐条接受或撤回"] },
-      { path: "/story", label: "镜头表", phase: 5, will: ["每个镜头的景别、运镜、资产、对白", "批量出关键帧，生成前检查和估价"] },
+      { path: "/story/scenes", label: "剧本划场" },
+      { path: "/story", label: "镜头表" },
       { path: "/story/video", label: "视频生成" },
       { path: "/story/character", label: "角色造型" },
       { path: "/story/audio", label: "声音" },

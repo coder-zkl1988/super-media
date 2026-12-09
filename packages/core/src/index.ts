@@ -12,3 +12,4 @@ export * from "./canvas";
 export * from "./imagetools";
 export * from "./protocols";
 export * from "./video";
+export * from "./story";

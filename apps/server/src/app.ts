@@ -31,6 +31,7 @@ import { RequestError, TaskManager } from "./tasks";
 import { verifyChatModel } from "./verify";
 import { ChatManager } from "./agent";
 import { CanvasManager } from "./canvas";
+import { StoryManager } from "./story";
 
 export interface AppOptions {
   dataDir: string;
@@ -45,13 +46,14 @@ type Handler = (ctx: { req: IncomingMessage; res: ServerResponse; params: Record
 
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
-export function createApp(options: AppOptions): { server: Server; store: Store; tasks: TaskManager; chats: ChatManager; canvases: CanvasManager } {
+export function createApp(options: AppOptions): { server: Server; store: Store; tasks: TaskManager; chats: ChatManager; canvases: CanvasManager; story: StoryManager } {
   const store = new Store(options.dataDir);
   const { skills, problems } = loadSkills(options.skillsDir);
   for (const problem of problems) console.warn(`技能文件有问题，已跳过：${problem}`);
   const tasks = new TaskManager(store, () => skills, options.pollMs);
   const canvases = new CanvasManager(store, tasks);
   const chats = new ChatManager(store, tasks, () => skills, canvases);
+  const story = new StoryManager(store, tasks, () => skills, canvases);
   const routes: Array<{ method: string; pattern: RegExp; keys: string[]; handler: Handler }> = [];
 
   const on = (method: string, path: string, handler: Handler) => {
@@ -71,6 +73,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     assets: store.data.assets,
     chats: store.data.chats,
     canvases: store.data.canvases,
+    scripts: store.data.scripts,
     /** 正在整组执行的分镜组，形如 "画布编号:分组编号"。 */
     canvasRuns: canvases.runningGroups,
     /** 哪些画布现在可以撤销。 */
@@ -407,6 +410,31 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
   on("POST", "/api/canvases/:id/groups/:node/run", ({ params }) => canvases.runGroup(params.id!, params.node!));
   on("POST", "/api/canvases/:id/groups/:node/stop", ({ params }) => (canvases.stopGroup(params.id!, params.node!), { ok: true }));
 
+  on("POST", "/api/canvases/:id/nodes/:node/breakdown", ({ params }) => story.breakdown(params.id!, params.node!));
+
+  // ---- 剧本和分镜 ----
+
+  on("POST", "/api/scripts", ({ body }) => story.create(text(asObject(body).projectId), text(asObject(body).title), typeof asObject(body).text === "string" ? (asObject(body).text as string) : ""));
+  on("PATCH", "/api/scripts/:id", ({ params, body }) => {
+    const input = asObject(body);
+    return story.update(params.id!, { title: text(input.title) || undefined, text: typeof input.text === "string" ? input.text : undefined, ratio: text(input.ratio) || undefined });
+  });
+  on("DELETE", "/api/scripts/:id", ({ params }) => (story.remove(params.id!), { ok: true }));
+  on("POST", "/api/scripts/:id/divide", ({ params }) => story.divide(params.id!));
+  on("POST", "/api/scripts/:id/extract", ({ params }) => story.extract(params.id!));
+  on("POST", "/api/scripts/:id/scenes", ({ params, body }) => story.sceneOp(params.id!, asObject(body)));
+  on("POST", "/api/scripts/:id/objects/:object", ({ params, body }) => story.objectAction(params.id!, params.object!, text(asObject(body).action), text(asObject(body).assetId) || undefined));
+  on("POST", "/api/scripts/:id/scenes/:scene/shots", ({ params, body }) => (asObject(body).blank === true ? story.addShot(params.id!, params.scene!) : story.planShots(params.id!, params.scene!)));
+  on("PATCH", "/api/scripts/:id/shots/:shot", ({ params, body }) => story.patchShot(params.id!, params.shot!, asObject(body)));
+  on("DELETE", "/api/scripts/:id/shots/:shot", ({ params }) => story.removeShot(params.id!, params.shot!));
+  on("POST", "/api/scripts/:id/shots/:shot/keyframe", ({ params, body }) => story.keyframe(params.id!, params.shot!, typeof asObject(body).count === "number" ? (asObject(body).count as number) : 1));
+  on("POST", "/api/scripts/:id/shots/:shot/video", ({ params }) => story.video(params.id!, params.shot!));
+  on("POST", "/api/scripts/:id/shots/:shot/review", ({ params }) => story.review(params.id!, params.shot!));
+  on("POST", "/api/scripts/:id/keyframes", ({ params, body }) => {
+    const ids = asObject(body).shotIds;
+    return story.keyframes(params.id!, Array.isArray(ids) ? ids.filter((x): x is string => typeof x === "string") : []);
+  });
+
   // ---- 图片工具 ----
 
   on("POST", "/api/image-tools", ({ body }) => {
@@ -536,7 +564,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     });
   }
 
-  return { server, store, tasks, chats, canvases };
+  return { server, store, tasks, chats, canvases, story };
 }
 
 function loadSkills(dir: string): { skills: Skill[]; problems: string[] } {
