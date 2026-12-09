@@ -149,7 +149,7 @@ async function readImage(item: { b64_json?: unknown; url?: unknown }, signal?: A
  */
 export async function editImages(
   endpoint: Endpoint,
-  request: { model: string; prompt: string; count: number; size: string; image: Uint8Array; imageType: string; mask?: Uint8Array },
+  request: { model: string; prompt: string; count: number; size: string; image: Uint8Array; imageType: string; mask?: Uint8Array; more?: Array<{ bytes: Uint8Array; type: string }> },
   signal?: AbortSignal,
 ): Promise<GeneratedImage[]> {
   const images: GeneratedImage[] = [];
@@ -161,7 +161,14 @@ export async function editImages(
     form.set("prompt", request.prompt);
     form.set("n", String(attempts === 1 ? request.count : 1));
     form.set("size", request.size);
-    form.set("image", new Blob([request.image], { type: request.imageType }), request.imageType === "image/jpeg" ? "image.jpg" : "image.png");
+    const name = (type: string, i: number) => `image${i || ""}.${type === "image/jpeg" ? "jpg" : "png"}`;
+    if (request.more?.length) {
+      // 多张图时字段名带方括号，这是接口对“一组图”的写法。
+      form.append("image[]", new Blob([request.image], { type: request.imageType }), name(request.imageType, 0));
+      request.more.forEach((m, i) => form.append("image[]", new Blob([m.bytes], { type: m.type }), name(m.type, i + 1)));
+    } else {
+      form.set("image", new Blob([request.image], { type: request.imageType }), name(request.imageType, 0));
+    }
     if (request.mask) form.set("mask", new Blob([request.mask], { type: "image/png" }), "mask.png");
     const body = (await call(endpoint, "/images/edits", { form, timeoutMs: 300_000, signal })) as { data?: Array<{ b64_json?: unknown; url?: unknown }> };
     if (!Array.isArray(body.data) || body.data.length === 0) throw new ApiError("改图接口没有返回图片", 200, JSON.stringify(body).slice(0, 2000));

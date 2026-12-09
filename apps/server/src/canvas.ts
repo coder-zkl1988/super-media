@@ -4,6 +4,7 @@ import {
   applyOps,
   composeNode,
   emptyCanvas,
+  isRunnable,
   normalizeOps,
   storyboardMembers,
   type CanvasDoc,
@@ -137,29 +138,44 @@ export class CanvasManager {
     if (node.src) return "有图（直接放上来的）";
     const task = node.taskId ? this.tasks.tasks.find((t) => t.id === node.taskId) : undefined;
     if (!task) return "还没生成";
-    const label = { awaiting_approval: "等用户批准", queued: "排队中", running: "生成中", succeeded: `已生成 ${task.outputs.length} 张`, failed: `没成功：${task.error?.message ?? ""}`, cancelled: "已取消" }[task.status];
+    const label = { awaiting_approval: "等用户批准", queued: "排队中", running: "生成中", succeeded: `已生成 ${task.outputs.length} 个结果`, failed: `没成功：${task.error?.message ?? ""}`, cancelled: "已取消" }[task.status];
     return `${label}（任务 ${task.id}）`;
   }
 
   /**
-   * 跑一个图片节点。提示词 = 节点自己的 + 上游文本；上游有图片时拿第一张当参考去改图。
-   * 没有能改图的模型时不拦着，退回成只按文字生成，并把这件事写在任务上。
+   * 跑一个节点。提示词 = 节点自己的 + 上游文本。
+   * 图片节点：上游有图片时拿第一张当参考去改图；没有能改图的模型时不拦着，退回成只按文字生成，并把这件事写在任务上。
+   * 视频节点：上游一张图是首帧，两张是首尾帧。声音节点：配音或音乐。
    */
   runNode(canvasId: string, nodeId: string, options: { chatId?: string; holdReason?: string } = {}): Task {
     const doc = this.find(canvasId);
     const node = doc.nodes.find((n) => n.id === nodeId);
     if (!node) throw new RequestError("找不到这个节点。");
-    if (node.type !== "image") throw new RequestError("只有图片节点可以生成。");
+    if (!isRunnable(node)) throw new RequestError("只有图片、视频、声音节点可以生成。");
     const { prompt, images } = composeNode(doc, node);
-    if (!prompt) throw new RequestError(`“${node.title}”还没有提示词。在节点里写一句，或者连一个文本节点给它。`);
+    if (!prompt) throw new RequestError(`“${node.title}”还没有${node.type === "audio" && node.audioKind !== "music" ? "要念的稿子" : "提示词"}。在节点里写一句，或者连一个文本节点给它。`);
 
-    const reference = images.map((n) => ({ node: n, url: this.imageOf(n) })).find((r) => r.url);
-    const waiting = images.filter((n) => !this.imageOf(n));
-    if (images.length > 0 && !reference) throw new RequestError(`上游的“${waiting[0]!.title}”还没有图。先把它生成出来。`);
-    const canEdit = this.store.data.models.some((m) => m.category === "image" && m.enabled && m.modes.includes("image-edit"));
-    const base = { prompt, ratio: node.ratio || "1:1", count: node.count ?? 1, rewrite: true };
+    const ready = images.map((n) => ({ node: n, url: this.imageOf(n) }));
+    const waiting = ready.find((r) => !r.url);
+    if (waiting) throw new RequestError(`上游的“${waiting.node.title}”还没有图。先把它生成出来。`);
+    const reference = ready[0];
     const where = { projectId: doc.projectId, canvasId, nodeId, chatId: options.chatId, holdReason: options.holdReason };
+    const base = { prompt, ratio: node.ratio || (node.type === "video" ? "16:9" : "1:1"), count: node.count ?? 1, modelId: node.modelId || "auto", rewrite: true };
 
+    if (node.type === "video") {
+      const mode = ready.length >= 2 ? "first-last" : ready.length === 1 ? "image" : "text";
+      const task = this.tasks.createVideo({ ...base, video: { mode, seconds: node.seconds ?? 5, resolution: "720p", withAudio: false, first: ready[0]?.url, last: ready.length >= 2 ? ready[1]!.url : undefined } }, where);
+      if (ready.length > 2) this.note(task, `上游连了 ${ready.length} 张图，只用了前两张当首帧和尾帧`);
+      return task;
+    }
+    if (node.type === "audio") {
+      if (node.audioKind === "music") return this.tasks.createMusic({ ...base, music: { seconds: node.seconds ?? 30, kind: "music" } }, where);
+      // 音色可以是模型自带的名字，也可以是一个音色资产。
+      const asset = this.store.data.assets.find((a) => a.id === node.voice && a.voice && !a.deletedAt);
+      return this.tasks.createSpeech({ ...base, modelId: asset?.voice!.modelId ?? base.modelId, speech: { voice: asset?.voice!.voiceId ?? node.voice ?? "", speed: 1 } }, where);
+    }
+
+    const canEdit = this.store.data.models.some((m) => m.category === "image" && m.enabled && m.modes.includes("image-edit"));
     if (reference && canEdit) {
       // 指定的模型不会改图时让程序另挑一个会的，而不是直接失败。
       const chosen = this.store.data.models.find((m) => m.id === node.modelId);
@@ -168,7 +184,7 @@ export class CanvasManager {
       if (images.length > 1) this.note(task, `上游连了 ${images.length} 张图，只用了“${reference.node.title}”这一张当参考`);
       return task;
     }
-    const task = this.tasks.createImage({ ...base, modelId: node.modelId || "auto" }, where);
+    const task = this.tasks.createImage(base, where);
     if (reference) this.note(task, "上游的图片没有用上：没有接能改图的模型，这次只按文字生成");
     return task;
   }
@@ -186,7 +202,7 @@ export class CanvasManager {
     const key = `${canvasId}:${groupId}`;
     if (this.groupRuns.has(key)) throw new RequestError("这一组正在执行。");
     const members = storyboardMembers(doc, groupId);
-    if (members.length === 0) throw new RequestError("这一组里没有图片节点。");
+    if (members.length === 0) throw new RequestError("这一组里没有能生成的节点。");
     const controller = new AbortController();
     this.groupRuns.set(key, controller);
     this.changed();

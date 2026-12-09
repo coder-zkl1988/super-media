@@ -213,7 +213,7 @@ test("图片工具：上传、按工具改图；做不了的工具照实说", as
     assert.match(noModel.data.error, /勾上/);
 
     await t.api("PATCH", `/api/models/${encodeURIComponent(t.imageModel)}`, { modes: ["text-to-image", "image-edit"] });
-    assert.match((await t.api("POST", "/api/image-tools", { ...input, tool: "upscale" })).data.error, /现在做不了/);
+    assert.match((await t.api("POST", "/api/image-tools", { ...input, tool: "upscale" })).data.error, /要接一个专门的模型/);
     assert.match((await t.api("POST", "/api/image-tools", { ...input, tool: "erase" })).data.error, /先涂出/);
     assert.match((await t.api("POST", "/api/image-tools", { ...input, tool: "relight" })).data.error, /先选一个预设/);
     assert.match((await t.api("POST", "/api/image-tools", { ...input, tool: "relight", preset: "backlight", source: "/media/../db.json" })).data.error, /找不到要处理的那张图/);

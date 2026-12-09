@@ -115,7 +115,7 @@ function Create({ projectId, onDone }: { projectId: string; onDone: () => void }
         <div className="field">
           <label htmlFor="nk">类别</label>
           <select id="nk" className="input" style={{ width: "auto" }} value={kind} onChange={(e) => setKind(e.target.value as AssetKind)}>
-            {KINDS.map((k) => (
+            {KINDS.filter((k) => k !== "voice").map((k) => (
               <option key={k} value={k}>
                 {ASSET_KIND_LABEL[k]}
               </option>

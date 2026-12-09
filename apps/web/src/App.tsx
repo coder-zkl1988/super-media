@@ -14,6 +14,9 @@ import { Agents } from "./pages/Agents";
 
 import { Canvas } from "./pages/Canvas";
 import { ImageTools } from "./pages/ImageTools";
+import { VideoGen } from "./pages/VideoGen";
+import { Audio } from "./pages/Audio";
+import { Character } from "./pages/Character";
 
 const BUILT: Record<string, ReactNode> = {
   "/": <QuickGenerate />,
@@ -24,6 +27,9 @@ const BUILT: Record<string, ReactNode> = {
   "/settings/agents": <Agents />,
   "/canvas": <Canvas />,
   "/canvas/image-tools": <ImageTools />,
+  "/story/video": <VideoGen />,
+  "/story/audio": <Audio />,
+  "/story/character": <Character />,
 };
 
 export function App() {

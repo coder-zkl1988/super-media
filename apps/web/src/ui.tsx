@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { STATUS_LABEL, type Task } from "@super-media/core";
+import { STATUS_LABEL, type Task, type TaskOutput } from "@super-media/core";
 import type { CallError } from "./api";
 
 export function Num({ children, className = "" }: { children: ReactNode; className?: string }) {
@@ -81,4 +81,25 @@ export function Icon({ name, size = 16 }: { name: "play" | "search" | "check" | 
       {paths[name]}
     </svg>
   );
+}
+
+/** 一个生成结果：图片、视频或声音，各用各的播放方式。 */
+export function Media({ output, alt, className = "shot" }: { output: TaskOutput; alt: string; className?: string }) {
+  if (output.kind === "video") return <video className={className} src={output.url} controls preload="metadata" aria-label={alt} />;
+  if (output.kind === "audio") return <audio src={output.url} controls preload="metadata" aria-label={alt} style={{ width: "100%" }} />;
+  return (
+    <a href={output.url} target="_blank" rel="noreferrer">
+      <img className={className} src={output.url} alt={alt} loading="lazy" />
+    </a>
+  );
+}
+
+/** 任务量的说法：图片说几张，视频说几个候选和几秒，声音说几秒或几个字。 */
+export function taskAmount(task: Task): string {
+  const r = task.request;
+  if (task.kind === "video") return `${r.count > 1 ? `${r.count} 个候选 · ` : ""}${r.video?.seconds ?? "?"} 秒 · ${r.ratio}`;
+  if (task.kind === "speech") return `${r.prompt.length} 个字 · ${r.speech?.voice ?? ""}`;
+  if (task.kind === "music") return `${r.music?.kind === "sfx" ? "音效" : "音乐"} · ${r.music?.seconds ?? "?"} 秒`;
+  if (task.kind === "voice") return "克隆声音";
+  return `${r.count} 张 · ${r.ratio}`;
 }

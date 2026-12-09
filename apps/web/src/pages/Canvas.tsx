@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointer
 import { Link } from "react-router";
 import { NODE_TYPE_LABEL, composeNode, parentsOf, storyboardMembers, type CanvasDoc, type CanvasNode, type CanvasNodeType, type ChatSession, type Task } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState } from "../api";
-import { ErrorNote, Icon, Num, Seg, StatusTag } from "../ui";
+import { ErrorNote, Icon, Media, Num, Seg, StatusTag } from "../ui";
+import { voicesOf } from "./Audio";
 import { Thread } from "./Lab";
 import { ResultCard } from "./QuickGenerate";
 
@@ -237,6 +238,15 @@ function Board({ doc, docs, state, onPick, onCreate }: { doc: CanvasDoc; docs: C
           <button type="button" className="btn sm" onClick={() => add("image", { ratio: "1:1", count: 1 })}>
             图片
           </button>
+          <button type="button" className="btn sm" onClick={() => add("video", { ratio: "16:9", seconds: 5 })}>
+            视频
+          </button>
+          <button type="button" className="btn sm" onClick={() => add("audio", { audioKind: "speech", title: "配音" })}>
+            配音
+          </button>
+          <button type="button" className="btn sm" onClick={() => add("audio", { audioKind: "music", title: "音乐", seconds: 30 })}>
+            音乐
+          </button>
           <button type="button" className="btn sm" onClick={() => add("note")}>
             备忘
           </button>
@@ -255,7 +265,7 @@ function Board({ doc, docs, state, onPick, onCreate }: { doc: CanvasDoc; docs: C
             }}
           />
         </div>
-        <span className="meta">视频、音频、剧本节点在第 4、5 阶段加。</span>
+        <span className="meta">剧本节点在第 5 阶段加。</span>
         <CanvasMenu doc={doc} />
       </aside>
 
@@ -410,20 +420,27 @@ function NodeView({ node, doc, state, selected, onDrag, onLink, onSelect, ops }:
   const task = state.tasks.find((t) => t.id === node.taskId);
   const image = imageOf(node, state.tasks);
   const busy = task?.status === "queued" || task?.status === "running";
+  const output = task?.outputs[(task.pick ?? node.pick ?? 1) - 1] ?? task?.outputs[0];
+  const waiting = <div className={`shot empty${node.type === "audio" ? " slim" : ""}`}>{busy ? (task?.step ?? "排队中") : task?.status === "awaiting_approval" ? "等你确认" : task?.status === "failed" ? "没成功" : "还没生成"}</div>;
+  const summary =
+    node.type === "audio" && node.audioKind !== "music"
+      ? node.text || (parentsOf(doc, node.id).some((p) => p.type === "text") ? "念上游文本节点的内容" : "没写稿子（可以连一个文本节点）")
+      : node.prompt || (node.src ? "直接放上来的图片" : "没写提示词");
+  const params = node.type === "video" ? `${node.ratio ?? "16:9"} · ${node.seconds ?? 5} 秒` : node.type === "audio" ? (node.audioKind === "music" ? `音乐 · ${node.seconds ?? 30} 秒` : `配音 · ${node.voice ? (state.assets.find((a) => a.id === node.voice)?.name ?? node.voice) : "没选音色"}`) : `${node.ratio ?? "1:1"} · ${node.count ?? 1} 张`;
   return (
     <div className={`node ${node.type}${selected ? " on" : ""}`} style={style} data-node={node.id} onPointerDown={(e) => e.stopPropagation()} onClick={onSelect}>
       {head}
-      {node.type === "image" ? (
+      {node.type === "image" || node.type === "video" || node.type === "audio" ? (
         <>
-          {image ? <img className="shot" src={image} alt={node.title} draggable={false} /> : <div className="shot empty">{busy ? (task?.step ?? "排队中") : task?.status === "awaiting_approval" ? "等你确认" : task?.status === "failed" ? "没成功" : "还没生成"}</div>}
+          {node.type === "image" ? image ? <img className="shot" src={image} alt={node.title} draggable={false} /> : waiting : output ? <Media output={output} alt={node.title} /> : waiting}
           {task?.status === "running" && (
             <div className="bar busy" aria-hidden="true">
               <div />
             </div>
           )}
-          <p className="node-text">{node.prompt || (node.src ? "直接放上来的图片" : "没写提示词")}</p>
+          <p className="node-text">{summary}</p>
           <div className="row between">
-            {task ? <StatusTag task={task} /> : <span className="meta">{node.ratio ?? "1:1"} · {node.count ?? 1} 张</span>}
+            {task ? <StatusTag task={task} /> : <span className="meta">{params}</span>}
             {!node.src && (
               <button
                 type="button"
@@ -473,11 +490,11 @@ function Inspector({ node, doc, state, ops }: { node: CanvasNode; doc: CanvasDoc
   const patch = (fields: Record<string, unknown>) => void ops([{ type: "update_node", id: node.id, ...fields }]);
   const task = state.tasks.find((t) => t.id === node.taskId);
   const parents = parentsOf(doc, node.id);
-  const candidates = doc.nodes.filter((n) => (n.type === "text" || n.type === "image") && n.id !== node.id && !parents.includes(n));
+  const candidates = doc.nodes.filter((n) => (n.type === "text" || (n.type === "image" && node.type !== "audio")) && n.id !== node.id && !parents.includes(n));
   const groups = doc.nodes.filter((n) => n.type === "group");
   const image = imageOf(node, state.tasks);
   const models = state.models.filter((m) => m.category === "image" && m.enabled);
-  const composed = node.type === "image" ? composeNode(doc, node) : null;
+  const composed = node.type === "image" || node.type === "video" || node.type === "audio" ? composeNode(doc, node) : null;
 
   return (
     <div className="stack" style={{ gap: 10 }}>
@@ -496,6 +513,51 @@ function Inspector({ node, doc, state, ops }: { node: CanvasNode; doc: CanvasDoc
             <button type="button" className="btn sm" onClick={() => void ops([{ type: "ungroup", id: node.id }])}>
               解散分组
             </button>
+          </div>
+        </>
+      )}
+
+      {node.type === "audio" && node.audioKind !== "music" && <SpeechFields node={node} state={state} patch={patch} />}
+
+      {(node.type === "video" || (node.type === "audio" && node.audioKind === "music")) && (
+        <>
+          <div className="field">
+            <label htmlFor="n-prompt2">{node.type === "video" ? "画面里发生什么" : "风格、乐器、情绪"}</label>
+            <textarea id="n-prompt2" className="input" style={{ height: 96, padding: "8px 12px" }} value={prompt} onChange={(e) => setPrompt(e.target.value)} onBlur={() => prompt !== (node.prompt ?? "") && patch({ prompt })} />
+          </div>
+          <div className="row">
+            {node.type === "video" && (
+              <label className="pill">
+                比例
+                <select value={node.ratio ?? "16:9"} onChange={(e) => patch({ ratio: e.target.value })}>
+                  {RATIOS.map((r) => (
+                    <option key={r}>{r}</option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <label className="pill">
+              时长
+              <select value={node.seconds ?? (node.type === "video" ? 5 : 30)} onChange={(e) => patch({ seconds: Number(e.target.value) })}>
+                {(node.type === "video" ? [3, 4, 5, 6, 8, 10, 12, 15] : [15, 30, 60, 120]).map((n) => (
+                  <option key={n} value={n}>
+                    {n} 秒
+                  </option>
+                ))}
+              </select>
+            </label>
+            {node.type === "video" && (
+              <label className="pill">
+                候选
+                <select value={node.count ?? 1} onChange={(e) => patch({ count: Number(e.target.value) })}>
+                  {[1, 2, 3, 4].map((n) => (
+                    <option key={n} value={n}>
+                      {n} 个
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
           </div>
         </>
       )}
@@ -540,9 +602,9 @@ function Inspector({ node, doc, state, ops }: { node: CanvasNode; doc: CanvasDoc
         </>
       )}
 
-      {node.type === "image" && (
+      {(node.type === "image" || node.type === "video" || node.type === "audio") && (
         <div className="stack">
-          <span className="meta">上游（文本会拼进提示词，图片当参考）</span>
+          <span className="meta">{node.type === "video" ? "上游（文本会拼进提示词；一张图是首帧，两张是首帧和尾帧）" : node.type === "audio" ? "上游（文本会接在后面）" : "上游（文本会拼进提示词，图片当参考）"}</span>
           {parents.length === 0 && <span className="muted">还没有连上游。</span>}
           {parents.map((p) => (
             <div key={p.id} className="row between">
@@ -603,14 +665,14 @@ function Inspector({ node, doc, state, ops }: { node: CanvasNode; doc: CanvasDoc
         </label>
       )}
 
-      {node.type === "image" && (
+      {(node.type === "image" || node.type === "video" || node.type === "audio") && (
         <div className="row">
           {!node.src && (
             <button type="button" className="btn primary sm" disabled={action.busy || task?.status === "running" || task?.status === "queued"} onClick={() => void action.run(() => call("POST", `/api/canvases/${doc.id}/nodes/${node.id}/run`))}>
               {task ? "再生成一次" : "生成"}
             </button>
           )}
-          {image && (
+          {image && node.type === "image" && (
             <Link className="btn sm" to={`/canvas/image-tools?src=${encodeURIComponent(image)}&canvas=${doc.id}&node=${node.id}`}>
               用图片工具处理
             </Link>
@@ -619,7 +681,7 @@ function Inspector({ node, doc, state, ops }: { node: CanvasNode; doc: CanvasDoc
       )}
       <ErrorNote error={action.error} />
 
-      {task && task.outputs.length > 1 && (
+      {task && task.kind === "image" && task.outputs.length > 1 && (
         <div className="stack">
           <span className="meta">点一张设为主图，下游用的是主图</span>
           <div className="row" style={{ gap: 6 }}>
@@ -633,6 +695,34 @@ function Inspector({ node, doc, state, ops }: { node: CanvasNode; doc: CanvasDoc
       )}
       {task && <ResultCard task={task} />}
     </div>
+  );
+}
+
+/** 配音节点的稿子和音色。 */
+function SpeechFields({ node, state, patch }: { node: CanvasNode; state: AppState; patch: (fields: Record<string, unknown>) => void }) {
+  const [text, setText] = useState(node.text ?? "");
+  useEffect(() => setText(node.text ?? ""), [node.text]);
+  const tts = state.models.find((m) => m.category === "speech" && m.enabled && m.modes.includes("tts"));
+  const voices = [...voicesOf(tts).map((v) => ({ value: v, label: v })), ...state.assets.filter((a) => a.kind === "voice" && !a.deletedAt).map((a) => ({ value: a.id, label: `${a.name}（克隆）` }))];
+  return (
+    <>
+      <div className="field">
+        <label htmlFor="n-say">要念的稿子</label>
+        <textarea id="n-say" className="input" style={{ height: 96, padding: "8px 12px" }} value={text} onChange={(e) => setText(e.target.value)} onBlur={() => text !== (node.text ?? "") && patch({ text })} />
+      </div>
+      <label className="pill" style={{ alignSelf: "flex-start" }}>
+        音色
+        <select value={node.voice ?? ""} onChange={(e) => patch({ voice: e.target.value })}>
+          <option value="">选一个</option>
+          {voices.map((v) => (
+            <option key={v.value} value={v.value}>
+              {v.label}
+            </option>
+          ))}
+        </select>
+      </label>
+      {!tts && <span className="meta">还没有能配音的模型。</span>}
+    </>
   );
 }
 

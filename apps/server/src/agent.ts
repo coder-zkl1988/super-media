@@ -5,6 +5,7 @@ import {
   AGENT_TOOLS,
   ASSET_KIND_LABEL,
   CANVAS_TOOLS,
+  TASK_KIND_LABEL,
   canvasTaskText,
   describeCanvas,
   describeOps,
@@ -22,6 +23,7 @@ import {
   type PlanStep,
   type Skill,
   type Task,
+  type VideoModeId,
 } from "@super-media/core";
 import { ApiError, chat, type ChatContent, type WireMessage } from "./openai";
 import type { CanvasManager } from "./canvas";
@@ -288,9 +290,42 @@ export class ChatManager {
           this.changed();
           return;
         }
+        case "generate_video":
+        case "generate_speech":
+        case "generate_music": {
+          const where = { projectId: session.projectId, chatId: session.id, holdReason: this.store.data.settings.autonomy === "ask" ? "你设了每一步都先问" : undefined };
+          const frame = (key: string) => {
+            const id = str(key);
+            if (!id) return undefined;
+            const url = this.tasks.tasks.find((t) => t.id === id)?.outputs.find((o) => !o.kind || o.kind === "image")?.url;
+            if (!url) throw new RequestError(`任务 ${id} 没有可以当画面用的图。`);
+            return url;
+          };
+          const num = (key: string, fallback: number) => (typeof args[key] === "number" ? (args[key] as number) : fallback);
+          const base = { prompt: str("prompt"), ratio: str("ratio") || "16:9", count: 1, modelId: "auto", rewrite: false };
+          const task =
+            call.name === "generate_video"
+              ? this.tasks.createVideo(
+                  {
+                    ...base,
+                    count: num("candidates", 1),
+                    assetIds: Array.isArray(args.asset_ids) ? this.resolveAssets(args.asset_ids) : [],
+                    video: { mode: (str("mode") || (str("last_task_id") ? "first-last" : str("first_task_id") ? "image" : "text")) as VideoModeId, seconds: num("seconds", 5), resolution: "720p", withAudio: false, first: frame("first_task_id"), last: frame("last_task_id") },
+                  },
+                  where,
+                )
+              : call.name === "generate_speech"
+                ? this.tasks.createSpeech({ ...base, prompt: str("text"), speech: this.voiceOf(str("voice"), num("speed", 1), str("instructions")) }, where)
+                : this.tasks.createMusic({ ...base, music: { seconds: num("seconds", 30), kind: args.kind === "sfx" ? "sfx" : "music" } }, where);
+          const item = this.pushTool(session, call, args, "正在生成…", { taskId: task.id });
+          item.result = describeTask(await this.tasks.wait(task.id, signal, 45 * 60_000));
+          this.changed();
+          return;
+        }
         case "look_at_result": {
           const task = this.tasks.tasks.find((t) => t.id === str("task_id"));
           if (!task) return void this.pushTool(session, call, args, "没有这个任务。");
+          if (task.kind !== "image") return void this.pushTool(session, call, args, `这个任务出的是${TASK_KIND_LABEL[task.kind]}，你看不了也听不了。如实告诉用户让他自己检查。技术检查的结果：${describeTask(task)}`);
           if (task.outputs.length === 0) return void this.pushTool(session, call, args, `这个任务没有图片可看：${describeTask(task)}`);
           if (!canSee) {
             return void this.pushTool(session, call, args, `你用的对话模型不能看图，没法检查画面内容。技术检查的结果：${describeTask(task)}。请如实告诉用户画面内容没有检查。`);
@@ -344,6 +379,12 @@ export class ChatManager {
       .filter((a) => !kind || a.kind === kind)
       .filter((a) => !q || `${a.name} ${a.description} ${a.tags.join(" ")} ${a.code}`.toLowerCase().includes(q))
       .slice(0, 30);
+  }
+
+  /** 音色可以是模型自带的名字，也可以是一个音色资产的 id 或编号。 */
+  private voiceOf(voice: string, speed: number, instructions: string): { voice: string; speed: number; instructions?: string } {
+    const asset = this.store.data.assets.find((a) => !a.deletedAt && a.voice && (a.id === voice || a.code === voice));
+    return { voice: asset?.voice!.voiceId ?? voice, speed, instructions: instructions || undefined };
   }
 
   /** 模型给的可能是 id，也可能是 A-0007 这样的编号，两种都认。认不出的丢掉。 */
@@ -433,8 +474,15 @@ function describeAsset(a: Asset): string {
 /** 给模型看的任务结果：状态、每张图的尺寸和技术检查发现的问题。 */
 function describeTask(task: Task): string {
   if (task.status === "succeeded") {
-    const images = task.outputs.map((o, i) => `第 ${i + 1} 张 ${o.width ?? "?"}×${o.height ?? "?"}${o.issues.length ? `，问题：${o.issues.join("；")}` : ""}`).join("；");
-    return `任务 ${task.id} 已完成。${images}。花费 ${task.cost === null ? "未知" : `¥${task.cost}`}。`;
+    const cost = `花费 ${task.cost === null ? "未知" : `¥${task.cost}`}。`;
+    if (task.kind === "voice") return `任务 ${task.id} 已完成。克隆出的音色编号是 ${task.text}。${cost}`;
+    const outputs = task.outputs
+      .map((o, i) => {
+        const what = o.kind === "video" || o.kind === "audio" ? `第 ${i + 1} 个${o.seconds ? ` ${o.seconds} 秒` : ""}` : `第 ${i + 1} 张 ${o.width ?? "?"}×${o.height ?? "?"}`;
+        return `${what}${o.issues.length ? `，问题：${o.issues.join("；")}` : ""}`;
+      })
+      .join("；");
+    return `任务 ${task.id} 已完成${task.kind === "image" ? "" : `（${TASK_KIND_LABEL[task.kind]}）`}。${outputs}。${task.notes?.length ? `${task.notes.join("；")}。` : ""}${cost}`;
   }
   if (task.status === "failed") return `任务 ${task.id} 没成功：${task.error?.message ?? "原因未知"}${task.error?.raw ? `（${task.error.raw.slice(0, 300)}）` : ""}。没有计费。`;
   if (task.status === "cancelled") return `任务 ${task.id} 被用户取消了。`;

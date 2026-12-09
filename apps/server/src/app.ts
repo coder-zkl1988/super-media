@@ -4,8 +4,13 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "
 import { basename, extname, join, resolve } from "node:path";
 import {
   MODES_BY_CATEGORY,
+  PROTOCOLS,
+  guessProtocol,
+  readCustom,
+  readMediaInfo,
   assembleSystemPrompt,
   imageTool,
+  imageToolBlocked,
   imageToolPrompt,
   mergeDiscovered,
   readImageInfo,
@@ -18,6 +23,7 @@ import {
   type Provider,
   type Settings,
   type Skill,
+  type VideoModeId,
 } from "@super-media/core";
 import { ApiError, listModels } from "./openai";
 import { Store } from "./store";
@@ -31,6 +37,8 @@ export interface AppOptions {
   skillsDir: string;
   /** 构建好的前端目录。没有就只提供接口（开发时由 Vite 提供页面）。 */
   webDir?: string;
+  /** 多久去问一次模型服务做完了没有（毫秒）。测试里调小。 */
+  pollMs?: number;
 }
 
 type Handler = (ctx: { req: IncomingMessage; res: ServerResponse; params: Record<string, string>; body: unknown }) => Promise<unknown> | unknown;
@@ -41,7 +49,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
   const store = new Store(options.dataDir);
   const { skills, problems } = loadSkills(options.skillsDir);
   for (const problem of problems) console.warn(`技能文件有问题，已跳过：${problem}`);
-  const tasks = new TaskManager(store, () => skills);
+  const tasks = new TaskManager(store, () => skills, options.pollMs);
   const canvases = new CanvasManager(store, tasks);
   const chats = new ChatManager(store, tasks, () => skills, canvases);
   const routes: Array<{ method: string; pattern: RegExp; keys: string[]; handler: Handler }> = [];
@@ -132,6 +140,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
       m.category = input.category as Category;
       // 换了类别，原来的用法就不成立了，回到这个类别最基本的那一种。
       m.modes = MODES_BY_CATEGORY[m.category].slice(0, 1);
+      m.protocol = guessProtocol(m.category, m.name);
       m.verify = { state: "unverified" };
     }
     if (Array.isArray(input.modes)) m.modes = MODES_BY_CATEGORY[m.category].filter((mode) => (input.modes as unknown[]).includes(mode));
@@ -140,8 +149,27 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     if (typeof input.speed === "number") m.speed = clamp(input.speed);
     if (input.price === null) delete m.price;
     else if (typeof input.price === "number" && input.price >= 0) {
-      const unit = m.category === "image" ? "image" : m.category === "video" ? "second" : m.category === "speech" ? "1k-chars" : "1k-tokens";
+      const unit = m.category === "image" ? "image" : m.category === "video" || m.category === "music" ? "second" : m.category === "speech" ? "1k-chars" : "1k-tokens";
       m.price = { unit, amount: input.price };
+    }
+    if (typeof input.protocol === "string") {
+      if (input.protocol !== "" && !PROTOCOLS[input.protocol]) throw new RequestError("没有这种接口格式。");
+      m.protocol = input.protocol || undefined;
+    }
+    if (input.custom !== undefined) {
+      // 存之前先检查一遍，写错了当场说，不等到生成时才失败。
+      try {
+        if (input.custom !== null) readCustom(input.custom);
+      } catch (error) {
+        throw new RequestError((error as Error).message);
+      }
+      m.custom = input.custom ?? undefined;
+    }
+    const limits = asObject(input.limits);
+    if (Array.isArray(limits.voices)) m.limits.voices = limits.voices.filter((v): v is string => typeof v === "string" && v.trim() !== "").map((v) => v.trim()).slice(0, 200);
+    for (const key of ["maxSeconds", "maxReferenceImages"] as const) {
+      if (typeof limits[key] === "number" && limits[key] > 0) m.limits[key] = Math.round(limits[key]);
+      else if (limits[key] === null) delete m.limits[key];
     }
     m.source = "user";
     saved();
@@ -192,6 +220,59 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     }, { projectId });
   });
 
+  /** 生成接口共用的部分：属于哪个项目、引用了哪些资产、用哪个模型。 */
+  const common = (input: Record<string, unknown>) => ({
+    prompt: text(input.prompt),
+    ratio: text(input.ratio) || "16:9",
+    count: typeof input.count === "number" ? input.count : 1,
+    modelId: text(input.modelId) || "auto",
+    rewrite: input.rewrite !== false,
+    assetIds: Array.isArray(input.assetIds) ? input.assetIds.filter((id): id is string => typeof id === "string" && store.data.assets.some((a) => a.id === id && !a.deletedAt)) : [],
+  });
+  const where = (input: Record<string, unknown>) => ({ projectId: text(input.projectId) || undefined });
+  const num = (value: unknown, fallback: number) => (typeof value === "number" && Number.isFinite(value) ? value : fallback);
+  const urls = (value: unknown) => (Array.isArray(value) ? value.filter((u): u is string => typeof u === "string" && u !== "") : []);
+
+  on("POST", "/api/generate/video", ({ body }) => {
+    const input = asObject(body);
+    return tasks.createVideo(
+      {
+        ...common(input),
+        video: {
+          mode: text(input.mode) as VideoModeId,
+          seconds: num(input.seconds, 5),
+          resolution: text(input.resolution) || "720p",
+          withAudio: input.withAudio === true,
+          camera: text(input.camera) || undefined,
+          first: text(input.first) || undefined,
+          last: text(input.last) || undefined,
+          references: urls(input.references),
+          audio: text(input.audio) || undefined,
+        },
+      },
+      where(input),
+    );
+  });
+  on("POST", "/api/generate/speech", ({ body }) => {
+    const input = asObject(body);
+    // 音色可以是模型自带的名字，也可以是一个音色资产（克隆出来的）。
+    const voiceAsset = store.data.assets.find((a) => a.id === input.voice && a.kind === "voice" && a.voice && !a.deletedAt);
+    return tasks.createSpeech(
+      { ...common(input), modelId: voiceAsset?.voice!.modelId ?? (text(input.modelId) || "auto"), speech: { voice: voiceAsset?.voice!.voiceId ?? text(input.voice), speed: num(input.speed, 1), instructions: text(input.instructions) || undefined } },
+      where(input),
+    );
+  });
+  on("POST", "/api/generate/music", ({ body }) => {
+    const input = asObject(body);
+    return tasks.createMusic({ ...common(input), music: { seconds: num(input.seconds, 30), kind: input.kind === "sfx" ? "sfx" : "music" } }, where(input));
+  });
+  on("POST", "/api/generate/voice", ({ body }) => {
+    const input = asObject(body);
+    if (input.consent !== true) throw new RequestError("克隆声音前要先确认：这是你本人的声音，或者你已经拿到了授权。");
+    return tasks.createClone({ ...common(input), clone: { sample: text(input.sample), name: text(input.name) } }, where(input));
+  });
+  on("POST", "/api/tasks/:id/pick", ({ params, body }) => tasks.pick(params.id!, num(asObject(body).index, 0)));
+
   // ---- 项目 ----
   const project = (id: string) => {
     const found = store.data.projects.find((p) => p.id === id);
@@ -231,6 +312,28 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     const kind = text(input.kind) as AssetKind;
     if (!(kind in ASSET_KIND_LABEL)) throw new RequestError("选一个资产类别。");
     const projectId = text(input.projectId);
+    const from = store.data.tasks.find((t) => t.id === text(input.taskId));
+    if (kind === "voice") {
+      // 音色资产只能从一次成功的克隆里来：编号是模型服务给的，不能手填一个不存在的。
+      if (!from || from.kind !== "voice" || !from.text) throw new RequestError("音色要从一次成功的克隆里保存。");
+      const made: Asset = {
+        id: randomUUID().slice(0, 8),
+        code: store.nextAssetCode(),
+        projectId: input.shared === false ? project(projectId).id : null,
+        kind,
+        name: text(input.name) || from.request.prompt,
+        description: text(input.description),
+        tags: [],
+        images: [],
+        rating: 0,
+        voice: { modelId: from.decision.modelId, voiceId: from.text },
+        source: { taskId: from.id, index: 1 },
+        createdAt: new Date().toISOString(),
+      };
+      store.data.assets.unshift(made);
+      saved();
+      return made;
+    }
     if (text(input.taskId)) {
       return chats.saveFromTask(project(projectId).id, text(input.taskId), typeof input.index === "number" ? input.index : 1, kind, text(input.name), text(input.description));
     }
@@ -261,6 +364,10 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     if (Array.isArray(input.tags)) a.tags = [...new Set(input.tags.filter((t): t is string => typeof t === "string").map((t) => t.trim()).filter(Boolean))].slice(0, 12);
     if (typeof input.rating === "number") a.rating = Math.min(5, Math.max(0, Math.round(input.rating)));
     if (typeof input.shared === "boolean") a.projectId = input.shared ? null : (a.projectId ?? project(text(input.projectId)).id);
+    // 主图和设定图都只能指向媒体目录里已有的文件。
+    if (typeof input.image === "string") a.images = input.image ? [`/media/${basename(tasks.mediaFile(input.image))}`, ...a.images.filter((u) => u !== input.image)].slice(0, 12) : a.images;
+    if (typeof input.sheet === "string") a.sheet = input.sheet ? `/media/${basename(tasks.mediaFile(input.sheet))}` : undefined;
+    if (typeof input.voiceRef === "string") a.voiceRef = input.voiceRef || undefined;
     // 删除先进回收站，可以恢复。
     if (input.deleted === true) a.deletedAt = new Date().toISOString();
     if (input.deleted === false) delete a.deletedAt;
@@ -306,8 +413,9 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     const input = asObject(body);
     const tool = imageTool(text(input.tool));
     if (!tool) throw new RequestError("没有这个图片工具。");
-    if (tool.how === "none") throw new RequestError(`“${tool.label}”现在做不了：${tool.missing}。`);
     if (tool.how === "local") throw new RequestError(`“${tool.label}”在浏览器里直接完成，不需要调模型。`);
+    const blocked = imageToolBlocked(tool, store.data.models);
+    if (blocked) throw new RequestError(blocked);
     const source = text(input.source);
     const mask = text(input.mask) || undefined;
     if (tool.needsMask && !mask) throw new RequestError(`“${tool.label}”要先涂出要处理的地方。`);
@@ -384,7 +492,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
       }
       return json(res, 404, { error: "没有这个接口。" });
     }
-    if (path.startsWith("/media/")) return file(res, join(store.mediaDir, basename(path)));
+    if (path.startsWith("/media/")) return file(res, join(store.mediaDir, basename(path)), req.headers.range);
     if (options.webDir) {
       const asset = resolve(options.webDir, `.${path}`);
       const inside = asset.startsWith(resolve(options.webDir));
@@ -403,16 +511,17 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     let size = 0;
     for await (const chunk of req) {
       size += (chunk as Buffer).length;
-      if (size > 40_000_000) return json(res, 400, { error: "图片太大了，最多 40MB。" });
+      if (size > 200_000_000) return json(res, 400, { error: "文件太大了，最多 200MB。" });
       chunks.push(chunk as Buffer);
     }
     const bytes = Buffer.concat(chunks);
-    // 不信请求头说的类型，看文件本身是不是图片。
+    // 不信请求头说的类型，看文件本身是什么。
     const info = readImageInfo(bytes);
-    if (!info) return json(res, 400, { error: "这个文件不是能识别的图片。支持 PNG、JPEG、WebP。" });
-    const name = `up-${randomUUID()}.${info.format === "jpeg" ? "jpg" : info.format}`;
+    const media = info ? null : readMediaInfo(bytes);
+    if (!info && !media) return json(res, 400, { error: "这个文件认不出来。图片支持 PNG、JPEG、WebP；声音支持 MP3、WAV、M4A、OGG、FLAC；视频支持 MP4、MOV、WebM。" });
+    const name = `up-${randomUUID()}.${info ? (info.format === "jpeg" ? "jpg" : info.format) : media!.ext}`;
     writeFileSync(join(store.mediaDir, name), bytes);
-    json(res, 200, { url: `/media/${name}`, width: info.width, height: info.height, bytes: bytes.length });
+    json(res, 200, { url: `/media/${name}`, kind: info ? "image" : media!.kind, width: info?.width ?? null, height: info?.height ?? null, seconds: media?.seconds ?? null, bytes: bytes.length });
   }
 
   function events(req: IncomingMessage, res: ServerResponse): void {
@@ -453,14 +562,37 @@ const TYPES: Record<string, string> = {
   ".jpg": "image/jpeg",
   ".webp": "image/webp",
   ".gif": "image/gif",
+  ".mp4": "video/mp4",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".m4a": "audio/mp4",
+  ".ogg": "audio/ogg",
+  ".flac": "audio/flac",
   ".woff": "font/woff",
   ".woff2": "font/woff2",
 };
 
-function file(res: ServerResponse, path: string): void {
+/** 发一个文件。带 Range 时只发那一段，视频和音频拖进度条靠这个。 */
+function file(res: ServerResponse, path: string, range?: string): void {
   if (!existsSync(path) || !statSync(path).isFile()) return json(res, 404, { error: "找不到这个文件。" });
-  res.writeHead(200, { "Content-Type": TYPES[extname(path)] ?? "application/octet-stream" });
-  res.end(readFileSync(path));
+  const type = TYPES[extname(path)] ?? "application/octet-stream";
+  const bytes = readFileSync(path);
+  const match = range ? /^bytes=(\d*)-(\d*)$/.exec(range) : null;
+  if (!match || (match[1] === "" && match[2] === "")) {
+    res.writeHead(200, { "Content-Type": type, "Content-Length": bytes.length, "Accept-Ranges": "bytes" });
+    return void res.end(bytes);
+  }
+  // “-500” 是最后 500 个字节；“500-” 是从第 500 个到结尾。
+  const start = match[1] === "" ? Math.max(0, bytes.length - Number(match[2])) : Number(match[1]);
+  const end = match[1] === "" || match[2] === "" ? bytes.length - 1 : Math.min(Number(match[2]), bytes.length - 1);
+  if (start > end || start >= bytes.length) {
+    res.writeHead(416, { "Content-Range": `bytes */${bytes.length}` });
+    return void res.end();
+  }
+  res.writeHead(206, { "Content-Type": type, "Content-Length": end - start + 1, "Content-Range": `bytes ${start}-${end}/${bytes.length}`, "Accept-Ranges": "bytes" });
+  res.end(bytes.subarray(start, end + 1));
 }
 
 function json(res: ServerResponse, status: number, body: unknown): void {

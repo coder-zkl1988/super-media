@@ -46,9 +46,9 @@ export const AREAS: Area[] = [
     screens: [
       { path: "/story/scenes", label: "剧本划场", phase: 5, will: ["把剧本划成场次并对上原文", "智能体改稿逐条接受或撤回"] },
       { path: "/story", label: "镜头表", phase: 5, will: ["每个镜头的景别、运镜、资产、对白", "批量出关键帧，生成前检查和估价"] },
-      { path: "/story/video", label: "视频生成", phase: 4, will: ["文生、图生、首尾帧等八种方式", "候选对比，验收要求自动审看"] },
-      { path: "/story/character", label: "角色造型", phase: 4, will: ["多视角设定图保持长相一致", "绑定音色，跨项目共用"] },
-      { path: "/story/audio", label: "声音", phase: 4, will: ["配音、音乐、音效", "克隆声音和设计音色"] },
+      { path: "/story/video", label: "视频生成" },
+      { path: "/story/character", label: "角色造型" },
+      { path: "/story/audio", label: "声音" },
     ],
   },
   {

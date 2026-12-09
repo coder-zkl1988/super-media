@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CanvasError, IMAGE_TOOLS, applyOps, composeNode, describeCanvas, describeOps, emptyCanvas, freeSpot, imageTool, imageToolPrompt, normalizeOps, storyboardMembers, type CanvasDoc } from "../src/index";
+import { CanvasError, IMAGE_TOOLS, applyOps, composeNode, describeCanvas, describeOps, emptyCanvas, freeSpot, imageTool, imageToolBlocked, imageToolPrompt, normalizeOps, storyboardMembers, type CanvasDoc } from "../src/index";
 
 const NOW = "2026-01-01T00:00:00.000Z";
 let seq = 0;
@@ -70,7 +70,7 @@ test("分组跟着成员走：拖分组成员一起动，删分组成员留下�
 
 test("看不懂的操作直接报错并指出是第几个", () => {
   assert.throws(() => normalizeOps(blank(), [{ type: "add_node", nodeType: "text" }, { type: "paint" }], makeId), /第 2 个操作不对/);
-  assert.throws(() => normalizeOps(blank(), [{ type: "add_node", nodeType: "video" }], makeId), /节点类型/);
+  assert.throws(() => normalizeOps(blank(), [{ type: "add_node", nodeType: "3d" }], makeId), /节点类型/);
   assert.throws(() => normalizeOps(blank(), "不是列表", makeId), /列表/);
 });
 
@@ -87,15 +87,15 @@ test("给助手的概览和给用户的计划都是人话", () => {
 
 test("图片工具：每个工具都写明靠什么实现，提示词缺必填项时说清楚", () => {
   for (const tool of IMAGE_TOOLS) {
-    if (tool.how === "none") assert.ok(tool.missing, `${tool.label} 要说明缺什么`);
-    if (tool.how !== "edit") continue;
+    if (tool.how === "model") assert.match(imageToolBlocked(tool, [])!, /专门的模型/, `${tool.label} 要说明缺什么`);
+    if (tool.how === "local") continue;
     const params = { prompt: tool.needsPrompt ? "把背景换成黄昏" : "", preset: tool.presets?.[0]?.id };
     assert.ok(imageToolPrompt(tool, params).length > 20, `${tool.label} 能写出提示词`);
   }
   assert.throws(() => imageToolPrompt(imageTool("inpaint")!, {}), /需要写一句/);
   assert.throws(() => imageToolPrompt(imageTool("relight")!, {}), /先选一个预设/);
   assert.match(imageToolPrompt(imageTool("relight")!, { preset: "backlight", strength: 80, tone: "warm" }), /backlight.*strong.*Warm/s);
-  assert.throws(() => imageToolPrompt(imageTool("crop")!, {}), /不是靠改图模型/);
+  assert.throws(() => imageToolPrompt(imageTool("crop")!, {}), /不是靠模型做的/);
 });
 
 test("找空位：被占了就往下挪，不压着别的节点", () => {

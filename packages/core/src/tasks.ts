@@ -1,4 +1,9 @@
 import type { Direction } from "./types";
+import type { VideoModeId } from "./video";
+
+export type TaskKind = "image" | "video" | "speech" | "music" | "voice";
+
+export const TASK_KIND_LABEL: Record<TaskKind, string> = { image: "图片", video: "视频", speech: "配音", music: "音乐", voice: "克隆声音" };
 
 export type TaskStatus = "awaiting_approval" | "queued" | "running" | "succeeded" | "failed" | "cancelled";
 
@@ -16,6 +21,29 @@ export interface ImageRequest {
   assetIds?: string[];
   /** 有这一项就是改一张已有的图，而不是从头生成。 */
   edit?: ImageEdit;
+  /** 视频任务的参数。prompt 是画面里发生什么，count 是候选数。 */
+  video?: VideoSpec;
+  /** 配音任务的参数。prompt 是要念的稿子。 */
+  speech?: { voice: string; speed: number; instructions?: string };
+  /** 音乐或音效任务的参数。prompt 是描述。 */
+  music?: { seconds: number; kind: "music" | "sfx" };
+  /** 克隆声音：用哪段录音。 */
+  clone?: { sample: string; name: string };
+}
+
+export interface VideoSpec {
+  mode: VideoModeId;
+  seconds: number;
+  resolution: string;
+  withAudio: boolean;
+  /** 运镜，拼进提示词。 */
+  camera?: string;
+  /** 用到的图片，都是 /media/ 下的地址。 */
+  first?: string;
+  last?: string;
+  references?: string[];
+  /** 口型用的音频。 */
+  audio?: string;
 }
 
 export interface ImageEdit {
@@ -28,6 +56,10 @@ export interface ImageEdit {
 }
 
 export interface TaskOutput {
+  /** 不写就是图片。 */
+  kind?: "image" | "video" | "audio";
+  /** 视频和音频的时长。读不出来就没有。 */
+  seconds?: number;
   url: string;
   width: number | null;
   height: number | null;
@@ -44,7 +76,7 @@ export interface TaskDecision {
 
 export interface Task {
   id: string;
-  kind: "image";
+  kind: TaskKind;
   /** 属于哪个项目。第 1 阶段的旧任务没有。 */
   projectId?: string;
   /** 从哪段对话里发起的。 */
@@ -71,6 +103,14 @@ export interface Task {
   /** 需要如实告诉用户的事，比如“上游的参考图没有用上”。 */
   notes?: string[];
   outputs: TaskOutput[];
+  /** 模型服务那边的任务编号，一个候选一个。程序中途被关掉后靠它接着查，不用重新花钱。 */
+  jobs?: string[];
+  /** 进度，0 到 100。模型服务不给就没有。 */
+  progress?: number;
+  /** 多个候选里选定的那个（从 1 数）。 */
+  pick?: number;
+  /** 结果是一段文字时放这里（比如克隆出来的音色编号）。 */
+  text?: string;
   /** 失败时的说明，raw 是模型服务返回的原文。 */
   error?: { message: string; raw?: string };
 }

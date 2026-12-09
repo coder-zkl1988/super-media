@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { Link, useSearchParams } from "react-router";
-import { IMAGE_TOOLS, estimateCost, freeSpot, parseRatio, selectModel, type ImageTool, type Task } from "@super-media/core";
+import { IMAGE_TOOLS, estimateCost, freeSpot, imageToolBlocked, parseRatio, selectModel, type ImageTool, type Task } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState, type Uploaded } from "../api";
 import { ErrorNote, Money, Num, Seg } from "../ui";
 import { ResultCard } from "./QuickGenerate";
@@ -41,7 +41,7 @@ export function ImageTools() {
     setParams(next, { replace: true });
   };
   const recent = state.tasks.filter((t) => t.projectId === project.id && t.status === "succeeded").flatMap((t) => t.outputs.map((o) => o.url)).slice(0, 12);
-  const editor = selectModel(state.models, { category: "image", mode: "image-edit", preference: state.settings.preference.image }).chosen?.model;
+  const editor = selectModel(state.models, { category: "image", mode: tool.mode ?? "image-edit", preference: state.settings.preference.image }).chosen?.model;
   // 这个项目里最近用图片工具处理出来的（画布上拿上游当参考的那种不算）。
   const results = state.tasks.filter((t) => t.projectId === project.id && t.request.edit && t.request.edit.tool !== "reference").slice(0, 8);
   const pickFile = (file: File) => picker.run(async () => setSrc((await upload(file)).url));
@@ -56,7 +56,7 @@ export function ImageTools() {
               {IMAGE_TOOLS.filter((t) => t.group === group).map((t) => (
                 <button key={t.id} type="button" aria-pressed={t.id === toolId} onClick={() => setToolId(t.id)}>
                   {t.label}
-                  {t.how === "none" ? <span className="tag">做不了</span> : t.how === "local" ? <span className="tag ok">不花钱</span> : null}
+                  {t.how === "local" ? <span className="tag ok">不花钱</span> : imageToolBlocked(t, state.models) ? <span className="tag">{t.how === "model" ? "要专门模型" : "缺模型"}</span> : null}
                 </button>
               ))}
             </div>
@@ -191,7 +191,8 @@ function Workbench({ src, tool, state, projectId, canvasId, nodeId, editor, onLo
     };
   }, [src]);
 
-  const model = state.models.find((m) => m.name === editor && m.modes.includes("image-edit"));
+  const model = state.models.find((m) => m.name === editor && m.modes.includes(tool.mode ?? "image-edit"));
+  const missing = imageToolBlocked(tool, state.models);
   const estimate = model ? estimateCost(model, count) : null;
 
   /** 裁剪框在原图上的位置（像素）。 */
@@ -305,10 +306,8 @@ function Workbench({ src, tool, state, projectId, canvasId, nodeId, editor, onLo
   if (!img) return <div className="shot empty" aria-busy="true">正在读图</div>;
 
   const blocked =
-    tool.how === "none"
-      ? tool.missing!
-      : tool.how === "edit" && !editor
-        ? "还没有能改图的模型。如果你接的图片模型支持改图，去“设置 · 模型与接口”里给它勾上“改图”。"
+    missing
+      ? missing
         : tool.needsMask && !painted
           ? "先在图上涂出要处理的地方。"
           : tool.needsPrompt && !prompt.trim()
@@ -344,7 +343,7 @@ function Workbench({ src, tool, state, projectId, canvasId, nodeId, editor, onLo
       </div>
 
       <div className="tool-params stack" style={{ gap: 10 }}>
-        {tool.how === "none" && <div className="notice warn">现在做不了：{tool.missing}。等第 4 阶段接入各家专门的模型后再开放。</div>}
+        {missing && <div className="notice warn">{missing}</div>}
 
         {tool.input === "mask" && (
           <div className="row">
@@ -424,14 +423,14 @@ function Workbench({ src, tool, state, projectId, canvasId, nodeId, editor, onLo
           </>
         )}
 
-        {tool.how === "edit" && (
+        {tool.how === "edit" && !missing && (
           <div className="field">
             <label htmlFor="tool-prompt">{tool.needsPrompt ? "想改成什么" : "补充说明（可不填）"}</label>
             <textarea id="tool-prompt" className="input" style={{ height: 72, padding: "8px 12px" }} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder={tool.id === "inpaint" ? "比如：换成一只橘猫" : tool.id === "element" ? "比如：把杯子换成红色" : ""} />
           </div>
         )}
 
-        {tool.how === "edit" && (
+        {tool.how === "edit" && !missing && (
           <label className="pill" style={{ alignSelf: "flex-start" }}>
             出几张
             <select value={count} onChange={(e) => setCount(Number(e.target.value))}>
@@ -444,7 +443,7 @@ function Workbench({ src, tool, state, projectId, canvasId, nodeId, editor, onLo
           </label>
         )}
 
-        {canvasId && nodeId && tool.how !== "none" && tool.id !== "split" && (
+        {canvasId && nodeId && !missing && tool.id !== "split" && (
           <div className="stack">
             <span className="meta">结果放哪</span>
             <Seg
@@ -460,7 +459,7 @@ function Workbench({ src, tool, state, projectId, canvasId, nodeId, editor, onLo
           </div>
         )}
 
-        {tool.how !== "none" && (
+        {!missing && (
           <div className="row between">
             <span className="meta">
               {tool.how === "local" ? "在浏览器里直接处理，不调模型，不花钱" : editor ? <>会用 <b>{editor}</b>，预计 <Money value={estimate?.amount ?? null} /></> : "没有能改图的模型"}
@@ -470,7 +469,7 @@ function Workbench({ src, tool, state, projectId, canvasId, nodeId, editor, onLo
             </button>
           </div>
         )}
-        {blocked && tool.how !== "none" && <span className="meta">{blocked}</span>}
+        {blocked && !missing && <span className="meta">{blocked}</span>}
         <ErrorNote error={action.error} />
       </div>
     </div>

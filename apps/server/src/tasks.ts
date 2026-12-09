@@ -3,25 +3,40 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import {
+  CATEGORY_LABEL,
+  MODE_LABEL,
   assembleSystemPrompt,
   assetBrief,
   buildRewriteMessages,
   checkImage,
   estimateCost,
   gate,
+  imageTool,
   parseRatio,
   parseRewrite,
   promptGuideFor,
+  readImageInfo,
+  readMediaInfo,
   selectModel,
   sizeForRatio,
   spentInMonth,
+  videoMode,
+  withCamera,
+  type Category,
   type ImageRequest,
+  type JobImage,
+  type JobInput,
+  type MediaData,
+  type Mode,
   type ModelRecord,
   type Skill,
   type Task,
   type TaskDecision,
+  type TaskKind,
+  type TaskOutput,
 } from "@super-media/core";
 import { ApiError, chat, editImages, generateImages, type Endpoint } from "./openai";
+import { runJob } from "./jobs";
 import type { Store } from "./store";
 
 /** 请求本身有问题（不是模型服务的错）。message 直接给用户看。 */
@@ -29,18 +44,39 @@ export class RequestError extends Error {}
 
 const MAX_RUNNING = 2;
 
+export interface TaskOptions {
+  projectId?: string;
+  chatId?: string;
+  canvasId?: string;
+  nodeId?: string;
+  /** 不管花多少都先停下来等确认（放手程度设为“每步都问”时用）。 */
+  holdReason?: string;
+}
+
+/**
+ * 所有生成任务的队列：图片、视频、配音、音乐、克隆声音。
+ *
+ * 不管哪一种，走的都是同一条路：选模型并记下理由 → 估价过闸门 → 排队 → 调模型 → 检查结果 → 记花费。
+ */
 export class TaskManager extends EventEmitter {
   private running = new Map<string, AbortController>();
+  private disposed = false;
 
   constructor(
     private store: Store,
     private skills: () => Skill[],
+    /** 多久去问一次模型服务做完了没有。 */
+    private pollMs = 5000,
   ) {
     super();
-    // 上次退出时没跑完的：排队的接着排，正在跑的结果已经丢了，如实标成没成功。
     this.setMaxListeners(100);
     for (const task of store.data.tasks) {
-      if (task.status === "running") {
+      if (task.status !== "running") continue;
+      if (task.jobs?.length) {
+        // 模型服务那边的任务还在，钱已经花了：接着查，不重新提交。
+        task.status = "queued";
+        task.step = "程序重启了，接着等上次提交的任务";
+      } else {
         task.status = "failed";
         task.finishedAt = new Date().toISOString();
         task.error = { message: "上次运行到一半时程序被关掉了。没有扣这次的花费记录，可以再试一次。" };
@@ -58,37 +94,88 @@ export class TaskManager extends EventEmitter {
     return spentInMonth(this.tasks, new Date());
   }
 
-  /**
-   * options.holdReason：不管花多少都先停下来等确认（放手程度设为“每步都问”时用）。
-   */
-  createImage(input: ImageRequest, options: { projectId?: string; chatId?: string; canvasId?: string; nodeId?: string; holdReason?: string } = {}): Task {
+  createImage(input: ImageRequest, options: TaskOptions = {}): Task {
     const prompt = input.prompt.trim();
     if (!prompt) throw new RequestError("先写一句你想要的画面。");
     if (parseRatio(input.ratio) === null) throw new RequestError(`比例“${input.ratio}”不认识，写成 16:9 这样。`);
-    if (!Number.isInteger(input.count) || input.count < 1 || input.count > 8) throw new RequestError("一次出 1 到 8 张。");
-
+    this.checkCount(input.count);
     if (input.skillId && !this.skills().some((s) => s.id === input.skillId)) throw new RequestError("找不到选的这份做法。");
-
     if (input.edit) {
       this.mediaFile(input.edit.source);
       if (input.edit.mask) this.mediaFile(input.edit.mask);
     }
+    // 图片工具各有各要的用法：大多数是“改图”，放大、抠图这些要专门的模型。
+    const mode: Mode = input.edit ? (imageTool(input.edit.tool)?.mode ?? "image-edit") : "text-to-image";
+    const decision = this.decide(input.modelId, "image", mode);
+    return this.enqueue("image", { ...input, prompt }, decision, input.count, options);
+  }
 
-    const decision = this.decide(input.modelId, input.edit ? "image-edit" : "text-to-image");
+  createVideo(input: ImageRequest, options: TaskOptions = {}): Task {
+    const spec = input.video;
+    const mode = spec && videoMode(spec.mode);
+    if (!spec || !mode) throw new RequestError("没有选生成方式。");
+    const prompt = input.prompt.trim();
+    if (!prompt) throw new RequestError("先写一句画面里发生什么。");
+    this.checkCount(input.count, 4, "个候选");
+    if (!Number.isFinite(spec.seconds) || spec.seconds < 1 || spec.seconds > 120) throw new RequestError("时长写 1 到 120 秒。");
+    for (const url of [spec.first, spec.last, spec.audio, ...(spec.references ?? [])]) if (url) this.mediaFile(url);
+    if (mode.inputs.includes("first") && !spec.first) throw new RequestError(`“${mode.label}”需要一张开头的图。`);
+    if (mode.inputs.includes("last") && !spec.last) throw new RequestError(`“${mode.label}”需要一张结尾的图。`);
+    if (mode.inputs.includes("audio") && !spec.audio) throw new RequestError(`“${mode.label}”需要一段声音。`);
+    if (mode.id === "reference" && !spec.references?.length && !input.assetIds?.length) throw new RequestError("“全能参考”至少要一张参考图，或者引用一个带图的资产。");
+    if (mode.id === "keyframes" && (spec.references?.length ?? 0) < 3) throw new RequestError("“关键帧”至少要三张图。");
+    const decision = this.decide(input.modelId, "video", mode.needs);
     const model = this.model(decision.modelId)!;
-    const estimate = estimateCost(model, input.count);
+    if (model.limits.maxSeconds && spec.seconds > model.limits.maxSeconds) throw new RequestError(`${model.name} 一段最长 ${model.limits.maxSeconds} 秒。`);
+    return this.enqueue("video", { ...input, prompt }, decision, spec.seconds * input.count, options);
+  }
+
+  createSpeech(input: ImageRequest, options: TaskOptions = {}): Task {
+    const text = input.prompt.trim();
+    if (!text) throw new RequestError("先写要念的稿子。");
+    if (text.length > 4000) throw new RequestError("一次最多 4000 字。长稿子分几段生成。");
+    if (!input.speech?.voice) throw new RequestError("先选一个音色。");
+    const speed = input.speech.speed;
+    if (!Number.isFinite(speed) || speed < 0.25 || speed > 4) throw new RequestError("语速在 0.25 到 4 之间。");
+    const decision = this.decide(input.modelId, "speech", "tts");
+    return this.enqueue("speech", { ...input, prompt: text, count: 1, ratio: "1:1", rewrite: false }, decision, text.length / 1000, options);
+  }
+
+  createMusic(input: ImageRequest, options: TaskOptions = {}): Task {
+    const prompt = input.prompt.trim();
+    if (!prompt) throw new RequestError("先描述一下想要什么样的声音。");
+    const spec = input.music;
+    if (!spec || !Number.isFinite(spec.seconds) || spec.seconds < 1 || spec.seconds > 600) throw new RequestError("时长写 1 到 600 秒。");
+    const decision = this.decide(input.modelId, "music", spec.kind === "sfx" ? "sfx" : "music");
+    return this.enqueue("music", { ...input, prompt, count: 1, ratio: "1:1", rewrite: false }, decision, spec.seconds, options);
+  }
+
+  createClone(input: ImageRequest, options: TaskOptions = {}): Task {
+    if (!input.clone?.name.trim()) throw new RequestError("给这个声音起个名字。");
+    this.mediaFile(input.clone.sample);
+    const decision = this.decide(input.modelId, "speech", "voice-clone");
+    return this.enqueue("voice", { ...input, prompt: input.clone.name.trim(), count: 1, ratio: "1:1", rewrite: false }, decision, 1, options);
+  }
+
+  private checkCount(count: number, max = 8, unit = "张"): void {
+    if (!Number.isInteger(count) || count < 1 || count > max) throw new RequestError(`一次出 1 到 ${max} ${unit}。`);
+  }
+
+  private enqueue(kind: TaskKind, request: ImageRequest, decision: TaskDecision, units: number, options: TaskOptions): Task {
+    const model = this.model(decision.modelId)!;
+    const estimate = estimateCost(model, Math.round(units * 10000) / 10000);
     const verdict = gate(estimate, this.store.data.settings, this.spent());
     const hold = verdict.action === "ask" ? verdict.reason : options.holdReason;
     const task: Task = {
       id: randomUUID(),
-      kind: "image",
+      kind,
       projectId: options.projectId,
       chatId: options.chatId,
       canvasId: options.canvasId,
       nodeId: options.nodeId,
       status: hold ? "awaiting_approval" : "queued",
       createdAt: new Date().toISOString(),
-      request: { ...input, prompt },
+      request,
       decision,
       estimate,
       cost: null,
@@ -107,8 +194,14 @@ export class TaskManager extends EventEmitter {
   mediaFile(url: string): string {
     const name = basename(url);
     const file = join(this.store.mediaDir, name);
-    if (!url.startsWith("/media/") || url !== `/media/${name}` || !existsSync(file)) throw new RequestError("找不到要处理的那张图，它可能已经被清理了。");
+    if (!url.startsWith("/media/") || url !== `/media/${name}` || !existsSync(file)) throw new RequestError("找不到要处理的那张图或那个文件，它可能已经被清理了。");
     return file;
+  }
+
+  private media(url: string): MediaData {
+    const bytes = readFileSync(this.mediaFile(url));
+    const image = readImageInfo(bytes);
+    return { base64: bytes.toString("base64"), type: image ? `image/${image.format}` : (readMediaInfo(bytes)?.mime ?? "application/octet-stream") };
   }
 
   approve(id: string): Task {
@@ -138,7 +231,21 @@ export class TaskManager extends EventEmitter {
   retry(id: string): Task {
     const task = this.find(id);
     if (task.status !== "failed" && task.status !== "cancelled") throw new RequestError("只有没成功或已取消的任务可以再试。");
-    return this.createImage(task.request, { projectId: task.projectId, chatId: task.chatId, canvasId: task.canvasId, nodeId: task.nodeId });
+    const options = { projectId: task.projectId, chatId: task.chatId, canvasId: task.canvasId, nodeId: task.nodeId };
+    if (task.kind === "video") return this.createVideo(task.request, options);
+    if (task.kind === "speech") return this.createSpeech(task.request, options);
+    if (task.kind === "music") return this.createMusic(task.request, options);
+    if (task.kind === "voice") return this.createClone(task.request, options);
+    return this.createImage(task.request, options);
+  }
+
+  /** 从几个候选里选定一个。 */
+  pick(id: string, index: number): Task {
+    const task = this.find(id);
+    if (!Number.isInteger(index) || !task.outputs[index - 1]) throw new RequestError("没有这个候选。");
+    task.pick = index;
+    this.changed();
+    return task;
   }
 
   /** 等一个任务结束（成功、失败或取消）。等确认的任务会一直等到用户表态。 */
@@ -173,20 +280,22 @@ export class TaskManager extends EventEmitter {
   }
 
   /** 定下用哪个模型，并把理由记下来。 */
-  private decide(modelId: string, mode: "text-to-image" | "image-edit"): TaskDecision {
+  private decide(modelId: string, category: Category, mode: Mode): TaskDecision {
     const { models, settings } = this.store.data;
+    const kind = CATEGORY_LABEL[category];
     if (modelId !== "auto") {
       const model = this.model(modelId);
-      if (!model || model.category !== "image" || !model.enabled) throw new RequestError("选的图片模型不可用，换一个或者选“自动”。");
-      if (!model.modes.includes(mode)) throw new RequestError(`${model.name} 没有标“改图”这个用法。换一个模型，或者在“设置 · 模型与接口”里确认它支持后勾上。`);
+      if (!model || model.category !== category || !model.enabled) throw new RequestError(`选的${kind}模型不可用，换一个或者选“自动”。`);
+      if (!model.modes.includes(mode)) throw new RequestError(`${model.name} 没有标“${MODE_LABEL[mode]}”这个用法。换一个模型，或者在“设置 · 模型与接口”里确认它支持后勾上。`);
       return { modelId, reasons: ["你指定的"], alternatives: [], rejected: [] };
     }
-    const selection = selectModel(models, { category: "image", mode, preference: settings.preference.image });
+    const preference = category === "chat" || category === "other" ? "balanced" : settings.preference[category];
+    const selection = selectModel(models, { category, mode, preference });
     if (!selection.chosen) {
       const why = selection.rejected.length
-        ? `接了 ${selection.rejected.length} 个图片模型，但都用不了：${selection.rejected.map((r) => `${r.model.name}（${r.reason}）`).join("，")}。`
-        : "还没有接入图片模型。";
-      const fix = mode === "image-edit" ? "改图需要模型支持“改图”这个用法。如果你接的模型支持，去“设置 · 模型与接口”里给它勾上。" : "去“设置 · 模型与接口”里处理一下。";
+        ? `接了 ${selection.rejected.length} 个${kind}模型，但都用不了：${selection.rejected.map((r) => `${r.model.name}（${r.reason}）`).join("，")}。`
+        : `还没有接入${kind}模型。`;
+      const fix = mode === "text-to-image" ? "去“设置 · 模型与接口”里处理一下。" : `这件事需要模型支持“${MODE_LABEL[mode]}”。如果你接的模型支持，去“设置 · 模型与接口”里给它勾上。`;
       throw new RequestError(`${why}${fix}`);
     }
     return {
@@ -212,7 +321,7 @@ export class TaskManager extends EventEmitter {
       const controller = new AbortController();
       this.running.set(next.id, controller);
       next.status = "running";
-      next.startedAt = new Date().toISOString();
+      next.startedAt ??= new Date().toISOString();
       this.changed();
       void this.run(next, controller.signal).finally(() => {
         this.running.delete(next.id);
@@ -227,54 +336,13 @@ export class TaskManager extends EventEmitter {
       const model = this.model(task.decision.modelId);
       if (!model) throw new RequestError("这个任务要用的模型已经被删掉了。");
       const endpoint = this.endpoint(model);
-
-      const rewritten = await this.rewrite(task, model, signal);
-      const note = rewritten.note;
-      // 引用的资产由程序附上设定，不指望改写时模型自己记得带。
-      const brief = assetBrief(this.store.data.assets.filter((a) => task.request.assetIds?.includes(a.id)));
-      const prompt = brief ? `${rewritten.prompt}\n\nKeep these consistent:\n${brief}` : rewritten.prompt;
-      task.finalPrompt = prompt;
-      task.rewriteNote = note;
-
-      const edit = task.request.edit;
-      task.step = edit ? `正在改图，共 ${task.request.count} 张` : `正在出图，共 ${task.request.count} 张`;
-      this.changed();
-      const size = sizeForRatio(task.request.ratio, model.limits.sizes);
-      let images;
-      if (edit) {
-        const source = this.mediaFile(edit.source);
-        images = await editImages(
-          endpoint,
-          {
-            model: model.name,
-            prompt,
-            count: task.request.count,
-            size,
-            image: readFileSync(source),
-            imageType: /\.jpe?g$/i.test(source) ? "image/jpeg" : "image/png",
-            mask: edit.mask ? readFileSync(this.mediaFile(edit.mask)) : undefined,
-          },
-          signal,
-        );
-      } else {
-        images = await generateImages(endpoint, { model: model.name, prompt, count: task.request.count, size }, signal);
-      }
-
-      task.step = "正在检查结果";
-      task.outputs = images.map((image, i) => {
-        const { info, issues } = checkImage(image.bytes, task.request.ratio);
-        const file = `${task.id}-${i + 1}.${info?.format === "jpeg" ? "jpg" : (info?.format ?? "bin")}`;
-        writeFileSync(join(this.store.mediaDir, file), image.bytes);
-        return { url: `/media/${file}`, width: info?.width ?? null, height: info?.height ?? null, bytes: image.bytes.length, issues };
-      });
-      if (images.length < task.request.count) {
-        task.outputs[0]?.issues.push(`要了 ${task.request.count} 张，模型只给了 ${images.length} 张`);
-      }
-      // 按实际拿到的张数算钱，没拿到的不算。
-      task.cost = estimateCost(model, images.length).amount;
+      const units = task.kind === "image" ? await this.runImage(task, model, endpoint, signal) : await this.runMedia(task, model, endpoint, signal);
+      // 按实际拿到的算钱，没拿到的不算。
+      task.cost = estimateCost(model, Math.round(units * 10000) / 10000).amount;
       task.status = "succeeded";
       // 真正跑通过一次，比任何探测都可靠。
-      model.verify = { state: "verified", at: new Date().toISOString(), checks: { ...model.verify.checks, [edit ? "edit" : "generate"]: "ok" } };
+      const check = task.request.edit ? "edit" : task.kind === "image" ? "generate" : task.kind;
+      model.verify = { state: "verified", at: new Date().toISOString(), checks: { ...model.verify.checks, [check]: "ok" } };
     } catch (error) {
       if (signal.aborted) {
         task.status = "cancelled";
@@ -287,14 +355,190 @@ export class TaskManager extends EventEmitter {
       }
     } finally {
       task.step = undefined;
+      task.progress = undefined;
       task.finishedAt = new Date().toISOString();
     }
+  }
+
+  private note(task: Task, text: string): void {
+    task.notes = [...(task.notes ?? []), text];
+  }
+
+  /** 引用的资产里带的参考图（主图和设定图），最多 max 张。 */
+  private assetImages(task: Task, max: number): string[] {
+    const assets = this.store.data.assets.filter((a) => !a.deletedAt && task.request.assetIds?.includes(a.id));
+    return assets.flatMap((a) => [a.images[0], a.sheet].filter((u): u is string => !!u)).slice(0, max);
+  }
+
+  private async prompt(task: Task, model: ModelRecord, signal: AbortSignal): Promise<string> {
+    const rewritten = await this.rewrite(task, model, signal);
+    // 引用的资产由程序附上设定，不指望改写时模型自己记得带。
+    const brief = assetBrief(this.store.data.assets.filter((a) => task.request.assetIds?.includes(a.id)));
+    task.rewriteNote = rewritten.note;
+    return brief ? `${rewritten.prompt}\n\nKeep these consistent:\n${brief}` : rewritten.prompt;
+  }
+
+  /** 出图或改图。返回实际拿到几张。 */
+  private async runImage(task: Task, model: ModelRecord, endpoint: Endpoint, signal: AbortSignal): Promise<number> {
+    const prompt = await this.prompt(task, model, signal);
+    task.finalPrompt = prompt;
+    const edit = task.request.edit;
+    const count = task.request.count;
+    task.step = edit ? `正在改图，共 ${count} 张` : `正在出图，共 ${count} 张`;
+    this.changed();
+    const size = sizeForRatio(task.request.ratio, model.limits.sizes);
+    const typeOf = (file: string) => (/\.jpe?g$/i.test(file) ? "image/jpeg" : "image/png");
+    let images: Array<{ bytes: Uint8Array }>;
+
+    if (edit && model.protocol === "custom") {
+      // 放大、抠图这类专门的模型，按用户写的格式调，一次处理一张。
+      const result = await runJob({
+        protocol: "custom",
+        custom: model.custom,
+        endpoint,
+        signal,
+        pollMs: this.pollMs,
+        input: { model: model.name, prompt, images: [{ data: this.media(edit.source), role: "first" }], ratio: task.request.ratio },
+        onJob: (id) => this.jobCreated(task, id),
+      });
+      if (!result.bytes) throw new ApiError("模型服务没有返回图片", null);
+      task.jobs = undefined;
+      images = [{ bytes: result.bytes }];
+    } else if (edit) {
+      const source = this.mediaFile(edit.source);
+      images = await editImages(endpoint, { model: model.name, prompt, count, size, image: readFileSync(source), imageType: typeOf(source), mask: edit.mask ? readFileSync(this.mediaFile(edit.mask)) : undefined }, signal);
+    } else {
+      // 引用的资产有图时，把图真的发给模型当参考。这需要模型能改图；不能的话只附文字设定，并如实说明。
+      const refs = this.assetImages(task, model.limits.maxReferenceImages ?? 4);
+      if (refs.length && model.modes.includes("image-edit")) {
+        const files = refs.map((url) => this.mediaFile(url));
+        const [head, ...rest] = files;
+        const guided = `${prompt}\n\nThe attached image${files.length > 1 ? "s are" : " is"} reference for identity and appearance. Keep the same face, body, clothing and colours; create a new image, do not copy the reference composition.`;
+        task.finalPrompt = guided;
+        images = await editImages(endpoint, { model: model.name, prompt: guided, count, size, image: readFileSync(head!), imageType: typeOf(head!), more: rest.map((f) => ({ bytes: readFileSync(f), type: typeOf(f) })) }, signal);
+        this.note(task, `带了 ${files.length} 张参考图给模型`);
+      } else {
+        if (refs.length) this.note(task, "引用的资产有参考图，但这个模型不能收图，这次只附了文字设定");
+        images = await generateImages(endpoint, { model: model.name, prompt, count, size }, signal);
+      }
+    }
+
+    task.step = "正在检查结果";
+    task.outputs = images.map((image, i) => {
+      // 抠图、放大出来的图不要求和原来的比例一致以外的东西，照常检查。
+      const { info, issues } = checkImage(image.bytes, task.request.ratio);
+      const file = `${task.id}-${i + 1}.${info?.format === "jpeg" ? "jpg" : (info?.format ?? "bin")}`;
+      writeFileSync(join(this.store.mediaDir, file), image.bytes);
+      return { url: `/media/${file}`, width: info?.width ?? null, height: info?.height ?? null, bytes: image.bytes.length, issues };
+    });
+    if (images.length < count) task.outputs[0]?.issues.push(`要了 ${count} 张，模型只给了 ${images.length} 张`);
+    return images.length;
+  }
+
+  private jobCreated(task: Task, jobId: string): void {
+    task.jobs = [...(task.jobs ?? []), jobId];
+    this.changed();
+  }
+
+  /** 视频、配音、音乐、克隆声音：按模型的协议跑。返回实际该计费的量。 */
+  private async runMedia(task: Task, model: ModelRecord, endpoint: Endpoint, signal: AbortSignal): Promise<number> {
+    const protocol = model.protocol;
+    if (!protocol) throw new RequestError(`${model.name} 还没有选接口格式。去“设置 · 模型与接口”里给它选一个。`);
+    const request = task.request;
+    const input: JobInput = { model: model.name, prompt: request.prompt, images: [], ratio: request.ratio };
+    let want: "video" | "audio" | "text" = "audio";
+    let units = 1;
+
+    if (task.kind === "video") {
+      const spec = request.video!;
+      const images: JobImage[] = [];
+      if (spec.first) images.push({ data: this.media(spec.first), role: "first" });
+      if (spec.last) images.push({ data: this.media(spec.last), role: "last" });
+      const refs = [...(spec.references ?? []), ...(spec.mode === "reference" ? this.assetImages(task, 4) : [])];
+      for (const url of refs.slice(0, model.limits.maxReferenceImages ?? 9)) images.push({ data: this.media(url), role: "reference" });
+      // 续跑时不再改写，提示词用上次的。
+      const prompt = task.finalPrompt ?? withCamera(await this.prompt(task, model, signal), spec.camera);
+      task.finalPrompt = prompt;
+      Object.assign(input, { prompt, images, seconds: spec.seconds, resolution: spec.resolution, withAudio: spec.withAudio, mode: videoMode(spec.mode)!.needs, audio: spec.audio ? this.media(spec.audio) : undefined });
+      want = "video";
+      units = spec.seconds;
+    } else if (task.kind === "speech") {
+      Object.assign(input, request.speech);
+      task.finalPrompt = request.prompt;
+      units = request.prompt.length / 1000;
+    } else if (task.kind === "music") {
+      input.seconds = request.music!.seconds;
+      input.mode = request.music!.kind;
+      task.finalPrompt = request.prompt;
+      units = request.music!.seconds;
+    } else {
+      input.audio = this.media(request.clone!.sample);
+      want = "text";
+    }
+
+    const count = task.kind === "video" ? request.count : 1;
+    const label = { video: "视频", speech: "配音", music: "声音", voice: "音色", image: "" }[task.kind];
+    task.step = task.jobs?.length ? "接着等上次提交的任务" : `正在生成${label}${count > 1 ? `，共 ${count} 个候选` : ""}`;
+    this.changed();
+    const resume = [...(task.jobs ?? [])];
+    const progress: number[] = [];
+    // 几个候选一起跑。其中一个没成功不拖累别的，只要有一个成了这次任务就算成。
+    const settled = await Promise.allSettled(
+      Array.from({ length: count }, (_, i) =>
+        runJob({
+          protocol,
+          custom: model.custom,
+          endpoint,
+          input,
+          signal,
+          pollMs: this.pollMs,
+          resume: resume[i],
+          onJob: (id) => this.jobCreated(task, id),
+          onProgress: (percent) => {
+            progress[i] = percent;
+            task.progress = Math.round(progress.reduce((a, b) => a + (b ?? 0), 0) / count);
+            this.changed();
+          },
+        }),
+      ),
+    );
+    if (signal.aborted) throw new ApiError("已取消", null);
+    const ok = settled.flatMap((s) => (s.status === "fulfilled" ? [s.value] : []));
+    const failed = settled.flatMap((s) => (s.status === "rejected" ? [s.reason as Error] : []));
+    if (ok.length === 0) throw failed[0]!;
+    if (failed.length) this.note(task, `${count} 个候选里有 ${failed.length} 个没成功：${failed[0]!.message}`);
+    task.jobs = undefined;
+
+    if (want === "text") {
+      const voiceId = ok[0]!.text;
+      if (!voiceId) throw new ApiError("模型服务没有返回音色编号", null);
+      task.text = voiceId;
+      return 1;
+    }
+    task.step = "正在检查结果";
+    task.outputs = ok.map((result, i): TaskOutput => {
+      const bytes = result.bytes;
+      if (!bytes) throw new ApiError("模型服务没有返回文件", null);
+      const info = readMediaInfo(bytes);
+      const issues: string[] = [];
+      const name = want === "video" ? "视频" : "音频";
+      if (!info) issues.push(`文件不是能识别的${name}格式，可能没生成完整`);
+      else if (info.kind !== want) issues.push(`要的是${name}，拿到的是${info.kind === "video" ? "视频" : "音频"}`);
+      const asked = request.video?.seconds ?? request.music?.seconds;
+      if (asked && info?.seconds && Math.abs(info.seconds - asked) > Math.max(1, asked * 0.2)) issues.push(`要的是 ${asked} 秒，实际是 ${info.seconds} 秒`);
+      const file = `${task.id}-${i + 1}.${info?.ext ?? "bin"}`;
+      writeFileSync(join(this.store.mediaDir, file), bytes);
+      return { kind: want, url: `/media/${file}`, width: null, height: null, bytes: bytes.length, seconds: info?.seconds ?? undefined, issues };
+    });
+    // 视频按实际拿到的秒数算，读不出时长就按要的秒数算。
+    if (task.kind === "video") return task.outputs.reduce((sum, o) => sum + (o.seconds ?? units), 0);
+    return units;
   }
 
   /**
    * 生成前把用户的原话改写成目标模型吃的提示词。
    * 改写是为了质量，不是必需步骤：没接对话模型、对话模型出错、回的格式不对，
-   * 都退回用原话继续出图，并把原因写在任务上，不让一次改写失败毁掉整个任务。
+   * 都退回用原话继续，并把原因写在任务上，不让一次改写失败毁掉整个任务。
    */
   private async rewrite(task: Task, target: ModelRecord, signal: AbortSignal): Promise<{ prompt: string; note: string }> {
     const original = task.request.prompt;
@@ -306,7 +550,7 @@ export class TaskManager extends EventEmitter {
     task.step = "正在把提示词写细";
     this.changed();
     try {
-      const system = assembleSystemPrompt({ models, skills: this.skills(), task: "为一次图片生成改写提示词。" });
+      const system = assembleSystemPrompt({ models, skills: this.skills(), task: `为一次${task.kind === "video" ? "视频" : "图片"}生成改写提示词。` });
       const messages = buildRewriteMessages(system, {
         userText: original,
         target,
@@ -325,7 +569,14 @@ export class TaskManager extends EventEmitter {
     }
   }
 
+  /** 停下所有在跑的任务，并且不再往磁盘上写。相当于程序被直接关掉，磁盘上留着关掉那一刻的状态。 */
+  dispose(): void {
+    this.disposed = true;
+    for (const controller of this.running.values()) controller.abort();
+  }
+
   private changed(): void {
+    if (this.disposed) return;
     this.store.save();
     this.emit("change");
   }

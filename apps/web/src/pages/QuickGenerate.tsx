@@ -1,8 +1,8 @@
 import { useMemo, useState } from "react";
-import { Link } from "react-router";
+import { Link, useNavigate } from "react-router";
 import { ASSET_KIND_LABEL, estimateCost, gate, selectModel, type AssetKind, type ModelRecord, type Task } from "@super-media/core";
 import { call, useAction, useApp, type AppState } from "../api";
-import { ErrorNote, Money, Num, Seg, StatusTag, Switch } from "../ui";
+import { ErrorNote, Media, Money, Num, Seg, StatusTag, Switch, taskAmount } from "../ui";
 
 const RATIOS = ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"];
 const STYLES = ["", "胶片写实", "干净商业", "电影感", "手绘插画", "水墨"];
@@ -41,6 +41,7 @@ function Composer({ state }: { state: AppState }) {
   const [rewrite, setRewrite] = useState(true);
   const [assetIds, setAssetIds] = useState<string[]>([]);
   const action = useAction();
+  const navigate = useNavigate();
   const { project } = useApp();
   const assets = state.assets.filter((a) => !a.deletedAt && a.description.trim() && (a.projectId === null || a.projectId === project?.id));
 
@@ -70,15 +71,15 @@ function Composer({ state }: { state: AppState }) {
         <Seg
           label="生成类型"
           value={kind}
-          onChange={setKind}
+          onChange={(next) => (next === "image" ? setKind(next) : navigate(next === "video" ? "/story/video" : "/story/audio"))}
           options={[
             { value: "image", label: "图片" },
-            { value: "video", label: "视频", disabled: true, title: "第 4 阶段做" },
-            { value: "speech", label: "配音", disabled: true, title: "第 4 阶段做" },
-            { value: "music", label: "音乐", disabled: true, title: "第 4 阶段做" },
+            { value: "video", label: "视频" },
+            { value: "speech", label: "配音" },
+            { value: "music", label: "音乐" },
           ]}
         />
-        <span className="meta">视频、配音、音乐还没做，现在只能出图</span>
+        <span className="meta">视频、配音、音乐的选项多，点了会带你去它们各自的页面</span>
       </div>
 
       <label htmlFor="prompt" className="sr">
@@ -209,25 +210,42 @@ export function ResultCard({ task }: { task: Task }) {
   return (
     <article className="card" style={{ padding: 10, gap: 8 }}>
       {task.outputs.length > 0 ? (
-        <div className={`shots${task.outputs.length === 1 ? " one" : ""}`}>
-          {task.outputs.map((o) => (
-            <a key={o.url} href={o.url} target="_blank" rel="noreferrer">
-              <img className="shot" src={o.url} alt={task.request.prompt} loading="lazy" />
-            </a>
+        <div className={`shots${task.outputs.length === 1 || task.kind !== "image" ? " one" : ""}`}>
+          {task.outputs.map((o, i) => (
+            <div key={o.url} className="stack">
+              <Media output={o} alt={task.request.prompt} />
+              {task.kind === "video" && task.outputs.length > 1 && (
+                <div className="row between">
+                  <span className="meta">
+                    候选 {i + 1}
+                    {o.seconds ? ` · ${o.seconds} 秒` : ""}
+                  </span>
+                  {task.pick === i + 1 ? (
+                    <span className="tag ink">已选定</span>
+                  ) : (
+                    <button type="button" className="btn sm" disabled={action.busy} onClick={() => void action.run(() => call("POST", `/api/tasks/${task.id}/pick`, { index: i + 1 }))}>
+                      选它
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
           ))}
         </div>
+      ) : task.kind === "voice" && task.text ? (
+        <div className="notice">克隆好了。音色编号：{task.text}</div>
       ) : (
-        <div className="shot empty">{busy ? (task.step ?? "排队中") : task.status === "awaiting_approval" ? "等你确认后开始" : "没有图片"}</div>
+        <div className={`shot empty${task.kind === "image" || task.kind === "video" ? "" : " slim"}`}>{busy ? (task.step ?? "排队中") : task.status === "awaiting_approval" ? "等你确认后开始" : "没有结果"}</div>
       )}
       {task.status === "running" && (
-        <div className="bar busy" aria-hidden="true">
-          <div />
+        <div className={`bar${task.progress === undefined ? " busy" : ""}`} aria-hidden="true">
+          <div style={task.progress === undefined ? undefined : { width: `${task.progress}%` }} />
         </div>
       )}
       <div className="row between">
         <StatusTag task={task} />
         <span className="meta">
-          {task.request.count} 张 · <span className="num" style={{ fontSize: 12.5 }}>{task.request.ratio}</span> · {task.status === "succeeded" ? <Money value={task.cost} /> : <>预计 <Money value={task.estimate.amount} /></>}
+          {taskAmount(task)} · {task.status === "succeeded" ? <Money value={task.cost} /> : <>预计 <Money value={task.estimate.amount} /></>}
         </span>
       </div>
       <p className="prompt-text">{task.request.prompt}</p>
@@ -270,7 +288,7 @@ export function ResultCard({ task }: { task: Task }) {
           </button>
         )}
       </div>
-      {task.status === "succeeded" && <SaveAsset task={task} />}
+      {task.status === "succeeded" && task.kind === "image" && <SaveAsset task={task} />}
       <ErrorNote error={action.error} />
     </article>
   );
