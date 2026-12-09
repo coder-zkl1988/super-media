@@ -20,6 +20,8 @@ export interface Endpoint {
 interface CallOptions {
   method?: "GET" | "POST";
   body?: unknown;
+  /** 带文件的请求用表单发，这时不传 body。 */
+  form?: FormData;
   timeoutMs: number;
   signal?: AbortSignal;
 }
@@ -32,8 +34,9 @@ async function call(endpoint: Endpoint, path: string, options: CallOptions): Pro
   try {
     response = await fetch(url, {
       method: options.method ?? "POST",
-      headers: { Authorization: `Bearer ${endpoint.apiKey}`, "Content-Type": "application/json" },
-      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      // 表单的 Content-Type 带分隔符，要让 fetch 自己写。
+      headers: options.form ? { Authorization: `Bearer ${endpoint.apiKey}` } : { Authorization: `Bearer ${endpoint.apiKey}`, "Content-Type": "application/json" },
+      body: options.form ?? (options.body === undefined ? undefined : JSON.stringify(options.body)),
       signal,
     });
   } catch (error) {
@@ -127,13 +130,44 @@ export async function generateImages(
     }
     for (const item of body.data) {
       if (images.length >= request.count) break;
-      if (typeof item.b64_json === "string") {
-        images.push({ bytes: new Uint8Array(Buffer.from(item.b64_json, "base64")) });
-      } else if (typeof item.url === "string" && /^https?:\/\//.test(item.url)) {
-        images.push({ bytes: await download(item.url, signal) });
-      } else {
-        throw new ApiError("出图接口返回的图片既没有数据也没有地址", 200, JSON.stringify(item).slice(0, 500));
-      }
+      images.push(await readImage(item, signal));
+    }
+  }
+  return images;
+}
+
+async function readImage(item: { b64_json?: unknown; url?: unknown }, signal?: AbortSignal): Promise<GeneratedImage> {
+  if (typeof item.b64_json === "string") return { bytes: new Uint8Array(Buffer.from(item.b64_json, "base64")) };
+  if (typeof item.url === "string" && /^https?:\/\//.test(item.url)) return { bytes: await download(item.url, signal) };
+  throw new ApiError("出图接口返回的图片既没有数据也没有地址", 200, JSON.stringify(item).slice(0, 500));
+}
+
+/**
+ * 改图：把一张已有的图（可以带涂抹区域）和一句话发给 /images/edits。
+ * 用表单上传文件，这是各家兼容接口支持得最广的写法。
+ * mask 里透明的地方是要改的；不带 mask 时，原图里透明的地方会被补上（扩图靠这个）。
+ */
+export async function editImages(
+  endpoint: Endpoint,
+  request: { model: string; prompt: string; count: number; size: string; image: Uint8Array; imageType: string; mask?: Uint8Array },
+  signal?: AbortSignal,
+): Promise<GeneratedImage[]> {
+  const images: GeneratedImage[] = [];
+  let attempts = 0;
+  while (images.length < request.count && attempts < request.count + 1) {
+    attempts += 1;
+    const form = new FormData();
+    form.set("model", request.model);
+    form.set("prompt", request.prompt);
+    form.set("n", String(attempts === 1 ? request.count : 1));
+    form.set("size", request.size);
+    form.set("image", new Blob([request.image], { type: request.imageType }), request.imageType === "image/jpeg" ? "image.jpg" : "image.png");
+    if (request.mask) form.set("mask", new Blob([request.mask], { type: "image/png" }), "mask.png");
+    const body = (await call(endpoint, "/images/edits", { form, timeoutMs: 300_000, signal })) as { data?: Array<{ b64_json?: unknown; url?: unknown }> };
+    if (!Array.isArray(body.data) || body.data.length === 0) throw new ApiError("改图接口没有返回图片", 200, JSON.stringify(body).slice(0, 2000));
+    for (const item of body.data) {
+      if (images.length >= request.count) break;
+      images.push(await readImage(item, signal));
     }
   }
   return images;

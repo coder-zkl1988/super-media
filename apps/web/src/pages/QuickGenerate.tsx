@@ -232,6 +232,11 @@ export function ResultCard({ task }: { task: Task }) {
       </div>
       <p className="prompt-text">{task.request.prompt}</p>
       {task.gateReason && <div className="notice warn">{task.gateReason}</div>}
+      {task.notes?.map((note) => (
+        <div key={note} className="notice warn" style={{ fontWeight: 400 }}>
+          {note}
+        </div>
+      ))}
       {task.error && <ErrorNote error={task.error} />}
       {issues.length > 0 && (
         <div className="notice warn" style={{ fontWeight: 400 }}>

@@ -8,3 +8,5 @@ export * from "./image";
 export * from "./tasks";
 export * from "./library";
 export * from "./agent";
+export * from "./canvas";
+export * from "./imagetools";

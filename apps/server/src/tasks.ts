@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import {
   assembleSystemPrompt,
   assetBrief,
@@ -21,7 +21,7 @@ import {
   type Task,
   type TaskDecision,
 } from "@super-media/core";
-import { ApiError, chat, generateImages, type Endpoint } from "./openai";
+import { ApiError, chat, editImages, generateImages, type Endpoint } from "./openai";
 import type { Store } from "./store";
 
 /** 请求本身有问题（不是模型服务的错）。message 直接给用户看。 */
@@ -61,7 +61,7 @@ export class TaskManager extends EventEmitter {
   /**
    * options.holdReason：不管花多少都先停下来等确认（放手程度设为“每步都问”时用）。
    */
-  createImage(input: ImageRequest, options: { projectId?: string; chatId?: string; holdReason?: string } = {}): Task {
+  createImage(input: ImageRequest, options: { projectId?: string; chatId?: string; canvasId?: string; nodeId?: string; holdReason?: string } = {}): Task {
     const prompt = input.prompt.trim();
     if (!prompt) throw new RequestError("先写一句你想要的画面。");
     if (parseRatio(input.ratio) === null) throw new RequestError(`比例“${input.ratio}”不认识，写成 16:9 这样。`);
@@ -69,7 +69,12 @@ export class TaskManager extends EventEmitter {
 
     if (input.skillId && !this.skills().some((s) => s.id === input.skillId)) throw new RequestError("找不到选的这份做法。");
 
-    const decision = this.decide(input.modelId);
+    if (input.edit) {
+      this.mediaFile(input.edit.source);
+      if (input.edit.mask) this.mediaFile(input.edit.mask);
+    }
+
+    const decision = this.decide(input.modelId, input.edit ? "image-edit" : "text-to-image");
     const model = this.model(decision.modelId)!;
     const estimate = estimateCost(model, input.count);
     const verdict = gate(estimate, this.store.data.settings, this.spent());
@@ -79,6 +84,8 @@ export class TaskManager extends EventEmitter {
       kind: "image",
       projectId: options.projectId,
       chatId: options.chatId,
+      canvasId: options.canvasId,
+      nodeId: options.nodeId,
       status: hold ? "awaiting_approval" : "queued",
       createdAt: new Date().toISOString(),
       request: { ...input, prompt },
@@ -89,9 +96,19 @@ export class TaskManager extends EventEmitter {
       outputs: [],
     };
     this.tasks.unshift(task);
+    // 画布靠这个事件把节点指到新任务上（包括“再试一次”生出来的新任务）。
+    this.emit("created", task);
     this.changed();
     this.pump();
     return task;
+  }
+
+  /** 把 /media/ 下的地址换成磁盘上的文件。只认文件名，不让地址带着路径往外走。 */
+  mediaFile(url: string): string {
+    const name = basename(url);
+    const file = join(this.store.mediaDir, name);
+    if (!url.startsWith("/media/") || url !== `/media/${name}` || !existsSync(file)) throw new RequestError("找不到要处理的那张图，它可能已经被清理了。");
+    return file;
   }
 
   approve(id: string): Task {
@@ -121,7 +138,7 @@ export class TaskManager extends EventEmitter {
   retry(id: string): Task {
     const task = this.find(id);
     if (task.status !== "failed" && task.status !== "cancelled") throw new RequestError("只有没成功或已取消的任务可以再试。");
-    return this.createImage(task.request, { projectId: task.projectId, chatId: task.chatId });
+    return this.createImage(task.request, { projectId: task.projectId, chatId: task.chatId, canvasId: task.canvasId, nodeId: task.nodeId });
   }
 
   /** 等一个任务结束（成功、失败或取消）。等确认的任务会一直等到用户表态。 */
@@ -156,19 +173,21 @@ export class TaskManager extends EventEmitter {
   }
 
   /** 定下用哪个模型，并把理由记下来。 */
-  private decide(modelId: string): TaskDecision {
+  private decide(modelId: string, mode: "text-to-image" | "image-edit"): TaskDecision {
     const { models, settings } = this.store.data;
     if (modelId !== "auto") {
       const model = this.model(modelId);
       if (!model || model.category !== "image" || !model.enabled) throw new RequestError("选的图片模型不可用，换一个或者选“自动”。");
+      if (!model.modes.includes(mode)) throw new RequestError(`${model.name} 没有标“改图”这个用法。换一个模型，或者在“设置 · 模型与接口”里确认它支持后勾上。`);
       return { modelId, reasons: ["你指定的"], alternatives: [], rejected: [] };
     }
-    const selection = selectModel(models, { category: "image", mode: "text-to-image", preference: settings.preference.image });
+    const selection = selectModel(models, { category: "image", mode, preference: settings.preference.image });
     if (!selection.chosen) {
       const why = selection.rejected.length
         ? `接了 ${selection.rejected.length} 个图片模型，但都用不了：${selection.rejected.map((r) => `${r.model.name}（${r.reason}）`).join("，")}。`
         : "还没有接入图片模型。";
-      throw new RequestError(`${why}去“设置 · 模型与接口”里处理一下。`);
+      const fix = mode === "image-edit" ? "改图需要模型支持“改图”这个用法。如果你接的模型支持，去“设置 · 模型与接口”里给它勾上。" : "去“设置 · 模型与接口”里处理一下。";
+      throw new RequestError(`${why}${fix}`);
     }
     return {
       modelId: selection.chosen.model.id,
@@ -217,10 +236,29 @@ export class TaskManager extends EventEmitter {
       task.finalPrompt = prompt;
       task.rewriteNote = note;
 
-      task.step = `正在出图，共 ${task.request.count} 张`;
+      const edit = task.request.edit;
+      task.step = edit ? `正在改图，共 ${task.request.count} 张` : `正在出图，共 ${task.request.count} 张`;
       this.changed();
       const size = sizeForRatio(task.request.ratio, model.limits.sizes);
-      const images = await generateImages(endpoint, { model: model.name, prompt, count: task.request.count, size }, signal);
+      let images;
+      if (edit) {
+        const source = this.mediaFile(edit.source);
+        images = await editImages(
+          endpoint,
+          {
+            model: model.name,
+            prompt,
+            count: task.request.count,
+            size,
+            image: readFileSync(source),
+            imageType: /\.jpe?g$/i.test(source) ? "image/jpeg" : "image/png",
+            mask: edit.mask ? readFileSync(this.mediaFile(edit.mask)) : undefined,
+          },
+          signal,
+        );
+      } else {
+        images = await generateImages(endpoint, { model: model.name, prompt, count: task.request.count, size }, signal);
+      }
 
       task.step = "正在检查结果";
       task.outputs = images.map((image, i) => {
@@ -236,7 +274,7 @@ export class TaskManager extends EventEmitter {
       task.cost = estimateCost(model, images.length).amount;
       task.status = "succeeded";
       // 真正跑通过一次，比任何探测都可靠。
-      model.verify = { state: "verified", at: new Date().toISOString(), checks: { ...model.verify.checks, generate: "ok" } };
+      model.verify = { state: "verified", at: new Date().toISOString(), checks: { ...model.verify.checks, [edit ? "edit" : "generate"]: "ok" } };
     } catch (error) {
       if (signal.aborted) {
         task.status = "cancelled";

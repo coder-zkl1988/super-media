@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
-import { AUTONOMY_LABEL, type ChatItem, type ChatSession, type PlanStep } from "@super-media/core";
+import { AUTONOMY_LABEL, type CanvasProposal, type ChatItem, type ChatSession, type PlanStep } from "@super-media/core";
 import { call, useAction, useApp, type AppState } from "../api";
 import { ErrorNote, Icon } from "../ui";
 import { ResultCard } from "./QuickGenerate";
 
 const TOOL_LABEL: Record<string, string> = {
+  canvas_get_state: "看了一下画布",
+  canvas_apply: "想改画布，但没有提交成功",
   list_models: "看了一下现在接了哪些模型",
   read_skill: "读了一份做法",
   search_assets: "在资产库里找了找",
@@ -20,7 +22,8 @@ export function Lab() {
   const action = useAction();
   if (!state || !project) return <main className="lab" aria-busy="true" />;
 
-  const sessions = state.chats.filter((c) => c.projectId === project.id);
+  // 画布助手的对话在画布页里看，这里只列普通的创作对话。
+  const sessions = state.chats.filter((c) => c.projectId === project.id && !c.canvasId);
   const session = sessions.find((c) => c.id === picked) ?? sessions[0] ?? null;
   const assistant = state.models.find((m) => m.id === state.assistantModelId);
 
@@ -83,7 +86,11 @@ export function Lab() {
   );
 }
 
-function Thread({ session, state }: { session: ChatSession; state: AppState }) {
+/**
+ * 一段对话：记录、输入框、停止。创作对话页和画布助手共用。
+ * selected：发消息时一起带上的画布选中节点；compact：放在窄栏里时用的紧凑样式。
+ */
+export function Thread({ session, state, selected, compact, hint }: { session: ChatSession; state: AppState; selected?: string[]; compact?: boolean; hint?: string }) {
   const [text, setText] = useState("");
   const action = useAction();
   const end = useRef<HTMLDivElement>(null);
@@ -100,7 +107,7 @@ function Thread({ session, state }: { session: ChatSession; state: AppState }) {
       const said = text;
       setText("");
       try {
-        await call("POST", `/api/chats/${session.id}/messages`, { text: said });
+        await call("POST", `/api/chats/${session.id}/messages`, { text: said, selected });
       } catch (error) {
         setText(said); // 没发出去就把字还给用户
         throw error;
@@ -111,17 +118,19 @@ function Thread({ session, state }: { session: ChatSession; state: AppState }) {
   };
 
   return (
-    <section className="card thread" aria-label="对话">
-      <div className="card-head">
-        <h1 className="sec-title">{session.title}</h1>
-        <button type="button" className="btn quiet sm" onClick={remove}>
-          删除对话
-        </button>
-      </div>
+    <section className={compact ? "thread compact" : "card thread"} aria-label="对话">
+      {!compact && (
+        <div className="card-head">
+          <h1 className="sec-title">{session.title}</h1>
+          <button type="button" className="btn quiet sm" onClick={remove}>
+            删除对话
+          </button>
+        </div>
+      )}
       <div className="items" aria-live="polite">
-        {session.items.length === 0 && <p className="muted">比如：给露营炉做一张主视觉，雪地，暖色边缘光，方图。</p>}
+        {session.items.length === 0 && <p className="muted">{hint ?? "比如：给露营炉做一张主视觉，雪地，暖色边缘光，方图。"}</p>}
         {session.items.map((item) => (
-          <Item key={item.id} item={item} state={state} latestPlan={item.id === latestPlan} />
+          <Item key={item.id} item={item} state={state} latestPlan={item.id === latestPlan} session={session} />
         ))}
         {session.running && (
           <div className="step">
@@ -157,13 +166,14 @@ function Thread({ session, state }: { session: ChatSession; state: AppState }) {
   );
 }
 
-function Item({ item, state, latestPlan }: { item: ChatItem; state: AppState; latestPlan: boolean }) {
+function Item({ item, state, latestPlan, session }: { item: ChatItem; state: AppState; latestPlan: boolean; session: ChatSession }) {
   if (item.role === "user") return <div className="bubble me">{item.text}</div>;
   if (item.role === "assistant") return item.text ? <div className="bubble ai">{item.text}</div> : null;
   if (item.role === "look") return null; // 已经由“看了生成的图”那一步表示
   if (item.role === "error") return <ErrorNote error={{ message: item.text, raw: item.raw }} />;
 
   if (item.name === "update_plan") return latestPlan ? <Plan steps={item.plan ?? []} /> : null;
+  if (item.proposal) return <Proposal item={item} proposal={item.proposal} session={session} state={state} />;
   if (item.name === "generate_image") {
     const task = state.tasks.find((t) => t.id === item.taskId);
     return task ? (
@@ -200,6 +210,46 @@ function Plan({ steps }: { steps: PlanStep[] }) {
           {step.status === "in_progress" && <span className="tag ink">正在做</span>}
         </div>
       ))}
+    </div>
+  );
+}
+
+const PROPOSAL_STATE: Record<CanvasProposal["status"], string> = { pending: "等你决定", applied: "已执行", rejected: "没有采纳", failed: "没有执行" };
+
+/** 助手打算对画布做的改动。没点“照这样做”之前画布不会变。 */
+function Proposal({ item, proposal, session, state }: { item: Extract<ChatItem, { role: "tool" }>; proposal: CanvasProposal; session: ChatSession; state: AppState }) {
+  const action = useAction();
+  const decide = (accept: boolean) => action.run(() => call("POST", `/api/chats/${session.id}/proposals/${item.id}`, { accept }));
+  const tasks = (proposal.taskIds ?? []).flatMap((id) => state.tasks.find((t) => t.id === id) ?? []);
+  return (
+    <div className="plan" style={{ alignSelf: "stretch" }}>
+      <div className="row between">
+        <span style={{ fontSize: 12, fontWeight: 600 }}>{proposal.status === "pending" ? "打算这样改画布" : "对画布的改动"}</span>
+        <span className={`tag${proposal.status === "applied" ? " ok" : proposal.status === "pending" ? " ink" : ""}`}>{PROPOSAL_STATE[proposal.status]}</span>
+      </div>
+      {proposal.summary && <span>{proposal.summary}</span>}
+      <ol style={{ margin: 0, paddingLeft: 18, color: "var(--text-body)" }}>
+        {proposal.lines.map((line, i) => (
+          <li key={i}>{line}</li>
+        ))}
+      </ol>
+      {proposal.run.length > 0 && <span className="meta">改完后会接着生成 {proposal.run.length} 个图片节点，会花钱；超过上限时仍然会先问你。</span>}
+      {proposal.status === "pending" && (
+        <div className="row">
+          <button type="button" className="btn primary sm" disabled={action.busy || session.running} onClick={() => void decide(true)}>
+            照这样做
+          </button>
+          <button type="button" className="btn sm" disabled={action.busy || session.running} onClick={() => void decide(false)}>
+            先不用
+          </button>
+          <span className="meta">想改计划就直接在下面说。</span>
+        </div>
+      )}
+      {proposal.status === "failed" && <span className="meta">{item.result}</span>}
+      {tasks.map((task) => (
+        <ResultCard key={task.id} task={task} />
+      ))}
+      <ErrorNote error={action.error} />
     </div>
   );
 }

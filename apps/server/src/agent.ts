@@ -4,6 +4,10 @@ import { basename, join } from "node:path";
 import {
   AGENT_TOOLS,
   ASSET_KIND_LABEL,
+  CANVAS_TOOLS,
+  canvasTaskText,
+  describeCanvas,
+  describeOps,
   assembleSystemPrompt,
   catalogText,
   chatTaskText,
@@ -11,6 +15,7 @@ import {
   selectModel,
   type Asset,
   type AssetKind,
+  type CanvasProposal,
   type ChatItem,
   type ChatSession,
   type ModelRecord,
@@ -19,6 +24,7 @@ import {
   type Task,
 } from "@super-media/core";
 import { ApiError, chat, type ChatContent, type WireMessage } from "./openai";
+import type { CanvasManager } from "./canvas";
 import type { Store } from "./store";
 import { RequestError, type TaskManager } from "./tasks";
 
@@ -42,6 +48,7 @@ export class ChatManager {
     private store: Store,
     private tasks: TaskManager,
     private skills: () => Skill[],
+    private canvases: CanvasManager,
   ) {
     // 上次退出时还在跑的对话，如实收尾。
     for (const session of store.data.chats) {
@@ -52,9 +59,10 @@ export class ChatManager {
     }
   }
 
-  create(projectId: string): ChatSession {
+  create(projectId: string, canvasId?: string): ChatSession {
     if (!this.store.data.projects.some((p) => p.id === projectId)) throw new RequestError("找不到这个项目。");
-    const session: ChatSession = { id: randomUUID(), projectId, title: "新对话", createdAt: new Date().toISOString(), items: [], running: false };
+    if (canvasId && this.canvases.find(canvasId).projectId !== projectId) throw new RequestError("这张画布不在这个项目里。");
+    const session: ChatSession = { id: randomUUID(), projectId, title: "新对话", createdAt: new Date().toISOString(), items: [], running: false, canvasId };
     this.store.data.chats.unshift(session);
     this.changed();
     return session;
@@ -70,16 +78,35 @@ export class ChatManager {
     this.running.get(id)?.abort();
   }
 
-  send(id: string, text: string): ChatSession {
+  send(id: string, text: string, selected: string[] = []): ChatSession {
     const session = this.find(id);
     const said = text.trim();
     if (!said) throw new RequestError("先说点什么。");
     if (session.running) throw new RequestError("助手还在干上一件事，等它做完或者先点停止。");
-    const model = this.pickModel();
-    if (!model) throw new RequestError("创作对话需要一个能调用工具的对话模型。去“设置 · 模型与接口”接一个，并点“测一下”确认它能调工具。");
+    const model = this.requireModel();
 
     if (session.items.length === 0) session.title = said.slice(0, 20);
+    // 用户没点同意就接着说了别的，等于没采纳上一份计划。
+    for (const item of session.items) {
+      if (item.role === "tool" && item.proposal?.status === "pending") {
+        item.proposal.status = "rejected";
+        item.result = "用户没有采纳这份改动，接着说了别的。";
+      }
+    }
+    session.selected = selected;
     this.push(session, { role: "user", text: said });
+    this.start(session, model);
+    return session;
+  }
+
+  private requireModel(): ModelRecord {
+    const model = this.pickModel();
+    if (!model) throw new RequestError("助手需要一个能调用工具的对话模型。去“设置 · 模型与接口”接一个，并点“测一下”确认它能调工具。");
+    return model;
+  }
+
+  private start(session: ChatSession, model: ModelRecord): void {
+    const id = session.id;
     session.running = true;
     const controller = new AbortController();
     this.running.set(id, controller);
@@ -89,7 +116,72 @@ export class ChatManager {
       this.running.delete(id);
       this.changed();
     });
+  }
+
+  /**
+   * 用户对一份画布改动表态。同意就执行（包括计划里要生成的节点），然后让助手接着说；
+   * 不同意只记下来，等用户说怎么改。
+   */
+  decide(id: string, itemId: string, accept: boolean): ChatSession {
+    const session = this.find(id);
+    const item = session.items.find((i) => i.id === itemId);
+    if (!item || item.role !== "tool" || !item.proposal || !session.canvasId) throw new RequestError("找不到这份改动。");
+    if (item.proposal.status !== "pending") throw new RequestError("这份改动已经处理过了。");
+    if (session.running) throw new RequestError("助手还在干活，等它停下来再处理。");
+    if (!accept) {
+      item.proposal.status = "rejected";
+      item.result = "用户没有同意这份改动。等他说想怎么改。";
+      this.changed();
+      return session;
+    }
+    const model = this.requireModel();
+    const proposal = item.proposal;
+    const canvasId = session.canvasId;
+    session.running = true;
+    const controller = new AbortController();
+    this.running.set(id, controller);
+    this.changed();
+    void (async () => {
+      item.result = await this.execute(session, canvasId, proposal, controller.signal);
+      this.changed();
+      if (proposal.status === "applied" && !controller.signal.aborted) await this.loop(session, model, controller.signal);
+    })()
+      .catch((error: unknown) => {
+        this.push(session, { role: "error", text: controller.signal.aborted ? "已停止。" : error instanceof Error ? error.message : String(error) });
+      })
+      .finally(() => {
+        session.running = false;
+        this.running.delete(id);
+        this.changed();
+      });
     return session;
+  }
+
+  /** 执行一份画布改动：先改画布，再把要生成的节点一个个跑完。返回给模型看的结果。 */
+  private async execute(session: ChatSession, canvasId: string, proposal: CanvasProposal, signal: AbortSignal): Promise<string> {
+    try {
+      this.canvases.apply(canvasId, proposal.ops);
+    } catch (error) {
+      proposal.status = "failed";
+      return `改动没有执行，画布没有变。原因：${error instanceof Error ? error.message : String(error)}`;
+    }
+    proposal.status = "applied";
+    proposal.taskIds = [];
+    this.changed();
+    const lines = [`画布已按计划改好（${proposal.ops.length} 个操作）。`];
+    const hold = this.store.data.settings.autonomy === "ask" ? "你设了每一步都先问" : undefined;
+    for (const nodeId of proposal.run) {
+      try {
+        const task = this.canvases.runNode(canvasId, nodeId, { chatId: session.id, holdReason: hold });
+        proposal.taskIds.push(task.id);
+        this.changed();
+        lines.push(`节点 ${nodeId}：${describeTask(await this.tasks.wait(task.id, signal))}`);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        lines.push(`节点 ${nodeId} 没有生成：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    return lines.join("\n");
   }
 
   /** 助手用的模型：必须能调工具；能看图的优先，因为它能检查生成结果。 */
@@ -124,15 +216,18 @@ export class ChatManager {
         const system = assembleSystemPrompt({
           models: this.store.data.models,
           skills: this.skills(),
-          task: chatTaskText(project?.name ?? "未命名项目", settings.autonomy, canSee),
+          task: [chatTaskText(project?.name ?? "未命名项目", settings.autonomy, canSee), this.canvasText(session)].filter(Boolean).join("\n\n"),
         });
-        const reply = await chat(endpoint, model.name, [{ role: "system", content: system }, ...this.wire(session, canSee)], { tools: AGENT_TOOLS, signal, timeoutMs: 120_000 });
+        const tools = session.canvasId ? [...AGENT_TOOLS, ...CANVAS_TOOLS] : AGENT_TOOLS;
+        const reply = await chat(endpoint, model.name, [{ role: "system", content: system }, ...this.wire(session, canSee)], { tools, signal, timeoutMs: 120_000 });
         this.push(session, { role: "assistant", text: reply.text, toolCalls: reply.toolCalls.length ? reply.toolCalls : undefined });
         if (reply.toolCalls.length === 0) return;
         for (const call of reply.toolCalls) {
           await this.runTool(session, call, canSee, signal);
           if (signal.aborted) throw new RequestError("已停止");
         }
+        // 有一份改动在等用户点头：这一轮到此为止，不再问模型。
+        if (session.items.some((i) => i.role === "tool" && i.proposal?.status === "pending")) return;
       }
       this.push(session, { role: "error", text: `这一轮已经走了 ${limit} 步还没做完，先停在这里。看看上面的进展，再告诉我接着做什么。` });
     } catch (error) {
@@ -140,6 +235,13 @@ export class ChatManager {
       else if (error instanceof ApiError) this.push(session, { role: "error", text: `对话模型出错：${error.message}`, raw: error.raw });
       else this.push(session, { role: "error", text: error instanceof Error ? error.message : String(error) });
     }
+  }
+
+  /** 画布助手的那段任务说明。画布已经被删掉时返回空。 */
+  private canvasText(session: ChatSession): string {
+    const doc = this.store.data.canvases.find((c) => c.id === session.canvasId);
+    if (!doc) return "";
+    return canvasTaskText(describeCanvas(doc, (n) => this.canvases.statusOf(n), session.selected), this.store.data.settings.autonomy);
   }
 
   private async runTool(session: ChatSession, call: { id: string; name: string; arguments: string }, canSee: boolean, signal: AbortSignal): Promise<void> {
@@ -200,6 +302,29 @@ export class ChatManager {
         case "save_asset": {
           const asset = this.saveFromTask(session.projectId, str("task_id"), typeof args.index === "number" ? args.index : 1, str("kind") as AssetKind, str("name"), str("description"));
           this.pushTool(session, call, args, `已存为资产 ${asset.code}（id: ${asset.id}）。之后生成时把这个 id 放进 asset_ids 就能引用。`, { assetId: asset.id });
+          return;
+        }
+        case "canvas_get_state": {
+          const doc = this.store.data.canvases.find((c) => c.id === session.canvasId);
+          this.pushTool(session, call, args, doc ? describeCanvas(doc, (n) => this.canvases.statusOf(n), session.selected) : "这段对话没有连着画布。");
+          return;
+        }
+        case "canvas_apply": {
+          if (!session.canvasId) return void this.pushTool(session, call, args, "这段对话没有连着画布。");
+          if (session.items.some((i) => i.role === "tool" && i.proposal?.status === "pending")) {
+            return void this.pushTool(session, call, args, "已经有一份改动在等用户决定，这一份没有提交。");
+          }
+          const doc = this.canvases.find(session.canvasId);
+          const ops = this.canvases.prepare(session.canvasId, args.ops);
+          const run = Array.isArray(args.run) ? args.run.filter((id): id is string => typeof id === "string") : [];
+          const proposal: CanvasProposal = { summary: str("summary"), lines: describeOps(doc, ops), ops, run, status: "pending" };
+          if (this.store.data.settings.autonomy === "free") {
+            const item = this.pushTool(session, call, args, "正在执行…", { proposal });
+            item.result = await this.execute(session, session.canvasId, proposal, signal);
+            this.changed();
+            return;
+          }
+          this.pushTool(session, call, args, "改动已经交给用户看，等他决定。", { proposal });
           return;
         }
         default:
@@ -291,7 +416,7 @@ export class ChatManager {
     return full;
   }
 
-  private pushTool(session: ChatSession, call: { id: string; name: string }, args: Record<string, unknown>, result: string, extra: { taskId?: string; assetId?: string; plan?: PlanStep[] } = {}) {
+  private pushTool(session: ChatSession, call: { id: string; name: string }, args: Record<string, unknown>, result: string, extra: { taskId?: string; assetId?: string; plan?: PlanStep[]; proposal?: CanvasProposal } = {}) {
     return this.push(session, { role: "tool", callId: call.id, name: call.name, args, result, ...extra }) as Extract<ChatItem, { role: "tool" }>;
   }
 
