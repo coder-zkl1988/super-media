@@ -4,8 +4,11 @@
  * 每个工具写明它靠什么实现：
  * - local：在浏览器里直接算，不调模型，不花钱；
  * - edit：调图片模型的“改图”接口（需要模型有 image-edit 这个用法）；
- * - none：通用的兼容接口做不了，需要专门的模型。界面上照实显示为不可用，不做假按钮。
+ * - model：通用的改图接口做不了，要专门的模型（放大、抠图等）。接了标有对应用法的模型才能用，
+ *   没接时界面上照实显示为不可用并说明缺什么，不做假按钮。
  */
+import { MODE_LABEL } from "./models";
+import type { Mode, ModelRecord } from "./types";
 
 export type ImageToolInput = "crop" | "grid" | "mask" | "expand" | "preset" | "prompt";
 
@@ -20,7 +23,9 @@ export interface ImageTool {
   id: string;
   label: string;
   group: "修图" | "变化" | "拆解" | "应用";
-  how: "local" | "edit" | "none";
+  how: "local" | "edit" | "model";
+  /** 需要模型支持哪种用法。edit 类的都是“图片编辑”。 */
+  mode?: Mode;
   /** 界面上要用户给什么。 */
   input?: ImageToolInput;
   hint: string;
@@ -29,8 +34,6 @@ export interface ImageTool {
   /** 用户还要写一句话。 */
   needsPrompt?: boolean;
   presets?: ImageToolPreset[];
-  /** how 为 none 时，说明缺什么。 */
-  missing?: string;
 }
 
 const KEEP = "Keep everything else exactly as in the input image: same subject identity, composition, framing and style.";
@@ -40,8 +43,8 @@ export const IMAGE_TOOLS: ImageTool[] = [
   { id: "erase", label: "擦除", group: "修图", how: "edit", input: "mask", needsMask: true, hint: "涂掉不要的东西，按周围的画面补上" },
   { id: "expand", label: "扩图", group: "修图", how: "edit", input: "expand", hint: "把画面向外延伸到新的比例" },
   { id: "crop", label: "裁剪", group: "修图", how: "local", input: "crop", hint: "按比例裁一块出来，不调模型" },
-  { id: "upscale", label: "高清", group: "修图", how: "none", hint: "放大并补细节", missing: "需要专门的放大模型，通用接口没有这个功能" },
-  { id: "cutout", label: "抠图", group: "修图", how: "none", hint: "去掉背景，留下主体", missing: "需要专门的抠图模型，通用接口没有这个功能" },
+  { id: "upscale", label: "高清", group: "修图", how: "model", mode: "upscale", hint: "放大并补细节" },
+  { id: "cutout", label: "抠图", group: "修图", how: "model", mode: "cutout", hint: "去掉背景，留下主体" },
 
   { id: "vary", label: "变化", group: "变化", how: "edit", input: "prompt", hint: "照这张的感觉再出几张不一样的" },
   {
@@ -95,8 +98,8 @@ export const IMAGE_TOOLS: ImageTool[] = [
 
   { id: "element", label: "元素编辑", group: "拆解", how: "edit", input: "prompt", needsPrompt: true, hint: "说一句话改画面里的某样东西，不用涂" },
   { id: "split", label: "宫格切分", group: "拆解", how: "local", input: "grid", hint: "把九宫格、四宫格切成单张，不调模型" },
-  { id: "layers", label: "图层分离", group: "拆解", how: "none", hint: "把主体、背景、文字拆成几层", missing: "需要专门的分层模型，通用接口没有这个功能" },
-  { id: "vector", label: "矢量化", group: "拆解", how: "none", hint: "转成可以无限放大的矢量图", missing: "需要专门的矢量化工具，通用接口没有这个功能" },
+  { id: "layers", label: "图层分离", group: "拆解", how: "model", mode: "layers", hint: "把主体、背景、文字拆成几层" },
+  { id: "vector", label: "矢量化", group: "拆解", how: "model", mode: "vectorize", hint: "转成可以无限放大的矢量图" },
 
   {
     id: "mockup",
@@ -113,8 +116,18 @@ export const IMAGE_TOOLS: ImageTool[] = [
       { id: "tee", label: "T 恤", phrase: "a print on the chest of a plain t-shirt worn by a person" },
     ],
   },
-  { id: "panorama", label: "全景", group: "应用", how: "none", hint: "生成可以环视的 360° 全景", missing: "需要专门的全景模型，通用接口没有这个功能" },
+  { id: "panorama", label: "全景", group: "应用", how: "model", mode: "panorama", hint: "生成可以环视的 360° 全景" },
 ];
+
+/** 这个工具现在能不能用；不能用时说明缺什么。 */
+export function imageToolBlocked(tool: ImageTool, models: ModelRecord[]): string | null {
+  if (tool.how === "local") return null;
+  const mode = tool.mode ?? "image-edit";
+  if (models.some((m) => m.category === "image" && m.enabled && m.modes.includes(mode))) return null;
+  return tool.how === "model"
+    ? `通用的改图接口做不了“${tool.label}”，要接一个专门的模型：在“设置 · 模型与接口”里把它的类别设成图片、勾上“${MODE_LABEL[mode]}”，并写好它的接口格式。`
+    : "还没有能改图的模型。如果你接的图片模型支持改图，去“设置 · 模型与接口”里给它勾上“图片编辑”。";
+}
 
 export function imageTool(id: string): ImageTool | undefined {
   return IMAGE_TOOLS.find((t) => t.id === id);
@@ -165,7 +178,17 @@ export function imageToolPrompt(tool: ImageTool, params: ImageToolParams): strin
       return `${said}. ${KEEP}`;
     case "mockup":
       return `Show this exact image applied to ${preset!.phrase}, photographed realistically with natural perspective, lighting and reflections. The artwork itself must stay unaltered, fully visible and not cropped.${extra}`;
+    case "upscale":
+      return "Upscale this image to a higher resolution, adding fine detail while keeping the content unchanged.";
+    case "cutout":
+      return "Remove the background and keep only the main subject on a transparent background.";
+    case "layers":
+      return "Separate this image into layers: subject, background and text.";
+    case "vector":
+      return "Convert this image to a clean vector graphic.";
+    case "panorama":
+      return `Generate a seamless 360-degree equirectangular panorama that continues this scene.${extra}`;
     default:
-      throw new Error(`“${tool.label}”不是靠改图模型做的。`);
+      throw new Error(`“${tool.label}”不是靠模型做的。`);
   }
 }

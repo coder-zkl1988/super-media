@@ -1,4 +1,5 @@
 import { CATEGORY_LABEL, MODE_LABEL } from "./models";
+import { SPEECH_VOICES } from "./protocols";
 import type { Category, Mode, ModelRecord, Preference } from "./types";
 
 export interface SelectRequest {
@@ -98,6 +99,7 @@ export function catalogText(models: ModelRecord[]): string {
       if (m.limits.maxReferenceImages) parts.push(`最多 ${m.limits.maxReferenceImages} 张参考图`);
       if (m.limits.maxSeconds) parts.push(`最长 ${m.limits.maxSeconds} 秒`);
       if (m.limits.audioTrack !== undefined) parts.push(m.limits.audioTrack ? "带音轨" : "不带音轨");
+      if (m.modes.includes("tts")) parts.push(`音色 ${(m.limits.voices?.length ? m.limits.voices : m.protocol === "speech" ? SPEECH_VOICES : []).slice(0, 30).join("、") || "未知，问用户"}`);
       const state = m.verify.state === "verified" ? "已验证" : m.verify.state === "failed" ? "验证失败，不要选" : "未验证";
       lines.push(`- ${m.id}：${parts.join("；")}；${state}`);
     }

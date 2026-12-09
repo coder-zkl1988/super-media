@@ -1,3 +1,4 @@
+import { PROTOCOLS } from "./protocols";
 import type { Category, Mode, ModelRecord } from "./types";
 
 /**
@@ -23,6 +24,14 @@ export function guessCategory(name: string): Category {
   return "chat";
 }
 
+/** 按名字猜这个模型用哪家的接口格式。猜不出来的视频模型先按 /videos 协议，音乐没有通用格式，要用户自己写。 */
+export function guessProtocol(category: Category, name: string): string | undefined {
+  if (category === "video") return /seedance|doubao/i.test(name) ? "ark" : /kling/i.test(name) ? "kling" : "videos";
+  if (category === "speech") return "speech";
+  if (category === "music") return "custom";
+  return undefined;
+}
+
 const DEFAULT_MODES: Record<Category, Mode[]> = {
   chat: ["text"],
   image: ["text-to-image"],
@@ -35,12 +44,14 @@ const DEFAULT_MODES: Record<Category, Mode[]> = {
 /** 给一个刚发现的模型建一条默认记录。只声明最基本的用法，其余等验证或用户勾选。 */
 export function draftModel(providerId: string, name: string): ModelRecord {
   const category = guessCategory(name);
+  const protocol = guessProtocol(category, name);
   return {
     id: `${providerId}:${name}`,
     providerId,
     name,
     category,
-    modes: [...DEFAULT_MODES[category]],
+    protocol,
+    modes: protocol && PROTOCOLS[protocol] ? PROTOCOLS[protocol].modes.filter((m) => MODES_BY_CATEGORY[category].includes(m)) : [...DEFAULT_MODES[category]],
     limits: {},
     quality: 3,
     speed: 3,
@@ -86,14 +97,25 @@ export const MODE_LABEL: Record<Mode, string> = {
   "first-last-frame": "首尾帧",
   "subject-reference": "主体参考",
   keyframes: "关键帧",
+  "lip-sync": "音频驱动口型",
+  "multi-shot": "多镜头",
+  "long-video": "超长视频",
   tts: "文字转语音",
+  "voice-clone": "克隆声音",
+  music: "生成音乐",
+  sfx: "生成音效",
+  upscale: "放大",
+  cutout: "抠图",
+  layers: "图层分离",
+  vectorize: "矢量化",
+  panorama: "全景",
 };
 
 export const MODES_BY_CATEGORY: Record<Category, Mode[]> = {
   chat: ["text", "vision", "tools"],
-  image: ["text-to-image", "image-to-image", "image-edit"],
-  video: ["text-to-video", "first-frame", "first-last-frame", "subject-reference", "keyframes"],
-  speech: ["tts"],
-  music: [],
+  image: ["text-to-image", "image-to-image", "image-edit", "upscale", "cutout", "layers", "vectorize", "panorama"],
+  video: ["text-to-video", "first-frame", "first-last-frame", "subject-reference", "keyframes", "lip-sync", "multi-shot", "long-video"],
+  speech: ["tts", "voice-clone"],
+  music: ["music", "sfx"],
   other: [],
 };

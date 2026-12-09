@@ -8,11 +8,13 @@
  * 做法参考了 infinite-canvas 的 packages/shared/src/canvas/ops。
  */
 
-export type CanvasNodeType = "text" | "image" | "note" | "group";
+export type CanvasNodeType = "text" | "image" | "video" | "audio" | "note" | "group";
 
 export const NODE_TYPE_LABEL: Record<CanvasNodeType, string> = {
   text: "文本",
   image: "图片",
+  video: "视频",
+  audio: "声音",
   note: "备忘",
   group: "分组",
 };
@@ -41,6 +43,12 @@ export interface CanvasNode {
   pick?: number;
   /** 直接放上来的图片（上传的、图片工具处理出来的），没有对应的生成任务。 */
   src?: string;
+  /** 视频节点的时长（秒）；音乐节点要多长。 */
+  seconds?: number;
+  /** 声音节点是配音还是音乐。 */
+  audioKind?: "speech" | "music";
+  /** 配音用的音色：模型自带的名字，或者一个音色资产的 id。 */
+  voice?: string;
   /** 分组是不是分镜组：成员按 order 的顺序整组执行。 */
   storyboard?: boolean;
   /** 在分镜组里的序号。 */
@@ -65,7 +73,7 @@ export interface CanvasDoc {
   updatedAt: string;
 }
 
-type NodePatch = Partial<Pick<CanvasNode, "title" | "w" | "h" | "text" | "prompt" | "ratio" | "count" | "modelId" | "taskId" | "pick" | "src" | "storyboard" | "order">>;
+type NodePatch = Partial<Pick<CanvasNode, "title" | "w" | "h" | "text" | "prompt" | "ratio" | "count" | "modelId" | "taskId" | "pick" | "src" | "storyboard" | "order" | "seconds" | "audioKind" | "voice">>;
 
 export type CanvasOp =
   | { type: "add_node"; node: CanvasNode }
@@ -83,12 +91,14 @@ export class CanvasError extends Error {}
 const SIZE: Record<CanvasNodeType, { w: number; h: number }> = {
   text: { w: 260, h: 150 },
   image: { w: 280, h: 340 },
+  video: { w: 300, h: 320 },
+  audio: { w: 260, h: 200 },
   note: { w: 220, h: 120 },
   group: { w: 360, h: 260 },
 };
 const PAD = 20;
 const PAD_TOP = 48;
-const PATCH_KEYS = ["title", "w", "h", "text", "prompt", "ratio", "count", "modelId", "taskId", "pick", "src", "storyboard", "order"] as const;
+const PATCH_KEYS = ["title", "w", "h", "text", "prompt", "ratio", "count", "modelId", "taskId", "pick", "src", "storyboard", "order", "seconds", "audioKind", "voice"] as const;
 
 export function emptyCanvas(id: string, projectId: string, title: string, now: string): CanvasDoc {
   return { id, projectId, title, revision: 0, nodes: [], edges: [], createdAt: now, updatedAt: now };
@@ -126,8 +136,10 @@ function readPatch(input: unknown): NodePatch {
     if (value === undefined) continue;
     if (key === "w" || key === "h") {
       if (finite(value)) patch[key] = Math.max(80, Math.min(4000, value));
-    } else if (key === "count" || key === "pick" || key === "order") {
+    } else if (key === "count" || key === "pick" || key === "order" || key === "seconds") {
       if (finite(value)) patch[key] = Math.max(1, Math.round(value));
+    } else if (key === "audioKind") {
+      if (value === "speech" || value === "music") patch.audioKind = value;
     } else if (key === "storyboard") {
       patch.storyboard = value === true;
     } else {
@@ -159,7 +171,7 @@ export function normalizeOps(doc: CanvasDoc, input: unknown, makeId: () => strin
       case "add_node": {
         const from = ((op.node as Record<string, unknown> | undefined) ?? op) as Record<string, unknown>;
         const type = (from.type === "add_node" ? from.nodeType : from.type) as CanvasNodeType;
-        if (!(type in SIZE)) fail("节点类型只能是 text、image、note、group。");
+        if (!(type in SIZE)) fail("节点类型只能是 text、image、video、audio、note、group。");
         const size = SIZE[type];
         const patch = readPatch(from);
         const node: CanvasNode = {
@@ -288,7 +300,7 @@ export function applyOps(doc: CanvasDoc, ops: CanvasOp[], now: string): CanvasDo
         if (members.some((n) => n.type === "group")) throw new CanvasError("分组里不能再放分组。");
         const picked = new Set(op.ids);
         let order = 0;
-        nodes = nodes.map((n) => (picked.has(n.id) ? { ...n, groupId: op.id, order: op.storyboard && n.type === "image" ? (order += 1) : undefined } : n));
+        nodes = nodes.map((n) => (picked.has(n.id) ? { ...n, groupId: op.id, order: op.storyboard && (n.type === "image" || n.type === "video" || n.type === "audio") ? (order += 1) : undefined } : n));
         nodes = [{ id: op.id, type: "group", title: op.title, x: 0, y: 0, ...SIZE.group, storyboard: op.storyboard || undefined }, ...nodes];
         break;
       }
@@ -306,7 +318,7 @@ export function applyOps(doc: CanvasDoc, ops: CanvasOp[], now: string): CanvasDo
         let order = Math.max(0, ...nodes.filter((n) => group && n.groupId === group.id).map((n) => n.order ?? 0));
         nodes = nodes.map((n) => {
           if (!picked.has(n.id) || n.groupId === (group?.id ?? undefined)) return n;
-          return { ...n, groupId: group?.id, order: group?.storyboard && n.type === "image" ? (order += 1) : undefined };
+          return { ...n, groupId: group?.id, order: group?.storyboard && (n.type === "image" || n.type === "video" || n.type === "audio") ? (order += 1) : undefined };
         });
         break;
       }
@@ -327,7 +339,8 @@ export function applyOps(doc: CanvasDoc, ops: CanvasOp[], now: string): CanvasDo
     if (!from || !to) throw new CanvasError("连线的一头不存在。");
     if (edge.from === edge.to) throw new CanvasError("节点不能连到自己。");
     if (from.type !== "text" && from.type !== "image") throw new CanvasError(`“${from.title}”是${NODE_TYPE_LABEL[from.type]}，不能当上游。只有文本和图片可以。`);
-    if (to.type !== "image") throw new CanvasError(`“${to.title}”是${NODE_TYPE_LABEL[to.type]}，接不了上游。现在只有图片节点可以。`);
+    if (to.type !== "image" && to.type !== "video" && to.type !== "audio") throw new CanvasError(`“${to.title}”是${NODE_TYPE_LABEL[to.type]}，接不了上游。图片、视频、声音节点可以。`);
+    if (to.type === "audio" && from.type !== "text") throw new CanvasError("声音节点只能接文本当上游。");
     const key = `${edge.from}>${edge.to}`;
     if (seen.has(key) || edges.filter((e) => e.id === edge.id).length > 1) throw new CanvasError("有重复的连线。");
     seen.add(key);
@@ -380,13 +393,20 @@ export function composeNode(doc: CanvasDoc, node: CanvasNode): { prompt: string;
   const parents = parentsOf(doc, node.id);
   const texts = parents.filter((p) => p.type === "text" && p.text?.trim());
   const images = parents.filter((p) => p.type === "image");
-  const prompt = [node.prompt?.trim(), ...texts.map((t) => t.text!.trim())].filter(Boolean).join("\n\n");
+  // 配音节点念的是 text，其余节点用的是 prompt。
+  const own = node.type === "audio" && node.audioKind !== "music" ? node.text : node.prompt;
+  const prompt = [own?.trim(), ...texts.map((t) => t.text!.trim())].filter(Boolean).join("\n\n");
   return { prompt, texts, images };
 }
 
-/** 分镜组里按序号排好的图片节点。 */
+/** 能生成东西的节点。 */
+export function isRunnable(node: CanvasNode): boolean {
+  return (node.type === "image" || node.type === "video" || node.type === "audio") && !node.src;
+}
+
+/** 分镜组里按序号排好的、能生成的节点。 */
 export function storyboardMembers(doc: CanvasDoc, groupId: string): CanvasNode[] {
-  return doc.nodes.filter((n) => n.groupId === groupId && n.type === "image").sort((a, b) => (a.order ?? 1e9) - (b.order ?? 1e9) || a.x - b.x || a.y - b.y);
+  return doc.nodes.filter((n) => n.groupId === groupId && (n.type === "image" || n.type === "video" || n.type === "audio")).sort((a, b) => (a.order ?? 1e9) - (b.order ?? 1e9) || a.x - b.x || a.y - b.y);
 }
 
 function clip(value: string | undefined, max: number): string {
@@ -402,6 +422,8 @@ export function describeCanvas(doc: CanvasDoc, statusOf: (node: CanvasNode) => s
     if (n.groupId) parts.push(`在分组 ${n.groupId} 里${n.order ? `，第 ${n.order} 个` : ""}`);
     if (n.type === "text" || n.type === "note") parts.push(`内容：${clip(n.text, 120) || "空"}`);
     if (n.type === "image") parts.push(`提示词：${clip(n.prompt, 120) || "空"}`, `比例 ${n.ratio ?? "1:1"}，${n.count ?? 1} 张`, statusOf(n));
+    if (n.type === "video") parts.push(`提示词：${clip(n.prompt, 120) || "空"}`, `比例 ${n.ratio ?? "16:9"}，${n.seconds ?? 5} 秒`, statusOf(n));
+    if (n.type === "audio") parts.push(n.audioKind === "music" ? `音乐：${clip(n.prompt, 120) || "空"}，${n.seconds ?? 30} 秒` : `配音稿：${clip(n.text, 120) || "空"}，音色 ${n.voice || "没选"}`, statusOf(n));
     if (selected.includes(n.id)) parts.push("用户正选中它");
     return `- ${parts.join(" | ")}`;
   });
@@ -421,7 +443,7 @@ export function describeOps(doc: CanvasDoc, ops: CanvasOp[]): string[] {
   return ops.map((op) => {
     switch (op.type) {
       case "add_node": {
-        const body = op.node.type === "image" ? clip(op.node.prompt, 60) : clip(op.node.text, 60);
+        const body = clip(op.node.prompt, 60) || clip(op.node.text, 60);
         return `新建${NODE_TYPE_LABEL[op.node.type]}节点${name(op.node.id)}${body ? `：${body}` : ""}`;
       }
       case "update_node": {

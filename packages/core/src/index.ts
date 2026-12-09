@@ -10,3 +10,5 @@ export * from "./library";
 export * from "./agent";
 export * from "./canvas";
 export * from "./imagetools";
+export * from "./protocols";
+export * from "./video";

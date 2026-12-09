@@ -234,3 +234,25 @@ details > summary { cursor: pointer; font-size: 12.5px; font-weight: 600; color:
 .crop-box { position: absolute; border: 2px solid var(--lime); box-shadow: 0 0 0 9999px rgba(16, 19, 20, 0.55); pointer-events: none; }
 .grid-lines { position: absolute; inset: 0; pointer-events: none; background-image: linear-gradient(to right, var(--lime) 2px, transparent 2px), linear-gradient(to bottom, var(--lime) 2px, transparent 2px); }
 input[type="range"] { accent-color: var(--ink); }
+.shot.empty.slim { aspect-ratio: auto; min-height: 54px; }
+video.shot { object-fit: contain; background: var(--ink); }
+
+/* 选图的位置 */
+.slot { position: relative; display: flex; flex-direction: column; gap: 4px; width: 148px; }
+.slot-img { width: 148px; height: 96px; object-fit: cover; border-radius: 8px; background: var(--surface-active); }
+.slot-img.empty { display: flex; align-items: center; justify-content: center; font-size: 12px; color: var(--text-2); border: 1.5px dashed rgba(16, 19, 20, 0.25); background: transparent; }
+.slot-list { position: absolute; z-index: 6; top: 150px; left: 0; width: 304px; max-height: 240px; overflow: auto; padding: 8px; border-radius: 12px; background: var(--card); box-shadow: 0 14px 40px rgba(16, 19, 20, 0.22); display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.slot-list button { all: unset; cursor: pointer; border-radius: 6px; overflow: hidden; aspect-ratio: 1; }
+.slot-list button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.slot-list img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.mode-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; }
+.mode-list button { all: unset; cursor: pointer; box-sizing: border-box; padding: 8px 10px; border-radius: 10px; background: var(--surface); display: flex; flex-direction: column; gap: 2px; font-size: 13px; font-weight: 600; }
+.mode-list button[aria-pressed="true"] { background: var(--ink); color: var(--lime); }
+.mode-list button[aria-pressed="true"] .meta { color: rgba(214, 255, 63, 0.75); }
+.mode-list button[aria-disabled="true"] { color: var(--text-2); }
+.mode-list button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.candidates { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr)); gap: 10px; }
+.protocol { margin-top: 4px; max-width: 360px; }
+.protocol > summary { cursor: pointer; }
+textarea.input.raw-edit { height: 180px; padding: 8px 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.5; white-space: pre; }
+.node.audio .node-text { -webkit-line-clamp: 3; }

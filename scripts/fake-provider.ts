@@ -1,10 +1,29 @@
 // 一个假的兼容接口，用来在没有真密钥时把整个流程跑一遍。
-// 它出的“图”是纯色块，对话只会回固定内容。只用于开发和演示，不要当真模型用。
+// 它出的“图”是纯色块，“视频”是彩条测试画面，“配音”和“音乐”是一个单音，对话只会回固定内容。
+// 只用于开发和演示，不要当真模型用。
 //
 //   npx tsx scripts/fake-provider.ts
 //   然后在“设置 · 模型与接口”里填：地址 http://127.0.0.1:7799/v1，密钥随便填。
 import { createServer } from "node:http";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { solidPng } from "../apps/server/src/png";
+import { stubMp4, toneWav } from "../apps/server/src/sample";
+
+/** 有 ffmpeg 就出一段真的能播的测试画面；没有就只给一个文件头（能认出是视频，但放不了）。 */
+function fakeVideo(seconds: number, size: string): Uint8Array {
+  try {
+    const out = join(mkdtempSync(join(tmpdir(), "fake-video-")), "v.mp4");
+    execFileSync("ffmpeg", ["-loglevel", "error", "-f", "lavfi", "-i", `testsrc2=size=${size}:rate=12:duration=${seconds}`, "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-y", out], { timeout: 30_000 });
+    return readFileSync(out);
+  } catch {
+    return stubMp4(seconds);
+  }
+}
+const videoJobs = new Map<string, { polls: number; seconds: number; size: string }>();
+const musicJobs = new Map<string, number>();
 
 const port = Number(process.env.FAKE_PORT ?? 7799);
 let n = 0;
@@ -77,7 +96,44 @@ createServer(async (req, res) => {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify(payload));
   };
-  if (req.url === "/v1/models") return send({ data: [{ id: "fake-chat" }, { id: "fake-image" }, { id: "fake-image-fast" }] });
+  const file = (bytes: Uint8Array, type: string) => {
+    res.writeHead(200, { "Content-Type": type });
+    res.end(bytes);
+  };
+  if (req.url === "/v1/models") return send({ data: ["fake-chat", "fake-image", "fake-image-fast", "fake-video", "fake-tts", "fake-music"].map((id) => ({ id })) });
+
+  // 视频：/videos 协议。前两次查询说还在做，第三次说好了。
+  if (req.url === "/v1/videos" && req.method === "POST") {
+    const raw = Buffer.concat(chunks).toString("latin1");
+    const field = (name: string) => new RegExp(`name="${name}"\\r\\n\\r\\n([^\\r]*)`).exec(raw)?.[1];
+    const id = `video-${Date.now().toString(36)}-${videoJobs.size}`;
+    videoJobs.set(id, { polls: 0, seconds: Math.min(Number(field("seconds")) || 5, 10), size: field("size") || "1280x720" });
+    return send({ id, status: "queued" });
+  }
+  const content = /^\/v1\/videos\/([^/]+)\/content$/.exec(req.url ?? "");
+  if (content) {
+    const job = videoJobs.get(content[1]!);
+    return job ? file(fakeVideo(job.seconds, job.size), "video/mp4") : (res.writeHead(404).end(), undefined);
+  }
+  const video = /^\/v1\/videos\/([^/]+)$/.exec(req.url ?? "");
+  if (video) {
+    const job = videoJobs.get(video[1]!);
+    if (!job) return send({ status: "failed", error: { message: "没有这个任务" } });
+    job.polls += 1;
+    return send(job.polls >= 3 ? { status: "completed", progress: 100 } : { status: "in_progress", progress: job.polls * 35 });
+  }
+  // 配音：直接回一段单音。
+  if (req.url === "/v1/audio/speech") return file(toneWav(Math.min(6, 1 + String(body.input ?? "").length / 8), 330), "audio/wav");
+  // 音乐：一个要自己写格式才能接的接口（见 README 里的示例）。
+  if (req.url === "/v1/music/generations") {
+    const id = `music-${musicJobs.size}`;
+    musicJobs.set(id, Math.min(Number(body.duration) || 5, 8));
+    return send({ id, status: "working" });
+  }
+  const music = /^\/v1\/music\/generations\/([^/]+)$/.exec(req.url ?? "");
+  if (music) return send({ status: "succeeded", audio_url: `http://127.0.0.1:${port}/v1/music/files/${music[1]}.wav` });
+  const song = /^\/v1\/music\/files\/([^/.]+)\.wav$/.exec(req.url ?? "");
+  if (song) return file(toneWav(musicJobs.get(song[1]!) ?? 5, 262), "audio/wav");
   if (req.url === "/v1/chat/completions") {
     const names: string[] = (body.tools ?? []).map((t: { function?: { name?: string } }) => t.function?.name ?? "");
     if (names.includes("canvas_apply")) return send({ choices: [{ message: canvasScripted(body.messages ?? []) }] });

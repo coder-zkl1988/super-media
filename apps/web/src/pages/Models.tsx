@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { CATEGORY_LABEL, MODES_BY_CATEGORY, MODE_LABEL, type Category, type ModelRecord, type Preference, type Settings } from "@super-media/core";
+import { CATEGORY_LABEL, CUSTOM_EXAMPLE, MODES_BY_CATEGORY, MODE_LABEL, PROTOCOLS, type Category, type ModelRecord, type Preference, type Settings } from "@super-media/core";
 import { call, useAction, useApp, type AppState } from "../api";
 import { ErrorNote, Seg, Switch } from "../ui";
 
@@ -146,6 +146,7 @@ function ModelTable({ state }: { state: AppState }) {
               <div className="stack" style={{ gap: 0 }}>
                 <span className="name" id={`n-${m.id}`}>{m.name}</span>
                 <span className="meta">{state.providers.find((p) => p.id === m.providerId)?.name}{m.source === "guessed" ? " · 类别是猜的" : ""}</span>
+                {needsProtocol(m) && <ProtocolEditor model={m} />}
               </div>
               <select className="input sm" aria-label={`${m.name} 的类别`} value={m.category} onChange={(e) => void patch(m, { category: e.target.value })}>
                 {CATEGORY_ORDER.map((c) => (
@@ -183,8 +184,79 @@ function ModelTable({ state }: { state: AppState }) {
           ))}
         </div>
       </div>
-      <p className="meta">单价由你填：图片按每张，视频按每秒，对话按每千 token。不填就估不了花费，也不会被上限拦住。质量和速度是 1 到 5 的相对分，自动选模型时用。</p>
+      <p className="meta">单价由你填：图片按每张，视频和音乐按每秒，配音按每千字，对话按每千 token。不填就估不了花费，也不会被上限拦住。质量和速度是 1 到 5 的相对分，自动选模型时用。</p>
     </section>
+  );
+}
+
+/** 视频、配音、音乐没有通用的调用格式，要选一种；图片里放大、抠图这类专门的模型也要。 */
+function needsProtocol(m: ModelRecord): boolean {
+  return m.category === "video" || m.category === "speech" || m.category === "music" || (m.category === "image" && (m.protocol === "custom" || m.modes.some((mode) => ["upscale", "cutout", "layers", "vectorize", "panorama"].includes(mode))));
+}
+
+function ProtocolEditor({ model }: { model: ModelRecord }) {
+  const [text, setText] = useState(model.custom ? JSON.stringify(model.custom, null, 2) : "");
+  const [voices, setVoices] = useState(model.limits.voices?.join("，") ?? "");
+  const [maxSeconds, setMaxSeconds] = useState(model.limits.maxSeconds ? String(model.limits.maxSeconds) : "");
+  const act = useAction();
+  const patch = (body: Record<string, unknown>) => act.run(() => call("PATCH", `/api/models/${encodeURIComponent(model.id)}`, body));
+  const protocol = model.protocol ? PROTOCOLS[model.protocol] : undefined;
+  const options = Object.values(PROTOCOLS).filter((p) => p.id === "custom" || p.modes.some((mode) => MODES_BY_CATEGORY[model.category].includes(mode)));
+  const saveCustom = () =>
+    act.run(async () => {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        throw new Error("这不是合法的 JSON。检查一下引号和逗号。");
+      }
+      await call("PATCH", `/api/models/${encodeURIComponent(model.id)}`, { custom: parsed });
+    });
+
+  return (
+    <details className="protocol">
+      <summary className="meta">接口格式：{protocol?.label ?? "还没选"}</summary>
+      <div className="stack" style={{ gap: 8, marginTop: 6 }}>
+        <select className="input" aria-label={`${model.name} 的接口格式`} value={model.protocol ?? ""} onChange={(e) => void patch({ protocol: e.target.value })}>
+          <option value="">还没选</option>
+          {options.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.label}
+            </option>
+          ))}
+        </select>
+        {protocol && <span className="meta">{protocol.note}</span>}
+        {model.protocol === "custom" && (
+          <>
+            <textarea className="input raw-edit" aria-label={`${model.name} 的自定义格式`} spellCheck={false} value={text} onChange={(e) => setText(e.target.value)} placeholder="用 JSON 写：请求发到哪、带什么、结果在哪" />
+            <div className="row">
+              <button type="button" className="btn sm primary" disabled={act.busy || !text.trim()} onClick={() => void saveCustom()}>
+                保存格式
+              </button>
+              <button type="button" className="btn sm" onClick={() => setText(JSON.stringify(CUSTOM_EXAMPLE, null, 2))}>
+                填入一份示例
+              </button>
+            </div>
+            <span className="meta">
+              可以用的占位符：{"{model} {prompt} {seconds} {ratio} {size} {voice} {image} {image_base64} {images} {audio} {jobId}"}。jobId 和 poll 用来查询要等的任务；结果直接在返回里的接口不用写。resultType 可以是 url、base64、text、file。保存时会检查，写错了当场告诉你。
+            </span>
+          </>
+        )}
+        {model.category === "speech" && (
+          <label className="stack">
+            <span className="meta">音色名，用逗号分开。不填就用这种格式自带的那一组</span>
+            <input className="input" value={voices} onChange={(e) => setVoices(e.target.value)} onBlur={() => voices !== (model.limits.voices?.join("，") ?? "") && void patch({ limits: { voices: voices.split(/[,，]/) } })} />
+          </label>
+        )}
+        {model.category === "video" && (
+          <label className="row">
+            <span className="meta">一段最长几秒</span>
+            <input className="input sm" inputMode="numeric" placeholder="不限" value={maxSeconds} onChange={(e) => setMaxSeconds(e.target.value)} onBlur={() => void patch({ limits: { maxSeconds: maxSeconds.trim() ? Number(maxSeconds) : null } })} />
+          </label>
+        )}
+        <ErrorNote error={act.error} />
+      </div>
+    </details>
   );
 }
 

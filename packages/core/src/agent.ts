@@ -58,8 +58,47 @@ export const AGENT_TOOLS: ToolSpec[] = [
   {
     type: "function",
     function: {
+      name: "generate_video",
+      description:
+        "发起一次视频生成，会花用户的钱，而且比图片贵得多、慢得多，所以先确认画面想清楚了再发。prompt 用英文写一段：主体做什么动作、环境、光线、镜头怎么动，只写这几秒里发生的一件事。" +
+        "first_task_id 是拿之前某次生成的图当首帧（last_task_id 是尾帧）；不给就是纯文字生成。要保持角色长相时把资产 id 放进 asset_ids 并把 mode 设为 reference。" +
+        "这个调用会等到生成结束才返回，可能要几分钟。能不能用某种方式取决于接了什么视频模型，系统提示的模型清单里写着。",
+      parameters: obj(
+        {
+          prompt: { type: "string" },
+          ratio: { type: "string", description: "形如 16:9、9:16、1:1" },
+          seconds: { type: "integer", minimum: 1, maximum: 60 },
+          candidates: { type: "integer", minimum: 1, maximum: 4, description: "出几个候选，默认 1" },
+          mode: { type: "string", enum: ["text", "image", "first-last", "reference"] },
+          first_task_id: { type: "string" },
+          last_task_id: { type: "string" },
+          asset_ids: { type: "array", items: { type: "string" } },
+        },
+        ["prompt", "ratio", "seconds"],
+      ),
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "generate_speech",
+      description: "把一段稿子念出来（配音），会花用户的钱。text 是要念的原文，用用户要的语言，不要翻译。voice 用模型清单里列出的音色名，或者音色资产的 id。",
+      parameters: obj({ text: { type: "string" }, voice: { type: "string" }, speed: { type: "number", minimum: 0.25, maximum: 4 }, instructions: { type: "string", description: "语气要求，比如“平静、慢一点”。不是所有模型都认" } }, ["text", "voice"]),
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "generate_music",
+      description: "生成一段音乐或音效，会花用户的钱。prompt 描述风格、乐器、情绪、速度。只有接了音乐模型时才能用。",
+      parameters: obj({ prompt: { type: "string" }, seconds: { type: "integer", minimum: 1, maximum: 600 }, kind: { type: "string", enum: ["music", "sfx"] } }, ["prompt", "seconds"]),
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "look_at_result",
-      description: "看一次生成任务出来的图。生成完成后先看再下结论，不要没看就说做好了。如果你不能看图，这个工具会如实告诉你，并只给出技术检查的结果。",
+      description: "看一次生成任务出来的图。生成完成后先看再下结论，不要没看就说做好了。如果你不能看图，这个工具会如实告诉你，并只给出技术检查的结果。只能看图片；视频和声音你看不了、听不了，要如实告诉用户让他自己检查。",
       parameters: obj({ task_id: { type: "string" } }, ["task_id"]),
     },
   },
@@ -114,11 +153,11 @@ export const CANVAS_TOOLS: ToolSpec[] = [
       name: "canvas_apply",
       description:
         "改画布。把这次要做的所有改动写成一批操作一起交上来，不要一个操作调一次。用户没有设成“尽量自己做”时，这批改动会先给用户看，他同意了才执行；这时调用会立刻返回“等用户决定”，你就停下来等，不要重复提交。" +
-        "操作类型：add_node（type 为 text、image、note、group；文本和备忘用 text 填内容；图片用 prompt、ratio、count；可给 id、title、x、y，不给位置就自动排在右边）、" +
+        "操作类型：add_node（type 为 text、image、video、audio、note、group；文本和备忘用 text 填内容；图片用 prompt、ratio、count；视频用 prompt、ratio、seconds；声音节点 audioKind 为 speech 时用 text 填要念的稿子并用 voice 指定音色，为 music 时用 prompt 描述、seconds 定时长；可给 id、title、x、y，不给位置就自动排在右边）、" +
         "update_node（id 加要改的字段）、move_nodes（items 里每项 id 加 x、y 或 dx、dy）、delete_nodes（ids）、connect（from 上游、to 下游）、disconnect（id，或 from 加 to）、" +
         "group（ids、title，storyboard 为 true 就是按序号整组执行的分镜组）、ungroup（id）、set_group（ids、groupId，groupId 为 null 表示移出分组）。" +
-        "规则：只有文本和图片能当上游，只有图片节点能接上游；文本上游的内容会拼进下游图片的提示词，图片上游会当参考图。同一批里后面的操作可以引用前面新加节点的 id，所以要连线的新节点请自己起 id。" +
-        "run 里列出改完后要马上生成的图片节点编号，会花用户的钱。图片节点的 prompt 写用户想要的画面即可，生成时程序会再按目标模型改写。",
+        "规则：只有文本和图片能当上游；图片、视频、声音节点能接上游，声音节点只能接文本。文本上游的内容会拼进下游的提示词；图片连到图片是当参考图，图片连到视频是当首帧（连两张就是首帧和尾帧）。同一批里后面的操作可以引用前面新加节点的 id，所以要连线的新节点请自己起 id。" +
+        "run 里列出改完后要马上生成的节点编号（图片、视频、声音都可以），会花用户的钱。提示词写用户想要的画面即可，生成时程序会再按目标模型改写。",
       parameters: obj(
         {
           summary: { type: "string", description: "一句话告诉用户你打算怎么改、为什么" },

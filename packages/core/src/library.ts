@@ -9,7 +9,7 @@ export interface Project {
   archived: boolean;
 }
 
-export type AssetKind = "character" | "scene" | "prop" | "style" | "image" | "prompt" | "text";
+export type AssetKind = "character" | "scene" | "prop" | "style" | "image" | "prompt" | "text" | "voice";
 
 export const ASSET_KIND_LABEL: Record<AssetKind, string> = {
   character: "角色",
@@ -19,6 +19,7 @@ export const ASSET_KIND_LABEL: Record<AssetKind, string> = {
   image: "图片",
   prompt: "提示词",
   text: "文本",
+  voice: "音色",
 };
 
 /**
@@ -40,6 +41,12 @@ export interface Asset {
   images: string[];
   rating: number;
   source?: { taskId: string; index: number };
+  /** 音色资产：在哪个配音模型上、叫什么。 */
+  voice?: { modelId: string; voiceId: string };
+  /** 角色绑定的音色（另一个音色资产的 id，或者模型自带音色的名字）。 */
+  voiceRef?: string;
+  /** 角色的多视角设定图。生成时和主图一起当参考。 */
+  sheet?: string;
   createdAt: string;
   /** 进了回收站的时间。 */
   deletedAt?: string;
