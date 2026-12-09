@@ -7,6 +7,8 @@ import { ResultCard } from "./QuickGenerate";
 
 const TOOL_LABEL: Record<string, string> = {
   canvas_get_state: "看了一下画布",
+  timeline_get_state: "看了一下时间线",
+  timeline_apply: "想改时间线，但没有提交成功",
   canvas_apply: "想改画布，但没有提交成功",
   list_models: "看了一下现在接了哪些模型",
   read_skill: "读了一份做法",
@@ -23,7 +25,7 @@ export function Lab() {
   if (!state || !project) return <main className="lab" aria-busy="true" />;
 
   // 画布助手的对话在画布页里看，这里只列普通的创作对话。
-  const sessions = state.chats.filter((c) => c.projectId === project.id && !c.canvasId);
+  const sessions = state.chats.filter((c) => c.projectId === project.id && !c.canvasId && !c.timelineId);
   const session = sessions.find((c) => c.id === picked) ?? sessions[0] ?? null;
   const assistant = state.models.find((m) => m.id === state.assistantModelId);
 
@@ -224,7 +226,7 @@ function Proposal({ item, proposal, session, state }: { item: Extract<ChatItem, 
   return (
     <div className="plan" style={{ alignSelf: "stretch" }}>
       <div className="row between">
-        <span style={{ fontSize: 12, fontWeight: 600 }}>{proposal.status === "pending" ? "打算这样改画布" : "对画布的改动"}</span>
+        <span style={{ fontSize: 12, fontWeight: 600 }}>{proposal.status === "pending" ? `打算这样改${proposal.target === "timeline" ? "时间线" : "画布"}` : `对${proposal.target === "timeline" ? "时间线" : "画布"}的改动`}</span>
         <span className={`tag${proposal.status === "applied" ? " ok" : proposal.status === "pending" ? " ink" : ""}`}>{PROPOSAL_STATE[proposal.status]}</span>
       </div>
       {proposal.summary && <span>{proposal.summary}</span>}
@@ -234,6 +236,7 @@ function Proposal({ item, proposal, session, state }: { item: Extract<ChatItem, 
         ))}
       </ol>
       {proposal.run.length > 0 && <span className="meta">改完后会接着生成 {proposal.run.length} 个图片节点，会花钱；超过上限时仍然会先问你。</span>}
+      {proposal.target === "timeline" && proposal.status === "applied" && <span className="meta">改之前自动留了一个版本，在“版本”里可以恢复。</span>}
       {proposal.status === "pending" && (
         <div className="row">
           <button type="button" className="btn primary sm" disabled={action.busy || session.running} onClick={() => void decide(true)}>

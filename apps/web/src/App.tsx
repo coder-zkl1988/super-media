@@ -17,6 +17,7 @@ import { ImageTools } from "./pages/ImageTools";
 import { VideoGen } from "./pages/VideoGen";
 import { Scenes } from "./pages/Scenes";
 import { Shots } from "./pages/Shots";
+import { Edit } from "./pages/Edit";
 import { Audio } from "./pages/Audio";
 import { Character } from "./pages/Character";
 
@@ -32,6 +33,7 @@ const BUILT: Record<string, ReactNode> = {
   "/story": <Shots />,
   "/story/scenes": <Scenes />,
   "/story/video": <VideoGen />,
+  "/edit": <Edit />,
   "/story/audio": <Audio />,
   "/story/character": <Character />,
 };

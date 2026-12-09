@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Link } from "react-router";
+import { Link, useNavigate } from "react-router";
 import { CAMERA_MOVES, OBJECT_KIND_LABEL, SHOT_SIZES, estimateCost, selectModel, shotState, type Script, type Shot } from "@super-media/core";
 import { call, useAction, useApp, type AppState } from "../api";
 import { ErrorNote, Media, Money, Num } from "../ui";
@@ -13,6 +13,7 @@ export function Shots() {
   const { scripts, script, pick } = useScript();
   const [selected, setSelected] = useState<string[]>([]);
   const action = useAction();
+  const navigate = useNavigate();
   const [skipped, setSkipped] = useState<Array<{ shotId: string; reason: string }>>([]);
   if (!state || !project) return <main className="page" aria-busy="true" />;
 
@@ -187,7 +188,29 @@ export function Shots() {
             );
           })}
         </section>
-        <p className="meta">连贯性检查、批量配音、自动拼成样片、送去剪辑，放在第 6 阶段和时间线一起做。</p>
+        <section className="card">
+          <h2>送去剪辑</h2>
+          <p className="muted">按镜头顺序排上一条新的时间线：出了视频的用视频，只有关键帧的用关键帧撑满这个镜头的时长，两样都没有的跳过。</p>
+          <button
+            type="button"
+            className="btn"
+            disabled={busy || !script.shots.some((s) => s.keyframeTaskId || s.videoTaskId)}
+            onClick={() =>
+              void action.run(async () => {
+                const sent = await call<{ timeline: { id: string }; skipped: number }>("POST", `/api/scripts/${script.id}/timeline`);
+                try {
+                  localStorage.setItem("super-media.timeline", sent.timeline.id);
+                } catch {
+                  // 记不住就让剪辑页自己挑最新的那条。
+                }
+                navigate("/edit");
+              })
+            }
+          >
+            排成一条时间线
+          </button>
+        </section>
+        <p className="meta">连贯性检查、批量配音还没做。</p>
       </aside>
     </main>
   );

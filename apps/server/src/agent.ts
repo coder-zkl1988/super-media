@@ -6,6 +6,10 @@ import {
   ASSET_KIND_LABEL,
   CANVAS_TOOLS,
   TASK_KIND_LABEL,
+  TIMELINE_TOOLS,
+  describeTimeline,
+  describeTimelineOps,
+  timelineTaskText,
   canvasTaskText,
   describeCanvas,
   describeOps,
@@ -27,6 +31,7 @@ import {
 } from "@super-media/core";
 import { ApiError, chat, type ChatContent, type WireMessage } from "./openai";
 import type { CanvasManager } from "./canvas";
+import type { TimelineManager } from "./timeline";
 import type { Store } from "./store";
 import { RequestError, type TaskManager } from "./tasks";
 
@@ -51,6 +56,7 @@ export class ChatManager {
     private tasks: TaskManager,
     private skills: () => Skill[],
     private canvases: CanvasManager,
+    private timelines: TimelineManager,
   ) {
     // 上次退出时还在跑的对话，如实收尾。
     for (const session of store.data.chats) {
@@ -61,10 +67,11 @@ export class ChatManager {
     }
   }
 
-  create(projectId: string, canvasId?: string): ChatSession {
+  create(projectId: string, canvasId?: string, timelineId?: string): ChatSession {
     if (!this.store.data.projects.some((p) => p.id === projectId)) throw new RequestError("找不到这个项目。");
     if (canvasId && this.canvases.find(canvasId).projectId !== projectId) throw new RequestError("这张画布不在这个项目里。");
-    const session: ChatSession = { id: randomUUID(), projectId, title: "新对话", createdAt: new Date().toISOString(), items: [], running: false, canvasId };
+    const session: ChatSession = { id: randomUUID(), projectId, title: "新对话", createdAt: new Date().toISOString(), items: [], running: false, canvasId, timelineId };
+    if (timelineId && this.timelines.find(timelineId).projectId !== projectId) throw new RequestError("这条时间线不在这个项目里。");
     this.store.data.chats.unshift(session);
     this.changed();
     return session;
@@ -127,7 +134,7 @@ export class ChatManager {
   decide(id: string, itemId: string, accept: boolean): ChatSession {
     const session = this.find(id);
     const item = session.items.find((i) => i.id === itemId);
-    if (!item || item.role !== "tool" || !item.proposal || !session.canvasId) throw new RequestError("找不到这份改动。");
+    if (!item || item.role !== "tool" || !item.proposal || !(session.canvasId || session.timelineId)) throw new RequestError("找不到这份改动。");
     if (item.proposal.status !== "pending") throw new RequestError("这份改动已经处理过了。");
     if (session.running) throw new RequestError("助手还在干活，等它停下来再处理。");
     if (!accept) {
@@ -138,7 +145,7 @@ export class ChatManager {
     }
     const model = this.requireModel();
     const proposal = item.proposal;
-    const canvasId = session.canvasId;
+    const canvasId = session.canvasId ?? "";
     session.running = true;
     const controller = new AbortController();
     this.running.set(id, controller);
@@ -161,6 +168,20 @@ export class ChatManager {
 
   /** 执行一份画布改动：先改画布，再把要生成的节点一个个跑完。返回给模型看的结果。 */
   private async execute(session: ChatSession, canvasId: string, proposal: CanvasProposal, signal: AbortSignal): Promise<string> {
+    if (proposal.target === "timeline") {
+      const timelineId = session.timelineId!;
+      try {
+        // 助手动手之前先留一个版本，改坏了可以恢复。
+        this.timelines.saveVersion(timelineId, "助手改动之前", "auto");
+        this.timelines.apply(timelineId, proposal.ops);
+      } catch (error) {
+        proposal.status = "failed";
+        return `改动没有执行，时间线没有变。原因：${error instanceof Error ? error.message : String(error)}`;
+      }
+      proposal.status = "applied";
+      this.changed();
+      return `时间线已按计划改好（${proposal.ops.length} 个操作）。改之前自动留了一个版本。`;
+    }
     try {
       this.canvases.apply(canvasId, proposal.ops);
     } catch (error) {
@@ -220,7 +241,7 @@ export class ChatManager {
           skills: this.skills(),
           task: [chatTaskText(project?.name ?? "未命名项目", settings.autonomy, canSee), this.canvasText(session)].filter(Boolean).join("\n\n"),
         });
-        const tools = session.canvasId ? [...AGENT_TOOLS, ...CANVAS_TOOLS] : AGENT_TOOLS;
+        const tools = session.canvasId ? [...AGENT_TOOLS, ...CANVAS_TOOLS] : session.timelineId ? [...AGENT_TOOLS, ...TIMELINE_TOOLS] : AGENT_TOOLS;
         const reply = await chat(endpoint, model.name, [{ role: "system", content: system }, ...this.wire(session, canSee)], { tools, signal, timeoutMs: 120_000 });
         this.push(session, { role: "assistant", text: reply.text, toolCalls: reply.toolCalls.length ? reply.toolCalls : undefined });
         if (reply.toolCalls.length === 0) return;
@@ -241,6 +262,11 @@ export class ChatManager {
 
   /** 画布助手的那段任务说明。画布已经被删掉时返回空。 */
   private canvasText(session: ChatSession): string {
+    const timeline = this.store.data.timelines.find((t) => t.id === session.timelineId);
+    if (timeline) {
+      const picked = timeline.clips.filter((c) => session.selected?.includes(c.id)).map((c) => `${c.id}「${c.name}」`);
+      return timelineTaskText(`${describeTimeline(timeline)}\n用户选中的片段：${picked.join("、") || "没有"}`, this.store.data.settings.autonomy);
+    }
     const doc = this.store.data.canvases.find((c) => c.id === session.canvasId);
     if (!doc) return "";
     return canvasTaskText(describeCanvas(doc, (n) => this.canvases.statusOf(n), session.selected), this.store.data.settings.autonomy);
@@ -337,6 +363,26 @@ export class ChatManager {
         case "save_asset": {
           const asset = this.saveFromTask(session.projectId, str("task_id"), typeof args.index === "number" ? args.index : 1, str("kind") as AssetKind, str("name"), str("description"));
           this.pushTool(session, call, args, `已存为资产 ${asset.code}（id: ${asset.id}）。之后生成时把这个 id 放进 asset_ids 就能引用。`, { assetId: asset.id });
+          return;
+        }
+        case "timeline_get_state": {
+          const timeline = this.store.data.timelines.find((t) => t.id === session.timelineId);
+          this.pushTool(session, call, args, timeline ? describeTimeline(timeline) : "这段对话没有连着时间线。");
+          return;
+        }
+        case "timeline_apply": {
+          if (!session.timelineId) return void this.pushTool(session, call, args, "这段对话没有连着时间线。");
+          if (session.items.some((i) => i.role === "tool" && i.proposal?.status === "pending")) return void this.pushTool(session, call, args, "已经有一份改动在等用户决定，这一份没有提交。");
+          const timeline = this.timelines.find(session.timelineId);
+          const ops = this.timelines.prepare(session.timelineId, args.ops);
+          const proposal: CanvasProposal = { target: "timeline", summary: str("summary"), lines: describeTimelineOps(timeline, ops), ops, run: [], status: "pending" };
+          if (this.store.data.settings.autonomy === "free") {
+            const item = this.pushTool(session, call, args, "正在执行…", { proposal });
+            item.result = await this.execute(session, "", proposal, signal);
+            this.changed();
+            return;
+          }
+          this.pushTool(session, call, args, "改动已经交给用户看，等他决定。", { proposal });
           return;
         }
         case "canvas_get_state": {
