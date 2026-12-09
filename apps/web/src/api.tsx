@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
-import type { ModelRecord, Provider, Settings, Task } from "@super-media/core";
+import type { Asset, ChatSession, ModelRecord, Project, Provider, Settings, Task } from "@super-media/core";
 
 export interface AppState {
   providers: Array<Provider & { keyHint: string }>;
@@ -8,6 +8,10 @@ export interface AppState {
   tasks: Task[];
   spent: number;
   skills: Array<{ id: string; name: string; description: string; when: string }>;
+  projects: Project[];
+  assets: Asset[];
+  chats: ChatSession[];
+  assistantModelId: string | null;
 }
 
 /** 接口报错。raw 是模型服务返回的原文，有就原样展示。 */
@@ -41,9 +45,22 @@ interface Ctx {
   /** 本地服务连不上时的说明。 */
   offline: string | null;
   refresh: () => Promise<void>;
+  /** 现在在哪个项目里。任务、资产、对话都按它过滤。 */
+  project: Project | null;
+  setProject: (id: string) => void;
 }
 
-const StateContext = createContext<Ctx>({ state: null, offline: null, refresh: async () => {} });
+const StateContext = createContext<Ctx>({ state: null, offline: null, refresh: async () => {}, project: null, setProject: () => {} });
+
+const PROJECT_KEY = "super-media.project";
+
+function remembered(): string | null {
+  try {
+    return localStorage.getItem(PROJECT_KEY);
+  } catch {
+    return null;
+  }
+}
 
 /**
  * 全局状态：启动时取一次，之后服务端每有变化就通过事件流通知，再重新取。
@@ -52,6 +69,7 @@ const StateContext = createContext<Ctx>({ state: null, offline: null, refresh: a
 export function StateProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<AppState | null>(null);
   const [offline, setOffline] = useState<string | null>(null);
+  const [projectId, setProjectId] = useState<string | null>(remembered);
 
   const refresh = useCallback(async () => {
     try {
@@ -71,7 +89,18 @@ export function StateProvider({ children }: { children: ReactNode }) {
     return () => source.close();
   }, [refresh]);
 
-  return <StateContext.Provider value={{ state, offline, refresh }}>{children}</StateContext.Provider>;
+  const open = state?.projects.filter((p) => !p.archived) ?? [];
+  const project = open.find((p) => p.id === projectId) ?? open[0] ?? null;
+  const setProject = useCallback((id: string) => {
+    setProjectId(id);
+    try {
+      localStorage.setItem(PROJECT_KEY, id);
+    } catch {
+      // 存不了就只在这次打开期间记住。
+    }
+  }, []);
+
+  return <StateContext.Provider value={{ state, offline, refresh, project, setProject }}>{children}</StateContext.Provider>;
 }
 
 export function useApp(): Ctx {

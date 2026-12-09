@@ -7,6 +7,9 @@ import {
   assembleSystemPrompt,
   mergeDiscovered,
   parseSkill,
+  ASSET_KIND_LABEL,
+  type Asset,
+  type AssetKind,
   type Category,
   type ModelRecord,
   type Provider,
@@ -17,6 +20,7 @@ import { ApiError, listModels } from "./openai";
 import { Store } from "./store";
 import { RequestError, TaskManager } from "./tasks";
 import { verifyChatModel } from "./verify";
+import { ChatManager } from "./agent";
 
 export interface AppOptions {
   dataDir: string;
@@ -29,11 +33,12 @@ type Handler = (ctx: { req: IncomingMessage; res: ServerResponse; params: Record
 
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
-export function createApp(options: AppOptions): { server: Server; store: Store; tasks: TaskManager } {
+export function createApp(options: AppOptions): { server: Server; store: Store; tasks: TaskManager; chats: ChatManager } {
   const store = new Store(options.dataDir);
   const { skills, problems } = loadSkills(options.skillsDir);
   for (const problem of problems) console.warn(`技能文件有问题，已跳过：${problem}`);
   const tasks = new TaskManager(store, () => skills);
+  const chats = new ChatManager(store, tasks, () => skills);
   const routes: Array<{ method: string; pattern: RegExp; keys: string[]; handler: Handler }> = [];
 
   const on = (method: string, path: string, handler: Handler) => {
@@ -46,9 +51,14 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     providers: store.data.providers.map((p) => ({ ...p, keyHint: store.keyHint(p.id) })),
     models: store.data.models,
     settings: store.data.settings,
-    tasks: tasks.tasks.slice(0, 200),
+    tasks: tasks.tasks.slice(0, 300),
     spent: tasks.spent(),
     skills: skills.map(({ id, name, description, when }) => ({ id, name, description, when })),
+    projects: store.data.projects,
+    assets: store.data.assets,
+    chats: store.data.chats,
+    /** 助手会用哪个对话模型。没有能调工具的就是 null。 */
+    assistantModelId: chats.pickModel()?.id ?? null,
   });
 
   const provider = (id: string): Provider => {
@@ -145,6 +155,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     if (input.singleLimit === null || (typeof input.singleLimit === "number" && input.singleLimit >= 0)) s.singleLimit = input.singleLimit;
     if (input.monthlyBudget === null || (typeof input.monthlyBudget === "number" && input.monthlyBudget >= 0)) s.monthlyBudget = input.monthlyBudget;
     if (typeof input.rewritePrompts === "boolean") s.rewritePrompts = input.rewritePrompts;
+    if (input.autonomy === "ask" || input.autonomy === "balanced" || input.autonomy === "free") s.autonomy = input.autonomy;
     if (input.preference && typeof input.preference === "object") {
       for (const key of Object.keys(s.preference) as Array<keyof Settings["preference"]>) {
         const value = input.preference[key];
@@ -157,7 +168,10 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
 
   on("POST", "/api/generate/image", ({ body }) => {
     const input = asObject(body);
+    const projectId = text(input.projectId) || undefined;
+    const assetIds = Array.isArray(input.assetIds) ? input.assetIds.filter((id): id is string => typeof id === "string" && store.data.assets.some((a) => a.id === id && !a.deletedAt)) : [];
     return tasks.createImage({
+      assetIds,
       prompt: text(input.prompt),
       ratio: text(input.ratio) || "1:1",
       count: typeof input.count === "number" ? input.count : 1,
@@ -165,8 +179,97 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
       rewrite: input.rewrite !== false,
       direction: typeof input.style === "string" && input.style ? { style: input.style } : undefined,
       skillId: text(input.skillId) || undefined,
-    });
+    }, { projectId });
   });
+
+  // ---- 项目 ----
+  const project = (id: string) => {
+    const found = store.data.projects.find((p) => p.id === id);
+    if (!found) throw new RequestError("找不到这个项目。");
+    return found;
+  };
+  on("POST", "/api/projects", ({ body }) => {
+    const input = asObject(body);
+    const name = text(input.name);
+    if (!name) throw new RequestError("给项目起个名字。");
+    const created = { id: randomUUID().slice(0, 8), name, note: text(input.note), createdAt: new Date().toISOString(), archived: false };
+    store.data.projects.unshift(created);
+    saved();
+    return created;
+  });
+  on("PATCH", "/api/projects/:id", ({ params, body }) => {
+    const p = project(params.id!);
+    const input = asObject(body);
+    if (typeof input.name === "string" && input.name.trim()) p.name = input.name.trim();
+    if (typeof input.note === "string") p.note = input.note.trim();
+    if (typeof input.archived === "boolean") {
+      if (input.archived && store.data.projects.filter((x) => !x.archived).length <= 1) throw new RequestError("至少要留一个没归档的项目。");
+      p.archived = input.archived;
+    }
+    saved();
+    return p;
+  });
+
+  // ---- 资产 ----
+  const asset = (id: string): Asset => {
+    const found = store.data.assets.find((a) => a.id === id);
+    if (!found) throw new RequestError("找不到这个资产。");
+    return found;
+  };
+  on("POST", "/api/assets", ({ body }) => {
+    const input = asObject(body);
+    const kind = text(input.kind) as AssetKind;
+    if (!(kind in ASSET_KIND_LABEL)) throw new RequestError("选一个资产类别。");
+    const projectId = text(input.projectId);
+    if (text(input.taskId)) {
+      return chats.saveFromTask(project(projectId).id, text(input.taskId), typeof input.index === "number" ? input.index : 1, kind, text(input.name), text(input.description));
+    }
+    const name = text(input.name);
+    if (!name) throw new RequestError("给资产起个名字。");
+    const created: Asset = {
+      id: randomUUID().slice(0, 8),
+      code: store.nextAssetCode(),
+      projectId: input.shared === true ? null : project(projectId).id,
+      kind,
+      name,
+      description: text(input.description),
+      tags: [],
+      images: [],
+      rating: 0,
+      createdAt: new Date().toISOString(),
+    };
+    store.data.assets.unshift(created);
+    saved();
+    return created;
+  });
+  on("PATCH", "/api/assets/:id", ({ params, body }) => {
+    const a = asset(params.id!);
+    const input = asObject(body);
+    if (typeof input.name === "string" && input.name.trim()) a.name = input.name.trim();
+    if (typeof input.description === "string") a.description = input.description.trim();
+    if (typeof input.kind === "string" && input.kind in ASSET_KIND_LABEL) a.kind = input.kind as AssetKind;
+    if (Array.isArray(input.tags)) a.tags = [...new Set(input.tags.filter((t): t is string => typeof t === "string").map((t) => t.trim()).filter(Boolean))].slice(0, 12);
+    if (typeof input.rating === "number") a.rating = Math.min(5, Math.max(0, Math.round(input.rating)));
+    if (typeof input.shared === "boolean") a.projectId = input.shared ? null : (a.projectId ?? project(text(input.projectId)).id);
+    // 删除先进回收站，可以恢复。
+    if (input.deleted === true) a.deletedAt = new Date().toISOString();
+    if (input.deleted === false) delete a.deletedAt;
+    saved();
+    return a;
+  });
+  on("DELETE", "/api/assets/:id", ({ params }) => {
+    const a = asset(params.id!);
+    if (!a.deletedAt) throw new RequestError("先放进回收站，再彻底删除。");
+    store.data.assets = store.data.assets.filter((x) => x.id !== a.id);
+    saved();
+    return { ok: true };
+  });
+
+  // ---- 创作对话 ----
+  on("POST", "/api/chats", ({ body }) => chats.create(text(asObject(body).projectId)));
+  on("POST", "/api/chats/:id/messages", ({ params, body }) => chats.send(params.id!, text(asObject(body).text)));
+  on("POST", "/api/chats/:id/stop", ({ params }) => (chats.stop(params.id!), { ok: true }));
+  on("DELETE", "/api/chats/:id", ({ params }) => (chats.remove(params.id!), { ok: true }));
 
   on("POST", "/api/tasks/:id/approve", ({ params }) => tasks.approve(params.id!));
   on("POST", "/api/tasks/:id/cancel", ({ params }) => tasks.cancel(params.id!));
@@ -238,7 +341,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     });
   }
 
-  return { server, store, tasks };
+  return { server, store, tasks, chats };
 }
 
 function loadSkills(dir: string): { skills: Skill[]; problems: string[] } {

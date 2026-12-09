@@ -68,13 +68,19 @@ export type ChatContent = string | Array<{ type: "text"; text: string } | { type
 
 export interface ChatResult {
   text: string;
-  toolCalls: Array<{ name: string; arguments: string }>;
+  toolCalls: Array<{ id: string; name: string; arguments: string }>;
 }
+
+/** 发给对话接口的一条消息。带工具调用的多轮对话需要 tool_calls 和 tool 角色，所以这里不收得太紧。 */
+export type WireMessage =
+  | { role: "system" | "user"; content: ChatContent }
+  | { role: "assistant"; content: string | null; tool_calls?: Array<{ id: string; type: "function"; function: { name: string; arguments: string } }> }
+  | { role: "tool"; tool_call_id: string; content: string };
 
 export async function chat(
   endpoint: Endpoint,
   model: string,
-  messages: Array<{ role: ChatMessage["role"]; content: ChatContent }>,
+  messages: Array<{ role: ChatMessage["role"]; content: ChatContent }> | WireMessage[],
   options: { tools?: ChatTool[]; signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<ChatResult> {
   // 不传 max_tokens：新旧接口对这个参数的名字不一致，传错会直接报 400。
@@ -82,12 +88,13 @@ export async function chat(
     body: { model, messages, ...(options.tools ? { tools: options.tools } : {}) },
     timeoutMs: options.timeoutMs ?? 60_000,
     signal: options.signal,
-  })) as { choices?: Array<{ message?: { content?: unknown; tool_calls?: Array<{ function?: { name?: string; arguments?: string } }> } }> };
+  })) as { choices?: Array<{ message?: { content?: unknown; tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }> } }> };
   const message = body.choices?.[0]?.message;
   if (!message) throw new ApiError("对话接口没有返回内容", 200, JSON.stringify(body).slice(0, 2000));
   return {
     text: typeof message.content === "string" ? message.content : "",
-    toolCalls: (message.tool_calls ?? []).map((c) => ({ name: c.function?.name ?? "", arguments: c.function?.arguments ?? "" })),
+    // 有的兼容接口不给调用编号，自己补一个，后面回传结果时要对得上。
+    toolCalls: (message.tool_calls ?? []).map((c, i) => ({ id: c.id || `call_${Date.now()}_${i}`, name: c.function?.name ?? "", arguments: c.function?.arguments ?? "" })),
   };
 }
 

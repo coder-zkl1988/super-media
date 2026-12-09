@@ -4,6 +4,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   assembleSystemPrompt,
+  assetBrief,
   buildRewriteMessages,
   checkImage,
   estimateCost,
@@ -37,6 +38,7 @@ export class TaskManager extends EventEmitter {
   ) {
     super();
     // 上次退出时没跑完的：排队的接着排，正在跑的结果已经丢了，如实标成没成功。
+    this.setMaxListeners(100);
     for (const task of store.data.tasks) {
       if (task.status === "running") {
         task.status = "failed";
@@ -56,7 +58,10 @@ export class TaskManager extends EventEmitter {
     return spentInMonth(this.tasks, new Date());
   }
 
-  createImage(input: ImageRequest): Task {
+  /**
+   * options.holdReason：不管花多少都先停下来等确认（放手程度设为“每步都问”时用）。
+   */
+  createImage(input: ImageRequest, options: { projectId?: string; chatId?: string; holdReason?: string } = {}): Task {
     const prompt = input.prompt.trim();
     if (!prompt) throw new RequestError("先写一句你想要的画面。");
     if (parseRatio(input.ratio) === null) throw new RequestError(`比例“${input.ratio}”不认识，写成 16:9 这样。`);
@@ -68,16 +73,19 @@ export class TaskManager extends EventEmitter {
     const model = this.model(decision.modelId)!;
     const estimate = estimateCost(model, input.count);
     const verdict = gate(estimate, this.store.data.settings, this.spent());
+    const hold = verdict.action === "ask" ? verdict.reason : options.holdReason;
     const task: Task = {
       id: randomUUID(),
       kind: "image",
-      status: verdict.action === "ask" ? "awaiting_approval" : "queued",
+      projectId: options.projectId,
+      chatId: options.chatId,
+      status: hold ? "awaiting_approval" : "queued",
       createdAt: new Date().toISOString(),
       request: { ...input, prompt },
       decision,
       estimate,
       cost: null,
-      gateReason: verdict.action === "ask" ? verdict.reason : undefined,
+      gateReason: hold,
       outputs: [],
     };
     this.tasks.unshift(task);
@@ -113,7 +121,28 @@ export class TaskManager extends EventEmitter {
   retry(id: string): Task {
     const task = this.find(id);
     if (task.status !== "failed" && task.status !== "cancelled") throw new RequestError("只有没成功或已取消的任务可以再试。");
-    return this.createImage(task.request);
+    return this.createImage(task.request, { projectId: task.projectId, chatId: task.chatId });
+  }
+
+  /** 等一个任务结束（成功、失败或取消）。等确认的任务会一直等到用户表态。 */
+  wait(id: string, signal: AbortSignal, timeoutMs = 20 * 60_000): Promise<Task> {
+    return new Promise((resolve, reject) => {
+      const done = () => {
+        const task = this.find(id);
+        if (task.status === "succeeded" || task.status === "failed" || task.status === "cancelled") finish(() => resolve(task));
+      };
+      const finish = (settle: () => void) => {
+        this.off("change", done);
+        clearTimeout(timer);
+        signal.removeEventListener("abort", abort);
+        settle();
+      };
+      const abort = () => finish(() => reject(new RequestError("已停止")));
+      const timer = setTimeout(() => finish(() => resolve(this.find(id))), timeoutMs);
+      signal.addEventListener("abort", abort);
+      this.on("change", done);
+      done();
+    });
   }
 
   private find(id: string): Task {
@@ -180,7 +209,11 @@ export class TaskManager extends EventEmitter {
       if (!model) throw new RequestError("这个任务要用的模型已经被删掉了。");
       const endpoint = this.endpoint(model);
 
-      const { prompt, note } = await this.rewrite(task, model, signal);
+      const rewritten = await this.rewrite(task, model, signal);
+      const note = rewritten.note;
+      // 引用的资产由程序附上设定，不指望改写时模型自己记得带。
+      const brief = assetBrief(this.store.data.assets.filter((a) => task.request.assetIds?.includes(a.id)));
+      const prompt = brief ? `${rewritten.prompt}\n\nKeep these consistent:\n${brief}` : rewritten.prompt;
       task.finalPrompt = prompt;
       task.rewriteNote = note;
 

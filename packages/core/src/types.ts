@@ -80,6 +80,8 @@ export interface Settings {
   preference: Record<"image" | "video" | "speech" | "music" | "chat", Preference>;
   /** 生成前是否让对话模型把提示词改写成目标模型吃的格式。 */
   rewritePrompts: boolean;
+  /** 助手的放手程度。 */
+  autonomy: "ask" | "balanced" | "free";
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -87,6 +89,7 @@ export const DEFAULT_SETTINGS: Settings = {
   monthlyBudget: 200,
   preference: { image: "quality", video: "quality", speech: "balanced", music: "balanced", chat: "balanced" },
   rewritePrompts: true,
+  autonomy: "balanced",
 };
 
 export interface Skill {

@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { Link } from "react-router";
-import { estimateCost, gate, selectModel, type ModelRecord, type Task } from "@super-media/core";
+import { ASSET_KIND_LABEL, estimateCost, gate, selectModel, type AssetKind, type ModelRecord, type Task } from "@super-media/core";
 import { call, useAction, useApp, type AppState } from "../api";
 import { ErrorNote, Money, Num, Seg, StatusTag, Switch } from "../ui";
 
@@ -10,17 +10,19 @@ const STYLES = ["", "胶片写实", "干净商业", "电影感", "手绘插画",
 type Kind = "image" | "video" | "speech" | "music";
 
 export function QuickGenerate() {
-  const { state } = useApp();
+  const { state, project } = useApp();
   if (!state) return <main className="page" aria-busy="true" />;
+  // 只看当前项目的。第 1 阶段留下的旧任务没有项目，哪个项目里都显示。
+  const tasks = state.tasks.filter((t) => !t.projectId || t.projectId === project?.id);
   return (
     <main className="page">
       <div className="col main">
         <h1 className="title-xl">想做什么，直接说</h1>
         <Composer state={state} />
-        <Recent tasks={state.tasks} />
+        <Recent tasks={tasks} />
       </div>
       <aside className="col side">
-        <ActiveTasks tasks={state.tasks} />
+        <ActiveTasks tasks={tasks} />
         <Spend state={state} />
         <Helper state={state} />
       </aside>
@@ -37,7 +39,10 @@ function Composer({ state }: { state: AppState }) {
   const [style, setStyle] = useState("");
   const [skillId, setSkillId] = useState("");
   const [rewrite, setRewrite] = useState(true);
+  const [assetIds, setAssetIds] = useState<string[]>([]);
   const action = useAction();
+  const { project } = useApp();
+  const assets = state.assets.filter((a) => !a.deletedAt && a.description.trim() && (a.projectId === null || a.projectId === project?.id));
 
   const imageModels = state.models.filter((m) => m.category === "image" && m.enabled);
   const hasChat = state.models.some((m) => m.category === "chat" && m.enabled && m.verify.state !== "failed");
@@ -55,7 +60,7 @@ function Composer({ state }: { state: AppState }) {
 
   const submit = () =>
     action.run(async () => {
-      await call("POST", "/api/generate/image", { prompt, ratio, count, modelId, style, skillId, rewrite });
+      await call("POST", "/api/generate/image", { prompt, ratio, count, modelId, style, skillId, rewrite, projectId: project?.id, assetIds });
       setPrompt("");
     });
 
@@ -96,6 +101,22 @@ function Composer({ state }: { state: AppState }) {
         <Pick label="模型" value={modelId} onChange={setModelId} options={[["auto", "自动"], ...imageModels.map((m): [string, string] => [m.id, m.name])]} />
         <Pick label="风格" value={style} onChange={setStyle} options={STYLES.map((s) => [s, s || "不指定"])} />
         <Pick label="做法" value={skillId} onChange={setSkillId} options={[["", "自由发挥"], ...state.skills.map((s): [string, string] => [s.id, s.name])]} />
+        {assets.length > 0 && (
+          <details className="pick-assets">
+            <summary className={`pill${assetIds.length ? " on" : ""}`}>@ 引用资产{assetIds.length ? ` ${assetIds.length}` : ""}</summary>
+            <div className="pick-list">
+              {assets.map((a) => (
+                <label key={a.id}>
+                  <input type="checkbox" checked={assetIds.includes(a.id)} onChange={(e) => setAssetIds(e.target.checked ? [...assetIds, a.id] : assetIds.filter((id) => id !== a.id))} />
+                  <span>
+                    <b>{a.name}</b> <span className="meta">{ASSET_KIND_LABEL[a.kind]} · {a.code}</span>
+                  </span>
+                </label>
+              ))}
+              <p className="meta">勾上的资产，它的设定会原样附在提示词后面，用来保持一致。</p>
+            </div>
+          </details>
+        )}
         <span className="pill" style={{ paddingRight: 4 }}>
           <span id="rewrite-label">帮我把提示词写细</span>
           <Switch on={rewrite && hasChat} onChange={setRewrite} labelledBy="rewrite-label" />
@@ -244,8 +265,86 @@ export function ResultCard({ task }: { task: Task }) {
           </button>
         )}
       </div>
+      {task.status === "succeeded" && <SaveAsset task={task} />}
       <ErrorNote error={action.error} />
     </article>
+  );
+}
+
+/** 把一张结果存进资产库，之后可以引用它来保持一致。 */
+function SaveAsset({ task }: { task: Task }) {
+  const { state, project } = useApp();
+  const [open, setOpen] = useState(false);
+  const [index, setIndex] = useState(1);
+  const [kind, setKind] = useState<AssetKind>("image");
+  const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
+  const action = useAction();
+  const saved = state?.assets.filter((a) => a.source?.taskId === task.id && !a.deletedAt) ?? [];
+
+  if (!open) {
+    return (
+      <div className="row">
+        <button type="button" className="btn sm" onClick={() => setOpen(true)}>
+          存成资产
+        </button>
+        {saved.length > 0 && <span className="meta">已存 {saved.map((a) => a.code).join("、")}</span>}
+      </div>
+    );
+  }
+  const save = () =>
+    action.run(async () => {
+      await call("POST", "/api/assets", { projectId: project?.id, taskId: task.id, index, kind, name, description });
+      setOpen(false);
+      setName("");
+      setDescription("");
+    });
+  return (
+    <form
+      className="stack"
+      style={{ gap: 8, padding: 10, borderRadius: 10, background: "var(--surface)" }}
+      onSubmit={(e) => {
+        e.preventDefault();
+        void save();
+      }}
+    >
+      <div className="row">
+        {task.outputs.length > 1 && (
+          <label className="pill">
+            第
+            <select value={index} onChange={(e) => setIndex(Number(e.target.value))}>
+              {task.outputs.map((_, i) => (
+                <option key={i} value={i + 1}>
+                  {i + 1}
+                </option>
+              ))}
+            </select>
+            张
+          </label>
+        )}
+        <label className="pill">
+          存为
+          <select value={kind} onChange={(e) => setKind(e.target.value as AssetKind)}>
+            {(["image", "character", "scene", "prop", "style"] as const).map((k) => (
+              <option key={k} value={k}>
+                {ASSET_KIND_LABEL[k]}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <input className="input" style={{ background: "#fff" }} aria-label="资产名字" placeholder="名字，比如 阿岳" value={name} onChange={(e) => setName(e.target.value)} />
+      <input className="input" style={{ background: "#fff" }} aria-label="设定" placeholder="看得见的特征，之后生成时会附给模型" value={description} onChange={(e) => setDescription(e.target.value)} />
+      <div className="row">
+        <button type="submit" className="btn primary sm" disabled={action.busy}>
+          保存
+        </button>
+        <button type="button" className="btn quiet sm" onClick={() => setOpen(false)}>
+          取消
+        </button>
+      </div>
+      <ErrorNote error={action.error} />
+    </form>
   );
 }
 

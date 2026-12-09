@@ -12,6 +12,8 @@ export interface ImageRequest {
   direction?: Direction;
   /** 按哪份技能来做。不填就是自由发挥。 */
   skillId?: string;
+  /** 引用的资产。它们的设定会附在提示词后面。 */
+  assetIds?: string[];
 }
 
 export interface TaskOutput {
@@ -32,6 +34,10 @@ export interface TaskDecision {
 export interface Task {
   id: string;
   kind: "image";
+  /** 属于哪个项目。第 1 阶段的旧任务没有。 */
+  projectId?: string;
+  /** 从哪段对话里发起的。 */
+  chatId?: string;
   status: TaskStatus;
   createdAt: string;
   startedAt?: string;
