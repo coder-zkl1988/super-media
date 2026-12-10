@@ -10,6 +10,7 @@ import {
   readImageInfo,
   readMediaInfo,
   renderPlan,
+  type RenderPlan,
   renderSize,
   timelineDuration,
   trackEnd,
@@ -43,7 +44,7 @@ export interface ExportRecord {
   /** 导出时没法照做的地方，比如某个转场被改成了淡入。 */
   notes: string[];
   /** 导出完用 ffprobe 核对的结果。 */
-  check?: { seconds: number; width: number; height: number; hasAudio: boolean; problems: string[] };
+  check?: { seconds: number; width: number; height: number; hasAudio: boolean; problems: string[]; /** 实测的整体响度（LUFS）和峰值（dBFS）。量不出来就没有。 */ loudness?: number; peak?: number };
   error?: { message: string; raw?: string };
   createdAt: string;
   finishedAt?: string;
@@ -291,8 +292,9 @@ export class TimelineManager {
     const name = `export-${record.id}.mp4`;
     const output = join(this.store.mediaDir, name);
     let plan;
+    const resolve = (src: string) => this.tasks.mediaFile(src);
     try {
-      plan = renderPlan(timeline, (src) => this.tasks.mediaFile(src), output, { ...size, fps: timeline.fps });
+      plan = renderPlan(timeline, resolve, output, { ...size, fps: timeline.fps });
     } catch (error) {
       throw error instanceof RequestError ? new RequestError(`有一个片段的素材文件找不到了，导不出来。把它删掉或者换一个素材。`) : new RequestError((error as Error).message);
     }
@@ -300,63 +302,108 @@ export class TimelineManager {
     this.store.data.exports.unshift(record);
     this.changed();
 
-    const child = spawn(this.bin.ffmpeg, plan.args, { stdio: ["ignore", "pipe", "pipe"] });
-    this.jobs.set(record.id, child);
-    let log = "";
-    let buffered = "";
-    child.stderr.on("data", (chunk: Buffer) => {
-      log = (log + chunk.toString()).slice(-4000);
-    });
-    child.stdout.on("data", (chunk: Buffer) => {
-      buffered += chunk.toString();
-      const lines = buffered.split("\n");
-      buffered = lines.pop() ?? "";
-      for (const line of lines) {
-        // ffmpeg 报的进度单位是微秒。
-        const match = /^out_time_(?:us|ms)=(\d+)/.exec(line);
-        if (!match) continue;
-        const progress = Math.min(99, Math.round((Number(match[1]) / 1e6 / plan.duration) * 100));
-        if (progress !== record.progress) {
-          record.progress = progress;
-          this.tasks.emit("change");
-        }
-      }
-    });
-    const finish = (status: ExportRecord["status"], error?: ExportRecord["error"]) => {
-      if (record.status !== "running") return;
-      this.jobs.delete(record.id);
-      record.status = status;
-      record.error = error;
-      record.finishedAt = new Date().toISOString();
-      if (status !== "succeeded") rmSync(output, { force: true });
-      this.changed();
-    };
-    child.on("error", (error) => finish("failed", { message: `ffmpeg 启动不了：${error.message}` }));
-    child.on("close", (code, signal) => {
-      if (signal) return finish(signal === "SIGTERM" ? "cancelled" : "failed", { message: `ffmpeg 被系统中断了（${signal}）。可能是内存不够，试试降低清晰度。`, raw: log.slice(-2000) });
-      if (code !== 0 || !existsSync(output)) return finish("failed", { message: "ffmpeg 导出时出错了。下面是它最后说的话。", raw: log.slice(-2000) });
-      void this.ffprobe(output).then((probe) => {
-        record.url = `/media/${name}`;
-        record.bytes = statSync(output).size;
-        record.progress = 100;
-        // 导出完看一眼文件本身：长度、尺寸、有没有声音，和要的对不对。
-        if (probe) {
-          const problems: string[] = [];
-          if (probe.seconds === null || Math.abs(probe.seconds - plan.duration) > 0.3) problems.push(`时间线是 ${plan.duration} 秒，导出的文件是 ${probe.seconds ?? "读不出"} 秒`);
-          if (probe.width !== size.width || probe.height !== size.height) problems.push(`要的是 ${size.width}×${size.height}，文件是 ${probe.width}×${probe.height}`);
-          if (!probe.hasAudio) problems.push("文件里没有声音轨");
-          record.check = { seconds: probe.seconds ?? 0, width: probe.width ?? 0, height: probe.height ?? 0, hasAudio: probe.hasAudio, problems };
-        }
-        finish("succeeded");
+    const render = (plan: RenderPlan) => {
+      const child = spawn(this.bin.ffmpeg, plan.args, { stdio: ["ignore", "pipe", "pipe"] });
+      this.jobs.set(record.id, child);
+      let log = "";
+      let buffered = "";
+      child.stderr.on("data", (chunk: Buffer) => {
+        log = (log + chunk.toString()).slice(-4000);
       });
-    });
+      child.stdout.on("data", (chunk: Buffer) => {
+        buffered += chunk.toString();
+        const lines = buffered.split("\n");
+        buffered = lines.pop() ?? "";
+        for (const line of lines) {
+          // ffmpeg 报的进度单位是微秒。
+          const match = /^out_time_(?:us|ms)=(\d+)/.exec(line);
+          if (!match) continue;
+          const progress = Math.min(99, Math.round((Number(match[1]) / 1e6 / plan.duration) * 100));
+          if (progress !== record.progress) {
+            record.progress = progress;
+            this.tasks.emit("change");
+          }
+        }
+      });
+      const finish = (status: ExportRecord["status"], error?: ExportRecord["error"]) => {
+        if (record.status !== "running") return;
+        this.jobs.delete(record.id);
+        record.status = status;
+        record.error = error;
+        record.finishedAt = new Date().toISOString();
+        if (status !== "succeeded") rmSync(output, { force: true });
+        this.changed();
+      };
+      child.on("error", (error) => finish("failed", { message: `ffmpeg 启动不了：${error.message}` }));
+      child.on("close", (code, signal) => {
+        if (signal) return finish(signal === "SIGTERM" ? "cancelled" : "failed", { message: `ffmpeg 被系统中断了（${signal}）。可能是内存不够，试试降低清晰度。`, raw: log.slice(-2000) });
+        if (code !== 0 || !existsSync(output)) return finish("failed", { message: "ffmpeg 导出时出错了。下面是它最后说的话。", raw: log.slice(-2000) });
+        void this.ffprobe(output).then((probe) => {
+          record.url = `/media/${name}`;
+          record.bytes = statSync(output).size;
+          record.progress = 100;
+          // 导出完看一眼文件本身：长度、尺寸、有没有声音，和要的对不对。
+          if (probe) {
+            const problems: string[] = [];
+            if (probe.seconds === null || Math.abs(probe.seconds - plan.duration) > 0.3) problems.push(`时间线是 ${plan.duration} 秒，导出的文件是 ${probe.seconds ?? "读不出"} 秒`);
+            if (probe.width !== size.width || probe.height !== size.height) problems.push(`要的是 ${size.width}×${size.height}，文件是 ${probe.width}×${probe.height}`);
+            if (!probe.hasAudio) problems.push("文件里没有声音轨");
+            record.check = { seconds: probe.seconds ?? 0, width: probe.width ?? 0, height: probe.height ?? 0, hasAudio: probe.hasAudio, problems };
+          }
+          // 再实测一遍响度。设了响度目标的，差得多就说出来。
+          void this.measureLoudness(output).then((measured) => {
+            if (record.check && measured) {
+              Object.assign(record.check, measured);
+              const target = timeline.loudness;
+              if (typeof target === "number" && Math.abs(measured.loudness - target) > 2) record.check.problems.push(`响度目标是 ${target} LUFS，实测是 ${measured.loudness} LUFS。内容太短或者太安静时拉不准。`);
+            }
+            finish("succeeded");
+          });
+        });
+      });
+    };
+
+    // 设了响度目标：先只把声音混一遍量出现在多响，再按差多少整体加减。
+    const target = timeline.loudness;
+    if (typeof target === "number") {
+      void this.run(renderPlan(timeline, resolve, output, { ...size, fps: timeline.fps, measure: true }).args).then((log) => {
+        if (record.status !== "running") return;
+        const measured = readLoudness(log);
+        if (!measured) record.notes = [...record.notes, "量不出这条片子的响度（可能全程没有声音），响度目标没有生效。"];
+        render(measured ? renderPlan(timeline, resolve, output, { ...size, fps: timeline.fps, gain: target - measured.loudness }) : plan);
+      });
+    } else render(plan);
     return record;
+  }
+
+  /** 用 ffmpeg 的 ebur128 量一个文件的整体响度和峰值。 */
+  measureLoudness(file: string): Promise<{ loudness: number; peak: number } | null> {
+    return this.run(["-hide_banner", "-nostats", "-i", file, "-af", "ebur128=peak=true", "-f", "null", "-"]).then(readLoudness);
+  }
+
+  /** 跑一次 ffmpeg，拿它说的话。失败了返回空字符串。 */
+  private run(args: string[]): Promise<string> {
+    return new Promise((resolve) => {
+      execFile(this.bin.ffmpeg, args, { timeout: 600_000, maxBuffer: 256 * 1024 * 1024 }, (error, _stdout, stderr) => resolve(error ? "" : String(stderr)));
+    });
+  }
+
+  /** 把素材里的声音抽成一个小的 MP3，给语音识别用。没有 ffmpeg 就返回 null，由调用方直接发原文件。 */
+  extractAudio(file: string, output: string): Promise<boolean> {
+    return new Promise((resolve) => {
+      execFile(this.bin.ffmpeg, ["-hide_banner", "-loglevel", "error", "-y", "-i", file, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", output], { timeout: 300_000 }, (error) => resolve(!error && existsSync(output)));
+    });
   }
 
   cancelExport(exportId: string): void {
     const child = this.jobs.get(exportId);
-    if (!child) throw new RequestError("这次导出已经结束了。");
-    child.kill("SIGTERM");
+    const record = this.store.data.exports.find((e) => e.id === exportId);
+    if (child) return void child.kill("SIGTERM");
+    // 还在量响度、没开始出画面的时候取消：直接记成取消，量完之后不会再往下走。
+    if (record?.status !== "running") throw new RequestError("这次导出已经结束了。");
+    record.status = "cancelled";
+    record.finishedAt = new Date().toISOString();
+    this.changed();
   }
 
   removeExport(exportId: string): void {
@@ -377,4 +424,15 @@ export class TimelineManager {
     this.store.save();
     this.tasks.emit("change");
   }
+}
+
+/** 从 ebur128 的总结里读整体响度和峰值。 */
+function readLoudness(log: string): { loudness: number; peak: number } | null {
+  const at = log.lastIndexOf("Summary:");
+  if (at < 0) return null;
+  const summary = log.slice(at);
+  const loudness = Number(/I:\s+(-?[\d.]+) LUFS/.exec(summary)?.[1]);
+  const peak = Number(/Peak:\s+(-?[\d.]+) dBFS/.exec(summary)?.[1]);
+  // 全程没声音时量出来是 -70，那不是一个有意义的响度。
+  return Number.isFinite(loudness) && loudness > -69 ? { loudness, peak: Number.isFinite(peak) ? peak : 0 } : null;
 }

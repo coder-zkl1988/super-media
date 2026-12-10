@@ -18,6 +18,7 @@ import { VideoGen } from "./pages/VideoGen";
 import { Scenes } from "./pages/Scenes";
 import { Shots } from "./pages/Shots";
 import { Edit } from "./pages/Edit";
+import { ColorPage, MixerPage, TranscriptPage } from "./pages/Finish";
 import { Audio } from "./pages/Audio";
 import { Character } from "./pages/Character";
 
@@ -34,6 +35,9 @@ const BUILT: Record<string, ReactNode> = {
   "/story/scenes": <Scenes />,
   "/story/video": <VideoGen />,
   "/edit": <Edit />,
+  "/edit/transcript": <TranscriptPage />,
+  "/edit/color": <ColorPage />,
+  "/edit/mixer": <MixerPage />,
   "/story/audio": <Audio />,
   "/story/character": <Character />,
 };

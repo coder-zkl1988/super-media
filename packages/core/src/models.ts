@@ -10,7 +10,8 @@ import type { Category, Mode, ModelRecord } from "./types";
  * 不写具体版本号，因为模型更新比代码快。
  */
 const RULES: Array<[Category, RegExp]> = [
-  ["other", /embed|rerank|moderation|whisper|transcri|asr|stt|guard/i],
+  ["other", /embed|rerank|moderation|guard/i],
+  ["speech", /whisper|transcri|asr|stt/i],
   ["video", /video|seedance|kling|veo|sora|hailuo|vidu|pika|runway|ltx|cogvideo|wan[-_.]?\d|i2v|t2v/i],
   ["music", /music|suno|ace-?step|song|lyria/i],
   ["speech", /tts|speech|voice|audio-preview/i],
@@ -24,10 +25,15 @@ export function guessCategory(name: string): Category {
   return "chat";
 }
 
+function isTranscriber(name: string): boolean {
+  return /whisper|transcri|asr|stt/i.test(name);
+}
+
 /** 按名字猜这个模型用哪家的接口格式。猜不出来的视频模型先按 /videos 协议，音乐没有通用格式，要用户自己写。 */
 export function guessProtocol(category: Category, name: string): string | undefined {
   if (category === "video") return /seedance|doubao/i.test(name) ? "ark" : /kling/i.test(name) ? "kling" : "videos";
-  if (category === "speech") return "speech";
+  // 语音识别走通用的 /audio/transcriptions，不用选格式。
+  if (category === "speech") return isTranscriber(name) ? undefined : "speech";
   if (category === "music") return "custom";
   return undefined;
 }
@@ -51,7 +57,7 @@ export function draftModel(providerId: string, name: string): ModelRecord {
     name,
     category,
     protocol,
-    modes: protocol && PROTOCOLS[protocol] ? PROTOCOLS[protocol].modes.filter((m) => MODES_BY_CATEGORY[category].includes(m)) : [...DEFAULT_MODES[category]],
+    modes: category === "speech" && isTranscriber(name) ? ["transcribe"] : protocol && PROTOCOLS[protocol] ? PROTOCOLS[protocol].modes.filter((m) => MODES_BY_CATEGORY[category].includes(m)) : [...DEFAULT_MODES[category]],
     limits: {},
     quality: 3,
     speed: 3,
@@ -102,6 +108,7 @@ export const MODE_LABEL: Record<Mode, string> = {
   "long-video": "超长视频",
   tts: "文字转语音",
   "voice-clone": "克隆声音",
+  transcribe: "语音识别",
   music: "生成音乐",
   sfx: "生成音效",
   upscale: "放大",
@@ -115,7 +122,7 @@ export const MODES_BY_CATEGORY: Record<Category, Mode[]> = {
   chat: ["text", "vision", "tools"],
   image: ["text-to-image", "image-to-image", "image-edit", "upscale", "cutout", "layers", "vectorize", "panorama"],
   video: ["text-to-video", "first-frame", "first-last-frame", "subject-reference", "keyframes", "lip-sync", "multi-shot", "long-video"],
-  speech: ["tts", "voice-clone"],
+  speech: ["tts", "voice-clone", "transcribe"],
   music: ["music", "sfx"],
   other: [],
 };

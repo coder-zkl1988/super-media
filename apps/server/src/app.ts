@@ -33,6 +33,7 @@ import { ChatManager } from "./agent";
 import { CanvasManager } from "./canvas";
 import { StoryManager } from "./story";
 import { TimelineManager } from "./timeline";
+import { TranscriptManager } from "./transcript";
 
 export interface AppOptions {
   dataDir: string;
@@ -58,6 +59,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
   const timelines = new TimelineManager(store, tasks, options.bin);
   const chats = new ChatManager(store, tasks, () => skills, canvases, timelines);
   const story = new StoryManager(store, tasks, () => skills, canvases);
+  const transcripts = new TranscriptManager(store, tasks, timelines, () => skills);
   const ready = timelines.detect();
   const routes: Array<{ method: string; pattern: RegExp; keys: string[]; handler: Handler }> = [];
 
@@ -82,6 +84,9 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     timelines: store.data.timelines,
     exports: store.data.exports.slice(0, 30),
     /** 现在可以撤销的时间线。 */
+    transcripts: store.data.transcripts,
+    /** 正在识别的素材。 */
+    transcribing: transcripts.busy,
     timelineUndo: store.data.timelines.filter((t) => timelines.canUndo(t.id)).map((t) => t.id),
     /** 这台电脑上有没有 ffmpeg。没有就不能导出。 */
     ffmpeg: timelines.ffmpeg,
@@ -470,6 +475,19 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
   on("POST", "/api/timelines/:id/versions/:version/restore", ({ params }) => timelines.restoreVersion(params.id!, params.version!));
   on("DELETE", "/api/timelines/:id/versions/:version", ({ params }) => timelines.removeVersion(params.id!, params.version!));
   on("POST", "/api/timelines/:id/export", ({ params, body }) => timelines.startExport(params.id!, typeof asObject(body).short === "number" ? (asObject(body).short as number) : 1080));
+  on("POST", "/api/transcripts", ({ body }) => transcripts.transcribe(text(asObject(body).src), typeof asObject(body).modelId === "string" ? (asObject(body).modelId as string) : undefined));
+  on("POST", "/api/timelines/:id/cut", ({ params, body }) => {
+    const input = asObject(body);
+    const ranges = (value: unknown) => (Array.isArray(value) ? value : []).flatMap((r: { from?: unknown; to?: unknown }) => (typeof r?.from === "number" && typeof r?.to === "number" ? [{ from: r.from, to: r.to }] : []));
+    const cuts = Array.isArray(input.cuts) ? input.cuts.slice(0, 500).map((c: { clipId?: unknown; ranges?: unknown }) => ({ clipId: text(c?.clipId), ranges: ranges(c?.ranges) })) : [{ clipId: text(input.clipId), ranges: ranges(input.ranges) }];
+    return transcripts.cut(params.id!, cuts);
+  });
+  on("POST", "/api/timelines/:id/highlights", ({ params, body }) => transcripts.highlights(params.id!, text(asObject(body).clipId)));
+  on("POST", "/api/timelines/:id/short", ({ params, body }) => {
+    const input = asObject(body);
+    if (typeof input.from !== "number" || typeof input.to !== "number") throw new RequestError("要说清楚是哪一段。");
+    return transcripts.short(params.id!, text(input.clipId), { from: input.from, to: input.to }, typeof input.title === "string" ? input.title : "");
+  });
   on("POST", "/api/exports/:id/cancel", ({ params }) => (timelines.cancelExport(params.id!), { ok: true }));
   on("DELETE", "/api/exports/:id", ({ params }) => (timelines.removeExport(params.id!), { ok: true }));
 

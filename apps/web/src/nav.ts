@@ -55,9 +55,9 @@ export const AREAS: Area[] = [
     label: "剪辑",
     screens: [
       { path: "/edit", label: "时间线" },
-      { path: "/edit/transcript", label: "文字剪辑", phase: 7, will: ["删词就是剪画面", "一键字幕，长视频切短片"] },
-      { path: "/edit/color", label: "调色", phase: 7, will: ["示波器、色轮、曲线", "一键风格和局部调色"] },
-      { path: "/edit/mixer", label: "混音", phase: 7, will: ["每轨推子和效果链", "降噪、自动压低音乐、响度标准"] },
+      { path: "/edit/transcript", label: "文字剪辑" },
+      { path: "/edit/color", label: "调色" },
+      { path: "/edit/mixer", label: "混音" },
       { path: "/edit/motion", label: "动效", phase: 8, will: ["动效块目录", "品牌套件"] },
       { path: "/edit/versions", label: "版本与审片", phase: 8, will: ["自动留版本，对比和恢复", "多条序列，审片链接"] },
       { path: "/edit/delivery", label: "交付", phase: 8, will: ["平台预设和批量导出", "导出后读回校验", "翻译字幕和配音"] },

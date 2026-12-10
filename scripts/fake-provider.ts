@@ -140,7 +140,7 @@ createServer(async (req, res) => {
     res.writeHead(200, { "Content-Type": type });
     res.end(bytes);
   };
-  if (req.url === "/v1/models") return send({ data: ["fake-chat", "fake-image", "fake-image-fast", "fake-video", "fake-tts", "fake-music"].map((id) => ({ id })) });
+  if (req.url === "/v1/models") return send({ data: ["fake-chat", "fake-image", "fake-image-fast", "fake-video", "fake-tts", "fake-music", "fake-whisper"].map((id) => ({ id })) });
 
   // 视频：/videos 协议。前两次查询说还在做，第三次说好了。
   if (req.url === "/v1/videos" && req.method === "POST") {
@@ -161,6 +161,19 @@ createServer(async (req, res) => {
     if (!job) return send({ status: "failed", error: { message: "没有这个任务" } });
     job.polls += 1;
     return send(job.polls >= 3 ? { status: "completed", progress: 100 } : { status: "in_progress", progress: job.polls * 35 });
+  }
+  // 语音识别：不管发来什么声音，都回同一段带词级时间的口播（里面有口头禅和一段长停顿，好试文字剪辑）。
+  if (req.url === "/v1/audio/transcriptions") {
+    const raw = Buffer.concat(chunks).toString("latin1");
+    if (!raw.includes('name="timestamp_granularities[]"')) return send({ text: "今天聊聊冬天露营。" });
+    const script: Array<[string, number]> = [["嗯", 0.5], ["今天", 0.4], ["聊聊", 0.4], ["冬天", 0.4], ["露营。", 0.5], ["那个", 0.5], ["最", 0.2], ["重要的", 0.5], ["是", 0.2], ["保暖，", 0.6], ["", 1.6], ["睡袋", 0.5], ["要", 0.2], ["选", 0.3], ["零下", 0.4], ["十度的。", 0.7], ["呃", 0.4], ["再带", 0.4], ["一壶", 0.4], ["热水。", 0.6]];
+    let at = 0.3;
+    const words = script.flatMap(([word, len]) => {
+      const start = at;
+      at += len;
+      return word ? [{ word, start: Math.round(start * 100) / 100, end: Math.round((at - 0.05) * 100) / 100 }] : [];
+    });
+    return send({ task: "transcribe", language: "chinese", duration: at, text: words.map((w) => w.word).join(""), words });
   }
   // 配音：直接回一段单音。
   if (req.url === "/v1/audio/speech") return file(toneWav(Math.min(6, 1 + String(body.input ?? "").length / 8), 330), "audio/wav");
@@ -183,6 +196,7 @@ createServer(async (req, res) => {
     const last = typeof tail === "string" ? tail : Array.isArray(tail) ? tail.filter((p: { type: string }) => p.type === "text").map((p: { text: string }) => p.text).join("\n") : "";
     const story = storyAnswer(last, Array.isArray(tail) && tail.some((p: { type: string }) => p.type === "image_url"));
     if (story) return send({ choices: [{ message: { content: story } }] });
+    if (last.includes("适合单独剪成短视频")) return send({ choices: [{ message: { content: JSON.stringify({ picks: [{ from: 2, to: 3, title: "冬天露营先保暖", why: "一句结论加一个具体做法，单独看也完整" }] }) } }] });
     if (last.includes("改写成")) return send({ choices: [{ message: { content: JSON.stringify({ prompt: "(fake rewrite) a detailed English prompt would be here", note: "假接口：没有真的改写" }) } }] });
     return send({ choices: [{ message: { content: "收到" } }] });
   }

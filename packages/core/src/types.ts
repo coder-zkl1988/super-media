@@ -19,6 +19,7 @@ export type Mode =
   | "long-video"
   | "tts"
   | "voice-clone"
+  | "transcribe"
   | "music"
   | "sfx"
   | "upscale"

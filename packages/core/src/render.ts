@@ -5,9 +5,13 @@
  * 声音全部混在一起。导出的结果和预览用的是同一份时间线数据，但预览是浏览器实时摆的，
  * 两边不保证逐像素一样，以导出为准。
  */
-import { timelineDuration, type Clip, type Keyframe, type Timeline } from "./timeline";
+import { isGraded, speedOf, timelineDuration, type Clip, type Grade, type Keyframe, type Timeline, type Track } from "./timeline";
 
 export interface RenderOptions {
+  /** 只量混好的声音有多响，不出文件。 */
+  measure?: boolean;
+  /** 量完之后算出来的整体增减（分贝）。 */
+  gain?: number;
   width: number;
   height: number;
   fps: number;
@@ -48,9 +52,13 @@ export function renderPlan(timeline: Timeline, resolve: (src: string) => string,
   const notes: string[] = [];
   const inputs: string[] = ["-f", "lavfi", "-i", `color=c=black:s=${W}x${H}:r=${fps}:d=${n(duration)}`];
   const filters: string[] = [];
+  /** 画面的滤镜单独放：只量声音的时候不需要它们。 */
+  const pictures: string[] = [];
   let inputCount = 1;
   let base = "0:v";
-  const sounds: string[] = [];
+  /** 每条轨上有哪些声音，先在轨内混好、过这条轨的效果链，再混到一起。 */
+  const sounds = new Map<string, string[]>();
+  const addSound = (trackId: string, label: string) => sounds.set(trackId, [...(sounds.get(trackId) ?? []), label]);
 
   const videoTracks = timeline.tracks.filter((t) => t.kind === "video" && !t.off).map((t) => t.id);
   const audioTracks = timeline.tracks.filter((t) => t.kind === "audio" && !t.off).map((t) => t.id);
@@ -71,14 +79,17 @@ export function renderPlan(timeline: Timeline, resolve: (src: string) => string,
       else if (still || clip.offset >= d) lead = Math.min(d, clip.start);
       else notes.push(`“${clip.name}”开头前面没有多余的素材，做不了交叉溶解，改成了淡入。把它的开头往后剪一点就可以了。`);
     }
+    const speed = speedOf(clip);
+    // 变速的片段，提前进来的那一段在素材里要按速度算。
+    if (lead && clip.offset < lead * speed) lead = clip.offset / speed;
     const start = clip.start - lead;
     const length = clip.duration + lead;
     if (still) inputs.push("-loop", "1", "-framerate", String(fps), "-t", n(length), "-i", resolve(clip.src));
-    else inputs.push("-ss", n(clip.offset - lead), "-t", n(length), "-i", resolve(clip.src));
+    else inputs.push("-ss", n(clip.offset - lead * speed), "-t", n(length * speed), "-i", resolve(clip.src));
 
     // 片段里的第几秒：滤镜里的 t 从这一路输入的 0 开始，要减掉提前进来的那一段。
     const local = lead ? `(t-${n(lead)})` : "t";
-    const chain = [`fps=${fps}`, `scale=${W}:${H}:force_original_aspect_ratio=decrease`, "setsar=1", "format=rgba"];
+    const chain = [...(speed !== 1 ? [`setpts=(PTS-STARTPTS)/${n(speed)}`] : []), `fps=${fps}`, `scale=${W}:${H}:force_original_aspect_ratio=decrease`, "setsar=1", ...gradeFilters(clip.color), "format=rgba"];
     // 不透明度和蒙版要在缩放动画之前做：缩放动画会让每一帧的尺寸都不一样，逐像素的滤镜接在它后面会把 ffmpeg 弄崩。
     const hasOpacity = !!clip.keys.opacity?.length;
     if (hasOpacity || clip.mask.shape !== "none") {
@@ -107,32 +118,62 @@ export function renderPlan(timeline: Timeline, resolve: (src: string) => string,
       chain.push(`fade=t=out:st=${n(length - out)}:d=${n(out)}`);
     }
     chain.push(`setpts=PTS-STARTPTS+${n(start)}/TB`);
-    filters.push(`[${index}:v]${chain.join(",")}[v${index}]`);
+    pictures.push(`[${index}:v]${chain.join(",")}[v${index}]`);
 
     const T = `(t-${n(clip.start)})`;
     const x = `(W-w)/2+W*(${keyExpr(clip.keys.x, 0, T)})`;
     const y = `(H-h)/2+H*(${keyExpr(clip.keys.y, 0, T)})`;
-    filters.push(`[${base}][v${index}]overlay=x='${x}':y='${y}':eval=frame:eof_action=pass:enable='between(t,${n(start)},${n(clip.start + clip.duration)})'[b${index}]`);
+    pictures.push(`[${base}][v${index}]overlay=x='${x}':y='${y}':eval=frame:eof_action=pass:enable='between(t,${n(start)},${n(clip.start + clip.duration)})'[b${index}]`);
     base = `b${index}`;
 
     if (clip.kind === "video" && clip.hasAudio && clip.volume > 0) {
-      const trim = lead ? `atrim=start=${n(lead)},asetpts=PTS-STARTPTS,` : "";
+      const trim = lead ? `atrim=start=${n(lead * speed)},asetpts=PTS-STARTPTS,` : "";
       filters.push(`[${index}:a]${trim}${soundChain(clip)}[a${index}]`);
-      sounds.push(`[a${index}]`);
+      addSound(clip.trackId, `[a${index}]`);
     }
   }
 
   for (const clip of timeline.clips.filter((c) => c.kind === "audio" && audioTracks.includes(c.trackId) && c.volume > 0)) {
     const index = inputCount;
     inputCount += 1;
-    inputs.push("-ss", n(clip.offset), "-t", n(clip.duration), "-i", resolve(clip.src));
+    inputs.push("-ss", n(clip.offset), "-t", n(clip.duration * speedOf(clip)), "-i", resolve(clip.src));
     filters.push(`[${index}:a]${soundChain(clip)}[a${index}]`);
-    sounds.push(`[a${index}]`);
+    addSound(clip.trackId, `[a${index}]`);
   }
 
-  filters.push(`[${base}]format=yuv420p[vout]`);
-  if (sounds.length) {
-    filters.push(`${sounds.join("")}amix=inputs=${sounds.length}:normalize=0:duration=longest,apad,atrim=0:${n(duration)}[aout]`);
+  pictures.push(`[${base}]${[...gradeFilters(timeline.grade), "format=yuv420p"].join(",")}[vout]`);
+  const buses: string[] = [];
+  const ducked: number[] = [];
+  for (const track of timeline.tracks) {
+    const labels = sounds.get(track.id);
+    if (!labels || (track.volume ?? 1) <= 0) continue;
+    const mix = labels.length > 1 ? `amix=inputs=${labels.length}:normalize=0:duration=longest` : "anull";
+    filters.push(`${labels.join("")}${[mix, ...trackFilters(track)].join(",")}[t${buses.length}]`);
+    if (track.fx?.duck) ducked.push(buses.length);
+    buses.push(`[t${buses.length}]`);
+  }
+  // 自动让路：把其他轨的声音合成一路当“钥匙”，它一响，要让路的轨就被压下去。
+  const leads = buses.map((_, i) => i).filter((i) => !ducked.includes(i));
+  if (ducked.length && leads.length) {
+    for (const i of leads) {
+      filters.push(`[t${i}]asplit=2[t${i}m][t${i}k]`);
+      buses[i] = `[t${i}m]`;
+    }
+    filters.push(`${leads.map((i) => `[t${i}k]`).join("")}${leads.length > 1 ? `amix=inputs=${leads.length}:normalize=0:duration=longest` : "anull"}${ducked.length > 1 ? `,asplit=${ducked.length}` : ""}${ducked.map((i) => `[key${i}]`).join("")}`);
+    for (const i of ducked) {
+      filters.push(`[t${i}][key${i}]sidechaincompress=threshold=0.025:ratio=4:attack=20:release=500[t${i}d]`);
+      buses[i] = `[t${i}d]`;
+    }
+  }
+  if (buses.length) {
+    const master = [buses.length > 1 ? `amix=inputs=${buses.length}:normalize=0:duration=longest` : "anull"];
+    // 响度。准的做法是两遍：先量一遍（measure），算出差多少，再整体加减这么多（gain），后面挂一个限幅器防止爆音。
+    // 整体加减不会改变声音的起伏。没有量过就直接导出的话，退回一遍过的 loudnorm，它会偏一两个单位。
+    if (typeof timeline.loudness === "number" && !options.measure) {
+      if (typeof options.gain === "number") master.push(`volume=${n(Math.max(-30, Math.min(30, options.gain)))}dB`, "alimiter=limit=0.841:level=false:attack=5:release=80");
+      else master.push(`loudnorm=I=${timeline.loudness}:TP=-1.5:LRA=11`, "aresample=48000");
+    }
+    filters.push(`${buses.join("")}${master.join(",")},apad,atrim=0:${n(duration)}${options.measure ? ",ebur128=peak=true" : ""}[aout]`);
   } else {
     // 没有任何声音时也放一条静音的音轨，免得有的播放器和平台不认没有声音的文件。
     inputs.push("-f", "lavfi", "-t", n(duration), "-i", "anullsrc=r=48000:cl=stereo");
@@ -142,15 +183,53 @@ export function renderPlan(timeline: Timeline, resolve: (src: string) => string,
   const off = timeline.tracks.filter((t) => t.off && timeline.clips.some((c) => c.trackId === t.id));
   if (off.length) notes.push(`${off.map((t) => `“${t.name}”`).join("、")}停用了，没有导出。`);
 
+  // 只量声音：不画画面，结果不写文件，响度从 ffmpeg 的输出里读。
+  if (options.measure) return { duration, notes, args: ["-hide_banner", "-nostdin", "-nostats", ...inputs, "-filter_complex", filters.join(";"), "-map", "[aout]", "-f", "null", "-"] };
+
   return {
     duration,
     notes,
-    args: ["-hide_banner", "-nostdin", ...inputs, "-filter_complex", filters.join(";"), "-map", "[vout]", "-map", "[aout]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-r", String(fps), "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-t", n(duration), "-movflags", "+faststart", "-progress", "pipe:1", "-y", output],
+    args: ["-hide_banner", "-nostdin", ...inputs, "-filter_complex", [...pictures, ...filters].join(";"), "-map", "[vout]", "-map", "[aout]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-r", String(fps), "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-t", n(duration), "-movflags", "+faststart", "-progress", "pipe:1", "-y", output],
   };
 }
 
+/** 调色换成 ffmpeg 的滤镜。没调就是空的。 */
+export function gradeFilters(grade: Grade | undefined): string[] {
+  if (!isGraded(grade)) return [];
+  const out: string[] = [];
+  if (grade.exposure || grade.contrast || grade.saturation) out.push(`eq=brightness=${n(grade.exposure * 0.3)}:contrast=${n(1 + grade.contrast * 0.5)}:saturation=${n(Math.max(0, 1 + grade.saturation))}`);
+  if (grade.temperature || grade.tint) {
+    // 色温推红拉蓝，色调推品红拉绿。中间调和亮部一起动，暗部少动一点。
+    const r = grade.temperature * 0.25 + grade.tint * 0.1;
+    const g = -grade.tint * 0.2;
+    const b = -grade.temperature * 0.25 + grade.tint * 0.1;
+    out.push(`colorbalance=rs=${n(r * 0.5)}:gs=${n(g * 0.5)}:bs=${n(b * 0.5)}:rm=${n(r)}:gm=${n(g)}:bm=${n(b)}:rh=${n(r)}:gh=${n(g)}:bh=${n(b)}`);
+  }
+  return out;
+}
+
+/** 一条轨的效果链：切低频 → 降噪 → 压缩 → 音量。 */
+export function trackFilters(track: Pick<Track, "fx" | "volume">): string[] {
+  const out: string[] = [];
+  const fx = track.fx;
+  if (fx?.highpass) out.push(`highpass=f=${fx.highpass}`);
+  if (fx?.denoise) out.push(`afftdn=nr=${[0, 8, 14, 24][fx.denoise]}:nf=-40`);
+  if (fx?.compress) out.push("acompressor=threshold=-20dB:ratio=3:attack=5:release=120:makeup=2");
+  const volume = track.volume ?? 1;
+  if (volume !== 1) out.push(`volume=${n(volume)}`);
+  return out;
+}
+
+/** 变速时声音跟着变快变慢但不变调。atempo 一次只能在 0.5 到 2 之间，超出的拆成两次。 */
+function tempo(speed: number): string[] {
+  if (speed === 1) return [];
+  if (speed > 2) return [`atempo=2`, `atempo=${n(speed / 2)}`];
+  if (speed < 0.5) return [`atempo=0.5`, `atempo=${n(speed / 0.5)}`];
+  return [`atempo=${n(speed)}`];
+}
+
 function soundChain(clip: Clip): string {
-  const chain = ["aresample=48000", "aformat=channel_layouts=stereo"];
+  const chain = ["aresample=48000", "aformat=channel_layouts=stereo", ...tempo(speedOf(clip))];
   if (clip.volume !== 1) chain.push(`volume=${n(clip.volume)}`);
   if (clip.fadeIn > 0) chain.push(`afade=t=in:st=0:d=${n(Math.min(clip.fadeIn, clip.duration))}`);
   if (clip.fadeOut > 0) {
