@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CanvasError, copyNodes, exportCanvas, importOps, pasteOps, IMAGE_TOOLS, applyOps, composeNode, describeCanvas, describeOps, emptyCanvas, freeSpot, imageTool, imageToolBlocked, imageToolPrompt, normalizeOps, storyboardMembers, type CanvasDoc } from "../src/index";
+import { insertMention, mentionAt, mentionChoices, CanvasError, copyNodes, exportCanvas, importOps, pasteOps, IMAGE_TOOLS, applyOps, composeNode, describeCanvas, describeOps, emptyCanvas, freeSpot, imageTool, imageToolBlocked, imageToolPrompt, normalizeOps, storyboardMembers, type CanvasDoc } from "../src/index";
 
 const NOW = "2026-01-01T00:00:00.000Z";
 let seq = 0;
@@ -190,4 +190,32 @@ test("镜头卡和模型卡：镜头卡把自己的内容和连到它上面的�
   assert.throws(() => run(doc, [{ type: "connect", from: "ref", to: "voice" }]), /接不了图片/);
   assert.throws(() => run(doc, [{ type: "add_node", nodeType: "shot", id: "card2" }, { type: "connect", from: "card", to: "card2" }]), /另一张镜头卡/);
   assert.match(describeCanvas(doc, () => ""), /card \| 镜头 \| 「镜头 01」[\s\S]*画面：阿岳回头招手[\s\S]*中景，6 秒，台词：走吧/);
+});
+
+test("提示词里打 @：认出正在写的那个 @，列出能点名的上游，选了以后换成完整的标题", () => {
+  assert.deepEqual(mentionAt("把 @阿", 4), { start: 2, query: "阿" });
+  assert.deepEqual(mentionAt("@", 1), { start: 0, query: "" });
+  assert.equal(mentionAt("写信给 a@b.com", 12), null, "邮箱里的 @ 不算");
+  assert.equal(mentionAt("@阿岳 走了", 6), null, "@ 后面已经有空格了");
+  assert.equal(mentionAt("没有", 2), null);
+  assert.deepEqual(insertMention("把 @阿 放进去", 2, 4, "阿岳"), { text: "把 @阿岳 放进去", caret: 6 });
+  assert.deepEqual(insertMention("@", 0, 1, "雪山"), { text: "@雪山 ", caret: 4 });
+
+  const doc = run(blank(), [
+    { type: "add_node", nodeType: "image", id: "ref", title: "阿岳", src: "/media/a.png" },
+    { type: "add_node", nodeType: "image", id: "snow", title: "雪山", src: "/media/s.png" },
+    { type: "add_node", nodeType: "text", id: "empty", title: "空文本", text: " " },
+    { type: "add_node", nodeType: "text", id: "style", title: "画风", text: "胶片" },
+    { type: "add_node", nodeType: "note", id: "note", title: "备忘", text: "别忘了" },
+    { type: "add_node", nodeType: "shot", id: "card", title: "镜头 01", text: "阿岳回头" },
+    { type: "add_node", nodeType: "image", id: "frame" },
+    { type: "connect", from: "ref", to: "card" },
+    { type: "connect", from: "card", to: "frame" },
+    { type: "connect", from: "snow", to: "frame" },
+    { type: "connect", from: "empty", to: "frame" },
+    { type: "connect", from: "style", to: "frame" },
+  ]);
+  assert.deepEqual(mentionChoices(doc, "frame").map((n) => n.id), ["card", "snow", "style", "ref"], "镜头卡转过来的参考图也能点名；空文本和备忘不行");
+  assert.deepEqual(mentionChoices(doc, "frame", "雪").map((n) => n.id), ["snow"]);
+  assert.deepEqual(mentionChoices(doc, "frame", "镜").map((n) => n.id), ["card"]);
 });

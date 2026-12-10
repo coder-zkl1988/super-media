@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Link } from "react-router";
 import { SPEECH_VOICES, estimateCost, selectModel, type Mode, type ModelRecord } from "@super-media/core";
 import { call, useAction, useApp, type AppState, type Uploaded } from "../api";
-import { AudioSlot } from "../pickers";
+import { AudioSlot, Helper } from "../pickers";
 import { ErrorNote, Money, Num, Seg } from "../ui";
 import { ResultCard } from "./QuickGenerate";
 
@@ -112,6 +112,7 @@ function Speech({ state, projectId, model }: { state: AppState; projectId: strin
       <div className="field">
         <label htmlFor="a-text">稿子</label>
         <textarea id="a-text" className="input" style={{ height: 140, padding: "10px 12px", fontSize: 14 }} placeholder="零下十二度，也要喝口热的。" value={text} onChange={(e) => setText(e.target.value)} maxLength={4000} />
+        <Helper text={text} purpose="speech" onUse={setText} />
       </div>
       <div className="stack">
         <span className="meta">
@@ -192,6 +193,7 @@ function Music({ kind, projectId, model }: { kind: "music" | "sfx"; projectId: s
       <div className="field">
         <label htmlFor="m-prompt">{kind === "sfx" ? "要什么声音" : "风格、乐器、情绪、速度"}</label>
         <textarea id="m-prompt" className="input" style={{ height: 96, padding: "10px 12px", fontSize: 14 }} placeholder={kind === "sfx" ? "山脊上的风声，偶尔有雪粒打在衣服上" : "晨光感的钢琴独奏，慢，温暖，没有人声"} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+        <Helper text={prompt} purpose="text" onUse={setPrompt} />
       </div>
       <div className="row between">
         <div className="row">

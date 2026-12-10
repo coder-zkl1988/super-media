@@ -600,3 +600,33 @@ export function describeOps(doc: CanvasDoc, ops: CanvasOp[]): string[] {
     }
   });
 }
+
+/**
+ * 输入框里光标前面是不是正在写一个 @：返回 @ 的位置和已经写了的那几个字。
+ * @ 前面要是开头、空白或者标点（不认邮箱里的 @），@ 后面到光标之间不能有空白。
+ */
+export function mentionAt(text: string, caret: number): { start: number; query: string } | null {
+  const before = text.slice(0, caret);
+  const at = before.lastIndexOf("@");
+  if (at < 0) return null;
+  const query = before.slice(at + 1);
+  if (/\s/.test(query) || query.length > 30) return null;
+  if (at > 0 && /[A-Za-z0-9_.]/.test(before[at - 1]!)) return null;
+  return { start: at, query };
+}
+
+/** 能在这个节点的提示词里点名的上游：有字的文本、有画面描述的镜头卡、图片。按写了的字筛，名字开头对得上的排前面。 */
+export function mentionChoices(doc: CanvasDoc, nodeId: string, query = ""): CanvasNode[] {
+  const direct = parentsOf(doc, nodeId);
+  const viaShots = direct.filter((p) => p.type === "shot").flatMap((s) => parentsOf(doc, s.id));
+  const seen = new Set<string>();
+  const usable = [...direct, ...viaShots].filter((p) => p.id !== nodeId && !seen.has(p.id) && seen.add(p.id) && p.title && ((p.type === "text" && p.text?.trim()) || (p.type === "shot" && p.text?.trim()) || p.type === "image"));
+  const q = query.trim().toLowerCase();
+  return usable.filter((p) => !q || p.title.toLowerCase().includes(q)).sort((a, b) => Number(!a.title.toLowerCase().startsWith(q)) - Number(!b.title.toLowerCase().startsWith(q)));
+}
+
+/** 把 @ 后面写了一半的字换成完整的 @标题，后面补一个空格。返回新的文字和光标位置。 */
+export function insertMention(text: string, start: number, caret: number, title: string): { text: string; caret: number } {
+  const piece = `@${title} `;
+  return { text: text.slice(0, start) + piece + text.slice(caret).replace(/^ /, ""), caret: start + piece.length };
+}

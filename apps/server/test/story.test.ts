@@ -330,6 +330,18 @@ test("镜头表带到画布：镜头卡连着参考图、关键帧和视频；�
     const after = (await t.get()).shots[0]!;
     assert.deepEqual([after.description, after.seconds, after.keyframeTaskId, after.videoTaskId], ["阿岳在山脊上回头，笑了", 6, frameTask.id, videoTask.id]);
     assert.deepEqual((await t.api("POST", `/api/canvases/${canvas.id}/shots/sync`)).data, { updated: 0, missing: 0 }, "没有新变化就不动");
+
+    // 反过来：在镜头表里改，画布上从它带过去的卡跟着变；别的卡不动。
+    const before = (await t.state()).canvases.find((c: any) => c.id === canvas.id);
+    await t.api("PATCH", `/api/scripts/${t.script.id}/shots/${s.shots[0]!.id}`, { description: "阿岳在雪里停下来，回头看", size: "近景", line: "等等我" });
+    const now = (await t.state()).canvases.find((c: any) => c.id === canvas.id);
+    const card = now.nodes.find((n: any) => n.id === card1.id);
+    assert.deepEqual([card.text, card.shotSize, card.line], ["阿岳在雪里停下来，回头看", "近景", "等等我"]);
+    assert.deepEqual(now.nodes.find((n: any) => n.id === card2.id), before.nodes.find((n: any) => n.id === card2.id));
+    assert.equal(now.revision, before.revision + 1);
+    // 只挪顺序，不改内容：卡不动。
+    await t.api("PATCH", `/api/scripts/${t.script.id}/shots/${s.shots[1]!.id}`, { move: "up" });
+    assert.equal((await t.state()).canvases.find((c: any) => c.id === canvas.id).revision, now.revision);
   } finally {
     t.close();
   }

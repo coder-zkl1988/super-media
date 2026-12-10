@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { CAMERA_MOVES, OBJECT_KIND_LABEL, SHOT_SIZES, estimateCost, selectModel, shotState, type Script, type Shot } from "@super-media/core";
 import { call, useAction, useApp, type AppState } from "../api";
+import { Helper } from "../pickers";
 import { ErrorNote, Media, Money, Num } from "../ui";
 import { ScriptStatus, useScript } from "./Scenes";
 
@@ -262,6 +263,7 @@ function ShotCard({ shot, number, script, state, status, checked, onCheck }: { s
       <div className="body">
         {shot.excerpt ? <span className="meta">出自原文：“{shot.excerpt}”</span> : <span className="meta">没有原文出处（手动加的，或者是为了衔接加的镜头）</span>}
         <textarea className="input" aria-label={`${label}的画面`} placeholder="画面里看得见什么：谁、在做什么、在哪、光线怎样" value={description} onChange={(e) => setDescription(e.target.value)} onBlur={() => description !== shot.description && patch({ description })} />
+        <Helper text={description} purpose="image" onUse={(next) => (setDescription(next), patch({ description: next }))} />
         <div className="row">
           <label className="pill">
             景别
