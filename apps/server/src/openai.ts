@@ -110,18 +110,30 @@ export interface GeneratedImage {
  * 不传 response_format：较新的图片模型不认这个参数。
  * 有的模型一次只出一张，所以拿到的不够数时再补请求，直到够数或者不再有进展。
  */
+/**
+ * 画质参数只发给明确认它的模型：gpt-image 系列收 quality=high，dall-e-3 收 quality=hd。
+ * 别的兼容接口不一定认，乱发可能被拒，所以不发，按模型自己的默认出。
+ */
+export function imageQuality(model: string, quality: "standard" | "high" | undefined): string | undefined {
+  if (quality !== "high") return undefined;
+  if (/gpt-image/i.test(model)) return "high";
+  if (/dall-e-3/i.test(model)) return "hd";
+  return undefined;
+}
+
 export async function generateImages(
   endpoint: Endpoint,
-  request: { model: string; prompt: string; count: number; size: string },
+  request: { model: string; prompt: string; count: number; size: string; quality?: "standard" | "high" },
   signal?: AbortSignal,
 ): Promise<GeneratedImage[]> {
+  const quality = imageQuality(request.model, request.quality);
   const images: GeneratedImage[] = [];
   let attempts = 0;
   while (images.length < request.count && attempts < request.count + 1) {
     attempts += 1;
     const want = attempts === 1 ? request.count : 1;
     const body = (await call(endpoint, "/images/generations", {
-      body: { model: request.model, prompt: request.prompt, n: want, size: request.size },
+      body: { model: request.model, prompt: request.prompt, n: want, size: request.size, ...(quality ? { quality } : {}) },
       timeoutMs: 300_000,
       signal,
     })) as { data?: Array<{ b64_json?: unknown; url?: unknown }> };

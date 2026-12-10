@@ -1,12 +1,13 @@
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router";
-import { ASSET_KIND_LABEL, folderTree, inFolder, type Asset, type AssetKind } from "@super-media/core";
+import { ASSET_KIND_LABEL, BUILTIN_PROMPTS, folderTree, inFolder, type Asset, type AssetKind } from "@super-media/core";
+import { PromptLibrary } from "../prompts";
 import { call, useAction, useApp } from "../api";
 import { Empty, ErrorNote, Icon, Num, Switch } from "../ui";
 import { ImportImages } from "./Extend";
 
 const KINDS = Object.keys(ASSET_KIND_LABEL) as AssetKind[];
-type Filter = "all" | AssetKind | "trash" | "starred" | `folder:${string}`;
+type Filter = "all" | AssetKind | "trash" | "starred" | "library" | `folder:${string}`;
 
 export function Assets() {
   const { state, project } = useApp();
@@ -56,6 +57,9 @@ export function Assets() {
         </div>
         <div className="hr" />
         <div className="navlist">
+          <button type="button" aria-pressed={filter === "library"} onClick={() => setFilter("library")}>
+            提示词库 <Num>{BUILTIN_PROMPTS.length + state.promptSources.reduce((n, s) => n + s.entries.length, 0)}</Num>
+          </button>
           <button type="button" aria-pressed={filter === "starred"} onClick={() => setFilter("starred")}>
             收藏 <Num>{live.filter((a) => a.starred).length}</Num>
           </button>
@@ -94,7 +98,11 @@ export function Assets() {
         </div>
         {importing && <ImportImages onClose={() => setImporting(false)} />}
         {creating && <Create projectId={project.id} onDone={() => setCreating(false)} />}
-        {shown.length === 0 ? (
+        {filter === "library" ? (
+          <div className="card">
+            <PromptLibrary mode="manage" />
+          </div>
+        ) : shown.length === 0 ? (
           <div className="card">
             <Empty sticker={filter === "trash" ? "trash" : live.length === 0 ? "box" : "search"}>
               {filter === "trash" ? "回收站是空的。" : live.length === 0 ? "还没有资产。生成一张图后点“存成资产”，或者新建一个只有文字设定的角色、风格。" : "没有符合的资产。"}
@@ -124,9 +132,11 @@ export function Assets() {
         )}
       </div>
 
-      <aside className="card" style={{ flex: "1 1 300px", maxWidth: 360 }} aria-label="资产详情">
-        {selected ? <Editor key={selected.id} asset={selected} projectId={project.id} folders={folders} /> : <p className="muted">点一个资产看详情和修改。</p>}
-      </aside>
+      {filter !== "library" && (
+        <aside className="card" style={{ flex: "1 1 300px", maxWidth: 360 }} aria-label="资产详情">
+          {selected ? <Editor key={selected.id} asset={selected} projectId={project.id} folders={folders} /> : <p className="muted">点一个资产看详情和修改。</p>}
+        </aside>
+      )}
     </main>
   );
 }

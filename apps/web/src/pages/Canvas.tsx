@@ -21,12 +21,32 @@ function imageOf(node: CanvasNode, tasks: Task[]): string | undefined {
 export function Canvas() {
   const { state, project } = useApp();
   // 从搜索框跳过来时地址里带着要打开哪张画布。
-  const [params] = useSearchParams();
+  const [params, setParams] = useSearchParams();
   const [picked, setPicked] = useState<string | null>(() => params.get("canvas"));
   useEffect(() => {
     const wanted = params.get("canvas");
     if (wanted) setPicked(wanted);
   }, [params]);
+  // 快速生成“从模板开始 · 文字生图”：新开一张画布，放好一个文本节点连着一个出 4 张的图片节点。
+  const starting = useRef(false);
+  useEffect(() => {
+    if (params.get("start") !== "text-image" || !project || starting.current) return;
+    starting.current = true;
+    setParams((p) => (p.delete("start"), p), { replace: true });
+    void (async () => {
+      const made = await call<CanvasDoc>("POST", "/api/canvases", { projectId: project.id, title: "文字生图" });
+      await call("POST", `/api/canvases/${made.id}/ops`, {
+        ops: [
+          { type: "add_node", nodeType: "text", id: "start-text", title: "想要的画面", text: "", x: 80, y: 120 },
+          { type: "add_node", nodeType: "image", id: "start-image", title: "出 4 张", count: 4, x: 420, y: 80 },
+          { type: "connect", from: "start-text", to: "start-image" },
+        ],
+      });
+      setPicked(made.id);
+    })().catch(() => {
+      starting.current = false;
+    });
+  }, [params, project, setParams]);
   const action = useAction();
   if (!state || !project) return <main className="lab" aria-busy="true" />;
 

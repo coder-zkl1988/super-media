@@ -208,6 +208,9 @@ export class TaskManager extends EventEmitter {
 
   private enqueue(kind: TaskKind, request: ImageRequest, decision: TaskDecision, units: number, options: TaskOptions): Task {
     const model = this.model(decision.modelId)!;
+    // 项目设了“全项目固定随机种子”，这个项目里的生成都带上它（自己给了种子的不改）。
+    const seed = this.store.data.projects.find((p) => p.id === options.projectId)?.defaults?.seed;
+    if (request.seed === undefined && seed !== undefined) request = { ...request, seed };
     const estimate = estimateCost(model, Math.round(units * 10000) / 10000);
     const verdict = gate(estimate, this.store.data.settings, this.spent());
     const hold = verdict.action === "ask" ? verdict.reason : options.holdReason;
@@ -458,7 +461,7 @@ export class TaskManager extends EventEmitter {
         endpoint,
         signal,
         pollMs: this.pollMs,
-        input: { model: model.name, prompt, images: [{ data: this.media(edit.source), role: "first" }], ratio: task.request.ratio },
+        input: { model: model.name, prompt, images: [{ data: this.media(edit.source), role: "first" }], ratio: task.request.ratio, seed: task.request.seed },
         onJob: (id) => this.jobCreated(task, id),
       });
       if (!result.bytes) throw new ApiError("模型服务没有返回图片", null);
@@ -479,7 +482,7 @@ export class TaskManager extends EventEmitter {
         this.note(task, `带了 ${files.length} 张参考图给模型`);
       } else {
         if (refs.length) this.note(task, "引用的资产有参考图，但这个模型不能收图，这次只附了文字设定");
-        images = await generateImages(endpoint, { model: model.name, prompt, count, size }, signal);
+        images = await generateImages(endpoint, { model: model.name, prompt, count, size, quality: task.request.quality }, signal);
       }
     }
 
@@ -505,7 +508,7 @@ export class TaskManager extends EventEmitter {
     const protocol = model.protocol;
     if (!protocol) throw new RequestError(`${model.name} 还没有选接口格式。去“设置 · 模型与接口”里给它选一个。`);
     const request = task.request;
-    const input: JobInput = { model: model.name, prompt: request.prompt, images: [], ratio: request.ratio };
+    const input: JobInput = { model: model.name, prompt: request.prompt, images: [], ratio: request.ratio, seed: request.seed };
     let want: "video" | "audio" | "text" = "audio";
     let units = 1;
 

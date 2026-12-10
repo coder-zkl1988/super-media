@@ -2,8 +2,19 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, join, resolve } from "node:path";
+import { BUNDLE_LIMIT, exportProject, importProject } from "./bundle";
+import { readJson } from "./web";
 import {
   MODES_BY_CATEGORY,
+  PROJECT_STATUS,
+  promptSourceDue,
+  readProjectDefaults,
+  readPromptFeed,
+  readSeries,
+  readWriting,
+  writingMessage,
+  type PromptSource,
+  type ProjectStatus,
   PROTOCOLS,
   guessProtocol,
   readCustom,
@@ -132,6 +143,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     actions: store.data.actions,
     recipes: store.data.recipes,
     templates: [...PROJECT_TEMPLATES, ...store.data.templates],
+    promptSources: store.data.promptSources,
     stock: stock.status(),
     timelineUndo: store.data.timelines.filter((t) => timelines.canUndo(t.id)).map((t) => t.id),
     /** 这台电脑上有没有 ffmpeg。没有就不能导出。 */
@@ -289,6 +301,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
       rewrite: input.rewrite !== false,
       direction: typeof input.style === "string" && input.style ? { style: input.style } : undefined,
       skillId: text(input.skillId) || undefined,
+      ...(input.quality === "high" ? { quality: "high" as const } : {}),
     }, { projectId });
   });
 
@@ -535,6 +548,78 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     return { text: read(() => readAssist(answer, original)), model: model.name };
   });
 
+  /** 快速生成里的“文字”：让对话模型写一段文案、标题、口播稿或出图提示词。不是任务，写完就回来。 */
+  on("POST", "/api/generate/text", async ({ body }) => {
+    const input = asObject(body);
+    const said = text(input.prompt).slice(0, 4000);
+    if (said.length < 2) throw new RequestError("说说要写什么。");
+    const { models, settings, providers } = store.data;
+    const model = selectModel(models, { category: "chat", mode: "text", preference: settings.preference.chat }).chosen?.model;
+    const provider = model && providers.find((x) => x.id === model.providerId);
+    const apiKey = model && store.key(model.providerId);
+    if (!model || !provider || !apiKey) throw new RequestError("写文字要一个对话模型。去“设置 · 模型与接口”接一个。");
+    const answer = (await chat({ baseUrl: provider.baseUrl, apiKey }, model.name, [{ role: "user", content: writingMessage(text(input.kind), said) }], { timeoutMs: 90_000 })).text;
+    return { text: read(() => readWriting(answer)), model: model.name };
+  });
+
+  // ---- 提示词库的来源 ----
+  const promptSource = (id: string): PromptSource => {
+    const found = store.data.promptSources.find((s) => s.id === id);
+    if (!found) throw new RequestError("找不到这个来源。");
+    return found;
+  };
+  /** 去取一个来源。取到了就换掉缓存；取不到就留着上一次的，记下原因。 */
+  async function fetchPromptSource(source: PromptSource): Promise<void> {
+    source.triedAt = new Date().toISOString();
+    try {
+      source.entries = readPromptFeed(await readJson(source.url), source.id);
+      source.fetchedAt = source.triedAt;
+      delete source.error;
+    } catch (error) {
+      source.error = error instanceof Error ? error.message : String(error);
+    }
+    saved();
+  }
+  const readEvery = (value: unknown): PromptSource["every"] => (value === "week" || value === "manual" ? value : "day");
+  on("POST", "/api/prompt-sources", async ({ body }) => {
+    const input = asObject(body);
+    const url = text(input.url);
+    if (!/^https?:\/\//i.test(url)) throw new RequestError("来源要填一个 http 或 https 开头的网址。");
+    if (store.data.promptSources.length >= 20) throw new RequestError("提示词来源最多 20 个。");
+    const source: PromptSource = { id: `src-${randomUUID().slice(0, 8)}`, name: text(input.name).slice(0, 20) || new URL(url).host, url, every: readEvery(input.every), entries: [] };
+    await fetchPromptSource(source);
+    // 第一次就取不到的不留：多半是地址填错了。
+    if (source.error) throw new RequestError(`这个来源取不到：${source.error}`);
+    store.data.promptSources.push(source);
+    saved();
+    return source;
+  });
+  on("POST", "/api/prompt-sources/:id/refresh", async ({ params }) => {
+    const source = promptSource(params.id!);
+    await fetchPromptSource(source);
+    return source;
+  });
+  on("PATCH", "/api/prompt-sources/:id", ({ params, body }) => {
+    const source = promptSource(params.id!);
+    const input = asObject(body);
+    if (typeof input.name === "string" && input.name.trim()) source.name = input.name.trim().slice(0, 20);
+    if ("every" in input) source.every = readEvery(input.every);
+    saved();
+    return source;
+  });
+  on("DELETE", "/api/prompt-sources/:id", ({ params }) => {
+    promptSource(params.id!);
+    store.data.promptSources = store.data.promptSources.filter((s) => s.id !== params.id);
+    saved();
+    return { ok: true };
+  });
+  // 每小时看一眼哪些来源到时候了。断网时取不到就用上一次的缓存。
+  const promptTimer = setInterval(() => {
+    for (const source of store.data.promptSources) if (promptSourceDue(source, Date.now())) void fetchPromptSource(source);
+  }, 3_600_000);
+  promptTimer.unref();
+  tasks.once("dispose", () => clearInterval(promptTimer));
+
   // ---- 做过的流程 ----
   on("POST", "/api/recipes", ({ body }) => {
     const input = asObject(body);
@@ -650,8 +735,38 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
       if (input.archived && store.data.projects.filter((x) => !x.archived).length <= 1) throw new RequestError("至少要留一个没归档的项目。");
       p.archived = input.archived;
     }
+    if ("status" in input) p.status = readStatus(input.status);
+    if ("series" in input) p.series = readSeries(input.series);
+    if ("defaults" in input) {
+      const next = read(() => readProjectDefaults(input.defaults, p.defaults));
+      if (Object.keys(next).length) p.defaults = next;
+      else delete p.defaults;
+    }
     saved();
     return p;
+  });
+  function readStatus(value: unknown): ProjectStatus | undefined {
+    if (value === null || value === "" || value === "active") return undefined;
+    const found = PROJECT_STATUS.find((s) => s.id === value);
+    if (!found) throw new RequestError("项目状态只能是草稿、进行中、拍摄中、等你拍板、已完成。");
+    return found.id;
+  }
+  /** 批量管理：几个项目一起改状态、系列，或者一起归档。先全查一遍，有一个不行就都不改。 */
+  on("POST", "/api/projects/batch", ({ body }) => {
+    const input = asObject(body);
+    const ids = Array.isArray(input.ids) ? [...new Set(input.ids.filter((id): id is string => typeof id === "string"))] : [];
+    if (!ids.length) throw new RequestError("先勾上要改的项目。");
+    const picked = ids.map((id) => project(id));
+    const status = "status" in input ? readStatus(input.status) : null;
+    const series = "series" in input ? readSeries(input.series) : null;
+    if (input.archived === true && store.data.projects.filter((x) => !x.archived && !ids.includes(x.id)).length < 1) throw new RequestError("至少要留一个没归档的项目。");
+    for (const p of picked) {
+      if ("status" in input) p.status = status ?? undefined;
+      if ("series" in input) p.series = series ?? undefined;
+      if (typeof input.archived === "boolean") p.archived = input.archived;
+    }
+    saved();
+    return picked;
   });
 
   // ---- 资产 ----
@@ -1026,6 +1141,33 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
 
     if (path === "/api/events") return events(req, res);
     if (path === "/api/uploads" && req.method === "POST") return upload(req, res);
+    // 工程文件：导出是一个文件下载，导入是直接传上来一个文件，都不走普通接口的 JSON。
+    const exporting = /^\/api\/projects\/([^/]+)\/export$/.exec(path);
+    if (exporting && req.method === "GET") {
+      try {
+        const made = exportProject(store, decodeURIComponent(exporting[1]!));
+        res.writeHead(200, { "Content-Type": "application/zip", "Content-Length": made.bytes.length, "Content-Disposition": `attachment; filename="project.smproj"; filename*=UTF-8''${encodeURIComponent(made.name)}` });
+        return void res.end(made.bytes);
+      } catch (error) {
+        return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    if (path === "/api/projects/import" && req.method === "POST") {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      for await (const chunk of req) {
+        size += (chunk as Buffer).length;
+        if (size > BUNDLE_LIMIT) return json(res, 400, { error: "工程文件太大了，最多 1GB。" });
+        chunks.push(chunk as Buffer);
+      }
+      try {
+        const made = importProject(store, Buffer.concat(chunks));
+        saved();
+        return json(res, 200, made);
+      } catch (error) {
+        return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
+      }
+    }
     if (path === "/mcp") {
       // 外部智能体的入口。上面已经挡掉了不是本机来的请求；这里再认令牌。
       let message: unknown = null;

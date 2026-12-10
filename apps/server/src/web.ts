@@ -88,6 +88,19 @@ export async function readPage(address: string, options: { allowPrivate?: boolea
 }
 
 /**
+ * 读一个返回 JSON 的地址（提示词库的来源）。地址是用户自己填的，可以在本机或局域网里，所以不拦内网。
+ * 最多 2MB、12 秒。
+ */
+export async function readJson(address: string): Promise<unknown> {
+  const page = await get(address, { allowPrivate: true, timeoutMs: 12_000, maxBytes: 2_000_000, accept: "application/json" });
+  try {
+    return JSON.parse(page.body);
+  } catch {
+    throw new PageError("这个地址回的不是 JSON。");
+  }
+}
+
+/**
  * 用用户自己配的搜索服务搜一下。地址里的 {q} 换成要搜的话。
  * 搜索服务是用户自己填的，可以在本机（比如自己跑的 SearXNG），所以不拦内网。
  */

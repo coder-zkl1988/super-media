@@ -38,11 +38,12 @@ export function gate(estimate: Estimate, settings: Settings, spentThisMonth: num
 }
 
 /** 本月已花：只算成功的任务，失败和取消的不计。 */
-export function spentInMonth(tasks: Array<{ status: string; cost: number | null; finishedAt?: string }>, now: Date): number {
+export function spentInMonth(tasks: Array<{ status: string; cost: number | null; finishedAt?: string; imported?: boolean }>, now: Date): number {
   const month = now.toISOString().slice(0, 7);
   let total = 0;
   for (const t of tasks) {
-    if (t.status === "succeeded" && t.cost !== null && t.finishedAt?.startsWith(month)) total += t.cost;
+    // 导入旧工程带进来的任务，钱是在别处花的。
+    if (t.status === "succeeded" && t.cost !== null && !t.imported && t.finishedAt?.startsWith(month)) total += t.cost;
   }
   return Math.round(total * 100) / 100;
 }
