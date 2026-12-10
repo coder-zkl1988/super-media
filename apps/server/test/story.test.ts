@@ -111,7 +111,7 @@ async function boot(vision = true) {
     const now = await get();
     return !now.working && now;
   });
-  return { api, state, until, close, projectId, script, get, idle };
+  return { api, state, until, close, projectId, script, get, idle, base };
 }
 
 test("划场：模型划得对就用；划得不连续整份不要，并把它的原话留给用户看", async () => {
@@ -265,6 +265,71 @@ test("画布上的剧本节点：拆成一个分镜组", async () => {
     assert.deepEqual(shots.map((n: any) => [n.title, n.order]), [["镜头 01", 1], ["镜头 02", 2]]);
     assert.match(shots[0].prompt, /阿岳站在山脊上回头招手[\s\S]*medium shot/);
     assert.match((await t.api("POST", `/api/canvases/${canvas.id}/ops`, { ops: [{ type: "connect", from: "sc", to: shots[0].id }] })).data.error, /不能当上游/);
+  } finally {
+    t.close();
+  }
+});
+
+test("镜头表带到画布：镜头卡连着参考图、关键帧和视频；模型卡管用哪个模型；结果能写回镜头表", async () => {
+  const t = await boot();
+  try {
+    await t.api("POST", `/api/scripts/${t.script.id}/divide`);
+    await t.idle();
+    await t.api("POST", `/api/scripts/${t.script.id}/extract`);
+    let s = await t.idle();
+    s = (await t.api("POST", `/api/scripts/${t.script.id}/objects/${s.objects[0]!.id}`, { action: "adopt" })).data;
+    const hero = s.objects[0]!.assetId!;
+    const up: any = await (await fetch(`${t.base}/api/uploads`, { method: "POST", headers: { "Content-Type": "image/png" }, body: Buffer.from(solidPng(64, 64, [200, 30, 30])) })).json();
+    await t.api("PATCH", `/api/assets/${hero}`, { image: up.url });
+    await t.api("POST", `/api/scripts/${t.script.id}/scenes/${s.scenes[1]!.id}/shots`, {});
+    s = await t.idle();
+
+    const canvas = (await t.api("POST", "/api/canvases", { projectId: t.projectId, title: "" })).data;
+    assert.match((await t.api("POST", `/api/canvases/${canvas.id}/shots`, { scriptId: "nope" })).data.error, /找不到/);
+    const laid = (await t.api("POST", `/api/canvases/${canvas.id}/shots`, { scriptId: t.script.id })).data;
+    const of = (type: string) => laid.nodes.filter((n: any) => n.type === type);
+    const [card1, card2] = of("shot");
+    assert.deepEqual([card1.title, card1.text, card1.shotSize, card1.camera, card1.seconds, card1.shotId], ["镜头 01", s.shots[0]!.description, "中景", "handheld", s.shots[0]!.seconds, s.shots[0]!.id]);
+    const ref = of("image").find((n: any) => n.src);
+    assert.deepEqual([ref.title, ref.src, ref.groupId], ["阿岳", up.url, undefined], "参考图不进分镜组");
+    const frames = of("image").filter((n: any) => !n.src);
+    const videos = of("video");
+    const group = of("group")[0];
+    assert.deepEqual([group.storyboard, frames.map((n: any) => n.order), videos.map((n: any) => n.order)], [true, [1, 3], [2, 4]]);
+    const linked = (a: string, b: string) => laid.edges.some((e: any) => e.from === a && e.to === b);
+    assert.ok(linked(ref.id, card1.id) && !linked(ref.id, card2.id), "只有出场的镜头连了参考图");
+    assert.ok(linked(card1.id, frames[0].id) && linked(card1.id, videos[0].id) && linked(frames[0].id, videos[0].id));
+
+    // 连线的规矩
+    const ops = (list: unknown[]) => t.api("POST", `/api/canvases/${canvas.id}/ops`, { ops: list });
+    assert.match((await ops([{ type: "connect", from: card1.id, to: card2.id }])).data.error, /不能连到另一张镜头卡/);
+    assert.match((await ops([{ type: "add_node", nodeType: "model", id: "m0" }, { type: "connect", from: frames[0].id, to: "m0" }])).data.error, /接不了上游/);
+
+    // 模型卡连到镜头卡上：镜头卡下游的关键帧用它。
+    const st = await t.state();
+    const imageModel = st.models.find((m: any) => m.name === "image-pro");
+    await ops([{ type: "add_node", nodeType: "model", id: "m1", modelId: imageModel.id }, { type: "connect", from: "m1", to: card1.id }, { type: "connect", from: "m1", to: videos[0].id }]);
+    const run = (nodeId: string) => t.api("POST", `/api/canvases/${canvas.id}/nodes/${nodeId}/run`);
+    assert.match((await run(videos[0].id)).data.error, /不是视频模型/, "直接连到视频节点上的图片模型卡：报错");
+    await ops([{ type: "disconnect", from: "m1", to: videos[0].id }]);
+    const frameTask = (await run(frames[0].id)).data;
+    assert.equal(frameTask.decision.modelId, imageModel.id);
+    assert.match(frameTask.request.prompt, /阿岳站在山脊上回头招手[\s\S]*medium shot/);
+    await t.until(async () => (await t.state()).tasks.find((x: any) => x.id === frameTask.id)?.status === "succeeded");
+
+    // 视频：首帧只认直接连上来的关键帧，镜头卡转过来的参考图不当尾帧；运镜和时长跟镜头卡；
+    // 镜头卡上那张图片模型卡不是给视频用的，跳过。
+    await ops([{ type: "update_node", id: card1.id, text: "阿岳在山脊上回头，笑了", seconds: 6 }]);
+    const videoTask = (await run(videos[0].id)).data;
+    assert.deepEqual([videoTask.request.video.mode, videoTask.request.video.camera, videoTask.request.video.seconds], ["image", "handheld", 6]);
+    assert.notEqual(videoTask.decision.modelId, imageModel.id);
+    assert.match(videoTask.request.prompt, /阿岳在山脊上回头，笑了/);
+
+    // 写回镜头表
+    assert.deepEqual((await t.api("POST", `/api/canvases/${canvas.id}/shots/sync`)).data, { updated: 1, missing: 0 });
+    const after = (await t.get()).shots[0]!;
+    assert.deepEqual([after.description, after.seconds, after.keyframeTaskId, after.videoTaskId], ["阿岳在山脊上回头，笑了", 6, frameTask.id, videoTask.id]);
+    assert.deepEqual((await t.api("POST", `/api/canvases/${canvas.id}/shots/sync`)).data, { updated: 0, missing: 0 }, "没有新变化就不动");
   } finally {
     t.close();
   }

@@ -478,6 +478,90 @@ export class StoryManager {
     ]);
   }
 
+  /**
+   * 把镜头表里的镜头摆到画布上：每个镜头一行，镜头卡 → 关键帧 → 视频；
+   * 镜头里出场的角色、场景、道具有主图的，各放一张参考图连到镜头卡上。已经出过的关键帧和视频直接带过来。
+   */
+  toCanvas(canvasId: string, scriptId: string, shotIds: string[] = []): CanvasDoc {
+    const doc = this.canvases.find(canvasId);
+    const script = this.find(scriptId);
+    if (script.projectId !== doc.projectId) throw new RequestError("这个剧本不在这个项目里。");
+    const shots = script.shots.filter((s) => shotIds.length === 0 || shotIds.includes(s.id));
+    if (shots.length === 0) throw new RequestError("镜头表里还没有镜头。先在“分镜 · 镜头表”里拆出镜头。");
+    if (shots.length > 20) throw new RequestError(`一次最多带 20 个镜头，这次选了 ${shots.length} 个。分几次带。`);
+    const spot = nextSpot(doc);
+    const tag = id();
+    const refs = new Map<string, { nodeId: string; asset: Asset }>();
+    for (const shot of shots) {
+      for (const objectId of shot.objectIds) {
+        const assetId = script.objects.find((o) => o.id === objectId)?.assetId;
+        const asset = this.store.data.assets.find((a) => a.id === assetId && !a.deletedAt && a.images[0]);
+        if (asset && !refs.has(asset.id)) refs.set(asset.id, { nodeId: `ref-${tag}-${asset.id}`, asset });
+      }
+    }
+    const ops: unknown[] = [...refs.values()].map((r, i) => ({ type: "add_node", nodeType: "image", id: r.nodeId, title: r.asset.name.slice(0, 40), src: r.asset.images[0], w: 180, h: 220, x: spot.x, y: spot.y + i * 250 }));
+    const grouped: string[] = [];
+    shots.forEach((shot, i) => {
+      const n = String(script.shots.indexOf(shot) + 1).padStart(2, "0");
+      const y = spot.y + i * 380;
+      const [card, frame, video] = [`card-${tag}-${i}`, `frame-${tag}-${i}`, `video-${tag}-${i}`];
+      ops.push(
+        { type: "add_node", nodeType: "shot", id: card, title: `镜头 ${n}`, text: shot.description, shotSize: shot.size, camera: shot.camera, line: shot.line, seconds: shot.seconds, scriptId: script.id, shotId: shot.id, x: spot.x + 240, y },
+        { type: "add_node", nodeType: "image", id: frame, title: `镜头 ${n} 关键帧`, ratio: script.ratio, count: 1, ...(shot.keyframeTaskId ? { taskId: shot.keyframeTaskId } : {}), x: spot.x + 570, y },
+        { type: "add_node", nodeType: "video", id: video, title: `镜头 ${n} 视频`, ratio: script.ratio, seconds: shot.seconds, ...(shot.videoTaskId ? { taskId: shot.videoTaskId } : {}), x: spot.x + 900, y },
+        { type: "connect", from: card, to: frame },
+        { type: "connect", from: card, to: video },
+        { type: "connect", from: frame, to: video },
+      );
+      for (const objectId of shot.objectIds) {
+        const ref = refs.get(script.objects.find((o) => o.id === objectId)?.assetId ?? "");
+        if (ref) ops.push({ type: "connect", from: ref.nodeId, to: card });
+      }
+      grouped.push(card, frame, video);
+    });
+    ops.push({ type: "group", ids: grouped, title: `分镜 · ${script.title}`, storyboard: true });
+    return this.canvases.apply(canvasId, ops);
+  }
+
+  /**
+   * 把画布上镜头卡的结果写回镜头表：卡上改过的画面、景别、运镜、台词、时长，
+   * 和它下游图片节点、视频节点最近一次生成的任务。只写带着出处的镜头卡。
+   */
+  fromCanvas(canvasId: string): { updated: number; missing: number } {
+    const doc = this.canvases.find(canvasId);
+    let updated = 0;
+    let missing = 0;
+    const touched = new Set<Script>();
+    for (const card of doc.nodes.filter((n) => n.type === "shot" && n.scriptId && n.shotId)) {
+      const script = this.store.data.scripts.find((s) => s.id === card.scriptId && s.projectId === doc.projectId);
+      const shot = script?.shots.find((s) => s.id === card.shotId);
+      if (!script || !shot) {
+        missing += 1;
+        continue;
+      }
+      const children = doc.edges.filter((e) => e.from === card.id).flatMap((e) => doc.nodes.find((n) => n.id === e.to) ?? []);
+      const frame = children.find((n) => n.type === "image" && n.taskId)?.taskId;
+      const video = children.find((n) => n.type === "video" && n.taskId)?.taskId;
+      const before = JSON.stringify(shot);
+      if (card.text?.trim()) shot.description = card.text.trim().slice(0, 1000);
+      if ((SHOT_SIZES as readonly string[]).includes(card.shotSize ?? "")) shot.size = card.shotSize as ShotSize;
+      if (CAMERA_MOVES.some((c) => c.id === card.camera)) shot.camera = card.camera!;
+      if (typeof card.line === "string") shot.line = card.line.slice(0, 500);
+      if (card.seconds) shot.seconds = Math.min(120, Math.max(1, Math.round(card.seconds)));
+      if (frame && frame !== shot.keyframeTaskId) {
+        shot.keyframeTaskId = frame;
+        shot.review = undefined;
+      }
+      if (video) shot.videoTaskId = video;
+      if (JSON.stringify(shot) !== before) {
+        updated += 1;
+        touched.add(script);
+      }
+    }
+    for (const script of touched) this.changed(script);
+    return { updated, missing };
+  }
+
   private changed(script: Script): void {
     script.updatedAt = new Date().toISOString();
     this.store.save();

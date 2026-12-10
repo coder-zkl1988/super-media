@@ -320,6 +320,10 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     const input = asObject(body);
     return tasks.createDesign({ ...common(input), design: { name: text(input.name), description: text(input.description) } }, where(input));
   });
+  on("POST", "/api/tasks/:id/video", ({ params, body }) => {
+    const input = asObject(body);
+    return chats.followVideo(params.id!, { index: typeof input.index === "number" ? input.index : undefined, prompt: text(input.prompt), seconds: typeof input.seconds === "number" ? input.seconds : undefined });
+  });
   on("POST", "/api/tasks/:id/pick", ({ params, body }) => tasks.pick(params.id!, num(asObject(body).index, 0)));
 
   // ---- 项目 ----
@@ -487,6 +491,11 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
   on("POST", "/api/canvases/:id/groups/:node/run", ({ params }) => canvases.runGroup(params.id!, params.node!));
   on("POST", "/api/canvases/:id/groups/:node/stop", ({ params }) => (canvases.stopGroup(params.id!, params.node!), { ok: true }));
 
+  on("POST", "/api/canvases/:id/shots", ({ params, body }) => {
+    const input = asObject(body);
+    return story.toCanvas(params.id!, text(input.scriptId), Array.isArray(input.shotIds) ? input.shotIds.filter((s): s is string => typeof s === "string") : []);
+  });
+  on("POST", "/api/canvases/:id/shots/sync", ({ params }) => story.fromCanvas(params.id!));
   on("POST", "/api/canvases/:id/nodes/:node/breakdown", ({ params }) => story.breakdown(params.id!, params.node!));
 
   // ---- 剧本和分镜 ----

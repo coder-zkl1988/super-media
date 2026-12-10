@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { Link } from "react-router";
-import { CANVAS_BACKGROUNDS, NODE_TYPE_LABEL, composeNode, copyNodes, parentsOf, type CanvasClip, storyboardMembers, type CanvasDoc, type CanvasNode, type CanvasNodeType, type ChatSession, type Task } from "@super-media/core";
+import { CAMERA_MOVES, CANVAS_BACKGROUNDS, NODE_TYPE_LABEL, SHOT_SIZES, composeNode, copyNodes, parentsOf, type CanvasClip, storyboardMembers, linkProblem, type CanvasDoc, type CanvasNode, type CanvasNodeType, type ChatSession, type Task } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState } from "../api";
 import { ErrorNote, Icon, Media, Num, Seg, StatusTag, Sticker } from "../ui";
 import { voicesOf } from "./Audio";
@@ -325,6 +325,12 @@ function Board({ doc, docs, state, onPick, onCreate }: { doc: CanvasDoc; docs: C
           <button type="button" className="btn sm" onClick={() => add("note")}>
             备忘
           </button>
+          <button type="button" className="btn sm" title="一个镜头：画面、景别、运镜、台词、时长。连到图片、视频、声音节点上，它们就按这个镜头生成" onClick={() => add("shot", { shotSize: "中景", camera: "static", seconds: 5 })}>
+            镜头卡
+          </button>
+          <button type="button" className="btn sm" title="选一个模型，连到几个节点上，它们就都用这个模型；换模型只改这一处" onClick={() => add("model")}>
+            模型卡
+          </button>
           <button type="button" className="btn sm" onClick={() => files.current?.click()}>
             上传图片
           </button>
@@ -341,6 +347,7 @@ function Board({ doc, docs, state, onPick, onCreate }: { doc: CanvasDoc; docs: C
           />
         </div>
         <span className="meta">剧本节点可以把一段文字拆成一个分镜组。</span>
+        <ShotBridge doc={doc} state={state} />
         <CanvasMenu doc={doc} />
       </aside>
 
@@ -510,8 +517,8 @@ function NodeView({ node, doc, state, selected, onDrag, onLink, onSelect, ops }:
   const waiting = <div className={`shot empty${node.type === "audio" ? " slim" : ""}`}>{busy ? (task?.step ?? "排队中") : task?.status === "awaiting_approval" ? "等你确认" : task?.status === "failed" ? "没成功" : "还没生成"}</div>;
   const summary =
     node.type === "audio" && node.audioKind !== "music"
-      ? node.text || (parentsOf(doc, node.id).some((p) => p.type === "text") ? "念上游文本节点的内容" : "没写稿子（可以连一个文本节点）")
-      : node.prompt || (node.src ? "直接放上来的图片" : "没写提示词");
+      ? node.text || (parentsOf(doc, node.id).some((p) => p.type === "shot") ? "念镜头卡的台词" : parentsOf(doc, node.id).some((p) => p.type === "text") ? "念上游文本节点的内容" : "没写稿子（可以连一个文本节点）")
+      : node.prompt || (node.src ? "直接放上来的图片" : parentsOf(doc, node.id).some((p) => p.type === "shot") ? "按镜头卡生成" : "没写提示词");
   const params = node.type === "video" ? `${node.ratio ?? "16:9"} · ${node.seconds ?? 5} 秒` : node.type === "audio" ? (node.audioKind === "music" ? `音乐 · ${node.seconds ?? 30} 秒` : `配音 · ${node.voice ? (state.assets.find((a) => a.id === node.voice)?.name ?? node.voice) : "没选音色"}`) : `${node.ratio ?? "1:1"} · ${node.count ?? 1} 张`;
   return (
     <div className={`node ${node.type}${selected ? " on" : ""}`} style={style} data-node={node.id} onPointerDown={(e) => e.stopPropagation()} onClick={onSelect}>
@@ -543,10 +550,128 @@ function NodeView({ node, doc, state, selected, onDrag, onLink, onSelect, ops }:
           </div>
           <ErrorNote error={action.error} />
         </>
+      ) : node.type === "model" ? (
+        <ModelCard node={node} doc={doc} state={state} ops={ops} />
       ) : (
-        <NodeText node={node} ops={ops} />
+        <>
+          <NodeText node={node} ops={ops} />
+          {node.type === "shot" && (
+            <p className="meta" style={{ margin: 0 }}>
+              {node.shotSize ?? "没写景别"} · {CAMERA_MOVES.find((c) => c.id === node.camera)?.label ?? "没写运镜"} · {node.seconds ?? 5} 秒{node.line ? ` · “${node.line.slice(0, 18)}”` : ""}
+            </p>
+          )}
+        </>
       )}
-      {(node.type === "text" || node.type === "image") && <button type="button" className="port" aria-label={`从“${node.title}”拖出连线`} title="拖到一个图片节点上，把它连成下游" onPointerDown={onLink} />}
+      {(node.type === "text" || node.type === "image" || node.type === "shot" || node.type === "model") && <button type="button" className="port" aria-label={`从“${node.title}”拖出连线`} title="拖到一个图片节点上，把它连成下游" onPointerDown={onLink} />}
+    </div>
+  );
+}
+
+/** 模型卡：卡上直接选模型。按种类分开列，连着的下游用不了的种类也照样能选，跑的时候会说清楚。 */
+function ModelCard({ node, doc, state, ops }: { node: CanvasNode; doc: CanvasDoc; state: AppState; ops: Ops }) {
+  const LABEL: Record<string, string> = { image: "图片", video: "视频", speech: "配音", music: "音乐" };
+  const models = state.models.filter((m) => m.enabled && m.category in LABEL);
+  const chosen = models.find((m) => m.id === node.modelId);
+  const used = doc.edges.filter((e) => e.from === node.id).length;
+  return (
+    <>
+      <select className="input sm" aria-label="这张卡用哪个模型" value={chosen?.id ?? ""} onPointerDown={(e) => e.stopPropagation()} onChange={(e) => void ops([{ type: "update_node", id: node.id, modelId: e.target.value, title: models.find((m) => m.id === e.target.value)?.name.slice(0, 40) ?? node.title }])}>
+        <option value="">{node.modelId && !chosen ? "原来选的模型不在了" : "选一个模型"}</option>
+        {Object.keys(LABEL).map((category) => {
+          const list = models.filter((m) => m.category === category);
+          return list.length ? (
+            <optgroup key={category} label={LABEL[category]}>
+              {list.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name}
+                </option>
+              ))}
+            </optgroup>
+          ) : null;
+        })}
+      </select>
+      <span className="meta">{chosen ? `${LABEL[chosen.category]}模型 · ` : ""}{used ? `连着 ${used} 个节点` : "还没连到节点上"}</span>
+    </>
+  );
+}
+
+/** 镜头卡的台词。 */
+function LineField({ node, patch }: { node: CanvasNode; patch: (fields: Record<string, unknown>) => void }) {
+  const [line, setLine] = useState(node.line ?? "");
+  useEffect(() => setLine(node.line ?? ""), [node.line]);
+  return (
+    <div className="field">
+      <label htmlFor="n-line">台词、旁白或音效（可以不写）</label>
+      <input id="n-line" className="input" value={line} onChange={(e) => setLine(e.target.value)} onBlur={() => line !== (node.line ?? "") && patch({ line })} />
+    </div>
+  );
+}
+
+/** 镜头表和画布之间来回：把镜头带过来，把画布上的结果写回去。 */
+function ShotBridge({ doc, state }: { doc: CanvasDoc; state: AppState }) {
+  const scripts = state.scripts.filter((s) => s.projectId === doc.projectId && s.shots.length > 0);
+  const [scriptId, setScriptId] = useState("");
+  const [sceneId, setSceneId] = useState("");
+  const [said, setSaid] = useState("");
+  const action = useAction();
+  const script = scripts.find((s) => s.id === scriptId) ?? scripts[0];
+  const linked = doc.nodes.filter((n) => n.type === "shot" && n.shotId).length;
+  if (!script && linked === 0) return <span className="meta">镜头表里有镜头以后，可以把它们带到画布上（每个镜头一张镜头卡，连着参考图、关键帧和视频）。</span>;
+  const shots = script ? script.shots.filter((s) => !sceneId || s.sceneId === sceneId) : [];
+  return (
+    <div className="stack" style={{ gap: 6 }}>
+      <div className="hr" />
+      <span className="meta">镜头表</span>
+      {script && (
+        <>
+          <div className="row" style={{ gap: 6 }}>
+            {scripts.length > 1 && (
+              <select className="input sm" aria-label="哪个剧本" value={script.id} onChange={(e) => (setScriptId(e.target.value), setSceneId(""))}>
+                {scripts.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.title || "没起名的剧本"}
+                  </option>
+                ))}
+              </select>
+            )}
+            <select className="input sm" aria-label="哪一场" value={sceneId} onChange={(e) => setSceneId(e.target.value)}>
+              <option value="">全部场次</option>
+              {script.scenes.filter((sc) => script.shots.some((s) => s.sceneId === sc.id)).map((sc) => (
+                <option key={sc.id} value={sc.id}>
+                  {sc.title}
+                </option>
+              ))}
+            </select>
+          </div>
+          <button
+            type="button"
+            className="btn sm"
+            style={{ alignSelf: "flex-start" }}
+            disabled={action.busy || shots.length === 0 || shots.length > 20}
+            onClick={() => void action.run(async () => (await call("POST", `/api/canvases/${doc.id}/shots`, { scriptId: script.id, shotIds: shots.map((s) => s.id) }), setSaid(`带过来 ${shots.length} 个镜头`)))}
+          >
+            把 {shots.length} 个镜头带到画布上
+          </button>
+          {shots.length > 20 && <span className="meta">一次最多带 20 个，先选一场。</span>}
+        </>
+      )}
+      {linked > 0 && (
+        <button
+          type="button"
+          className="btn sm"
+          style={{ alignSelf: "flex-start" }}
+          disabled={action.busy}
+          title="镜头卡上改过的画面、景别、运镜、台词、时长，和它连着的关键帧、视频，写回镜头表"
+          onClick={() => void action.run(async () => {
+            const r = await call<{ updated: number; missing: number }>("POST", `/api/canvases/${doc.id}/shots/sync`);
+            setSaid(`写回了 ${r.updated} 个镜头${r.missing ? `，有 ${r.missing} 张卡对应的镜头已经不在镜头表里了` : r.updated === 0 ? "（没有新的变化）" : ""}`);
+          })}
+        >
+          把 {linked} 张镜头卡写回镜头表
+        </button>
+      )}
+      {said && <span className="meta">{said}</span>}
+      <ErrorNote error={action.error} />
     </div>
   );
 }
@@ -559,7 +684,7 @@ function NodeText({ node, ops }: { node: CanvasNode; ops: Ops }) {
     <textarea
       className="node-input"
       aria-label={`${node.title}的内容`}
-      placeholder={node.type === "note" ? "写给自己或同事看的，不会发给模型" : node.type === "script" ? "贴一段剧本，然后在右边点“拆成分镜组”" : "写提示词。连到图片节点上会带进去"}
+      placeholder={node.type === "note" ? "写给自己或同事看的，不会发给模型" : node.type === "script" ? "贴一段剧本，然后在右边点“拆成分镜组”" : node.type === "shot" ? "这个镜头的画面里看得见什么" : "写提示词。连到图片节点上会带进去"}
       value={text}
       onChange={(e) => setText(e.target.value)}
       onBlur={() => text !== (node.text ?? "") && void ops([{ type: "update_node", id: node.id, text }])}
@@ -576,7 +701,7 @@ function Inspector({ node, doc, state, ops }: { node: CanvasNode; doc: CanvasDoc
   const patch = (fields: Record<string, unknown>) => void ops([{ type: "update_node", id: node.id, ...fields }]);
   const task = state.tasks.find((t) => t.id === node.taskId);
   const parents = parentsOf(doc, node.id);
-  const candidates = doc.nodes.filter((n) => (n.type === "text" || (n.type === "image" && node.type !== "audio")) && n.id !== node.id && !parents.includes(n));
+  const candidates = doc.nodes.filter((n) => n.id !== node.id && !parents.includes(n) && ["text", "image", "shot", "model"].includes(n.type) && !linkProblem(n, node));
   const groups = doc.nodes.filter((n) => n.type === "group");
   const image = imageOf(node, state.tasks);
   const models = state.models.filter((m) => m.category === "image" && m.enabled);
@@ -658,6 +783,46 @@ function Inspector({ node, doc, state, ops }: { node: CanvasNode; doc: CanvasDoc
         </>
       )}
 
+      {node.type === "shot" && (
+        <>
+          <div className="row">
+            <label className="pill">
+              景别
+              <select value={node.shotSize ?? ""} onChange={(e) => patch({ shotSize: e.target.value })}>
+                {!node.shotSize && <option value="">没写</option>}
+                {SHOT_SIZES.map((v) => (
+                  <option key={v}>{v}</option>
+                ))}
+              </select>
+            </label>
+            <label className="pill">
+              运镜
+              <select value={node.camera ?? "static"} onChange={(e) => patch({ camera: e.target.value })}>
+                {CAMERA_MOVES.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="pill">
+              时长
+              <select value={node.seconds ?? 5} onChange={(e) => patch({ seconds: Number(e.target.value) })}>
+                {[...new Set([3, 4, 5, 6, 8, 10, 12, 15, node.seconds ?? 5])].sort((a, b) => a - b).map((n) => (
+                  <option key={n} value={n}>
+                    {n} 秒
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <LineField node={node} patch={patch} />
+          <p className="meta">连到图片节点：按“景别 + 画面”出图。连到视频节点：按画面出视频，运镜和时长用这张卡的。连到配音节点：念台词。连到这张卡上的参考图、文本和模型卡，下游的节点都用得上。{node.shotId ? "这张卡是从镜头表带过来的，左边可以把结果写回去。" : ""}</p>
+        </>
+      )}
+
+      {node.type === "model" && <p className="meta">在卡上选一个模型，再把它连到图片、视频、声音节点或者镜头卡上。连上以后那些节点自己选的模型不算数，以这张卡为准。直接连到节点上时，模型的种类要和节点对得上（图片模型接不到视频节点上）；连到镜头卡上时，下游的节点各取种类对得上的那张，所以一张镜头卡可以同时连一张图片模型卡和一张视频模型卡。</p>}
+
       {node.type === "image" && !node.src && (
         <>
           <div className="field">
@@ -699,9 +864,9 @@ function Inspector({ node, doc, state, ops }: { node: CanvasNode; doc: CanvasDoc
         </>
       )}
 
-      {(node.type === "image" || node.type === "video" || node.type === "audio") && (
+      {(node.type === "image" || node.type === "video" || node.type === "audio" || node.type === "shot") && (
         <div className="stack">
-          <span className="meta">{node.type === "video" ? "上游（文本会拼进提示词；一张图是首帧，两张是首帧和尾帧）" : node.type === "audio" ? "上游（文本会接在后面）" : "上游（文本会拼进提示词，图片当参考）"}</span>
+          <span className="meta">{node.type === "shot" ? "上游（参考图、文本、模型卡：这个镜头下游的节点都用）" : node.type === "video" ? "上游（文本会拼进提示词；一张图是首帧，两张是首帧和尾帧）" : node.type === "audio" ? "上游（文本会接在后面）" : "上游（文本会拼进提示词，图片当参考）"}</span>
           {parents.length === 0 && <span className="muted">还没有连上游。</span>}
           {parents.map((p) => (
             <div key={p.id} className="row between">

@@ -172,6 +172,19 @@ function Item({ item, state, latestPlan, session }: { item: ChatItem; state: App
   if (item.role === "user") return <div className="bubble me">{item.text}</div>;
   if (item.role === "assistant") return item.text ? <div className="bubble ai">{item.text}</div> : null;
   if (item.role === "look") return null; // 已经由“看了生成的图”那一步表示
+  if (item.role === "made") {
+    const task = state.tasks.find((t) => t.id === item.taskId);
+    return (
+      <>
+        <div className="bubble me">{item.text}</div>
+        {task && (
+          <div className="inline-task">
+            <ResultCard task={task} />
+          </div>
+        )}
+      </>
+    );
+  }
   if (item.role === "error") return <ErrorNote error={{ message: item.text, raw: item.raw }} />;
 
   if (item.name === "update_plan") return latestPlan ? <Plan steps={item.plan ?? []} /> : null;
