@@ -311,6 +311,64 @@ test("导出：分区明暗（片段和调整层）、均衡、限幅、编组�
   }
 });
 
+test("节拍、轻量副本、嵌套：都真的跑一遍 ffmpeg", { skip: !hasFfmpeg && "这台机器没有 ffmpeg" }, async () => {
+  const t = await boot();
+  try {
+    const path = `/api/timelines/${t.timeline.id}`;
+    // 一段每分钟 100 拍的滴答声：每 0.6 秒一下，共 12 秒。
+    const rate = 8000;
+    const pcm = Buffer.alloc(rate * 12 * 2);
+    for (let beat = 0.3; beat < 12; beat += 0.6) for (let i = 0; i < 300; i += 1) pcm.writeInt16LE(Math.round(Math.sin(i / 2.5) * (1 - i / 300) * 28000), (Math.round(beat * rate) + i) * 2);
+    const header = Buffer.alloc(44);
+    header.write("RIFF", 0, "latin1");
+    header.writeUInt32LE(36 + pcm.length, 4);
+    header.write("WAVEfmt ", 8, "latin1");
+    header.writeUInt32LE(16, 16);
+    header.writeUInt16LE(1, 20);
+    header.writeUInt16LE(1, 22);
+    header.writeUInt32LE(rate, 24);
+    header.writeUInt32LE(rate * 2, 28);
+    header.writeUInt16LE(2, 32);
+    header.writeUInt16LE(16, 34);
+    header.write("data", 36, "latin1");
+    header.writeUInt32LE(pcm.length, 40);
+    const clicks = await t.upload(Buffer.concat([header, pcm]));
+    const work = mkdtempSync(join(tmpdir(), "sm-src-"));
+    execFileSync("ffmpeg", ["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=24:duration=3", "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-pix_fmt", "yuv420p", "-shortest", join(work, "a.mp4")]);
+    const video = await t.upload(readFileSync(join(work, "a.mp4")));
+    rmSync(work, { recursive: true, force: true });
+
+    await t.ops([{ type: "add_clip", kind: "audio", id: "music", src: clicks.url, sourceDuration: 12, duration: 12, trackId: "a2" }, { type: "add_clip", kind: "video", id: "pic", src: video.url, sourceDuration: 3, duration: 3, hasAudio: true }]);
+    const found = (await t.api("POST", `${path}/beats`, { clipId: "music" })).data as Timeline;
+    assert.ok(Math.abs(found.beats!.bpm - 100) < 1.5, `找到的是每分钟 ${found.beats?.bpm} 拍`);
+    assert.match((await t.api("POST", `${path}/beats`, { clipId: "pic" })).data.error ?? "", /没找到明显的节拍/, "一个不变的正弦音没有节拍");
+
+    // 轻量副本：后台做，做好以后比原片小，高度是 360。
+    const queued = await t.api("POST", `${path}/proxies`);
+    assert.deepEqual(queued.data.proxies.map((p: any) => [p.src, p.status]), [[video.url, "running"]]);
+    const proxy = await t.until(async () => ((await t.state()).proxies as Array<{ src: string; status: string; url?: string }>).find((p) => p.status !== "running"));
+    assert.equal(proxy.status, "ready");
+    const facts = JSON.parse(execFileSync("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height", "-of", "json", join(t.dataDir, "media", proxy.url!.slice(7))]).toString());
+    assert.equal(facts.streams[0].height, 360);
+    assert.equal((await t.api("POST", `${path}/proxies`)).data.proxies.length, 1, "做过的不重复做");
+
+    // 嵌套：另开一条时间线，把这一条整个放进去。
+    const outer = (await t.api("POST", "/api/timelines", { projectId: t.projectId, title: "外面那条" })).data as Timeline;
+    assert.match((await t.api("POST", `/api/timelines/${outer.id}/nest`, { timelineId: outer.id })).data.error, /嵌套进它自己/);
+    const nested = (await t.api("POST", `/api/timelines/${outer.id}/nest`, { timelineId: t.timeline.id })).data as Timeline;
+    const clip = nested.clips[0]!;
+    assert.deepEqual([clip.kind, clip.name, clip.duration, clip.nest!.timelineId], ["video", "嵌套：" + t.timeline.title, 12, t.timeline.id]);
+    assert.equal(clip.nest!.revision, (await t.get()).revision);
+    // 里面那条剪短以后更新：外面的片段换了文件，跟着变短。
+    await t.ops([{ type: "trim_clip", id: "music", edge: "end", to: 5 }]);
+    const refreshed = (await t.api("POST", `/api/timelines/${outer.id}/nest/${clip.id}/refresh`)).data as Timeline;
+    assert.notEqual(refreshed.clips[0]!.src, clip.src);
+    assert.deepEqual([refreshed.clips[0]!.duration, refreshed.clips[0]!.nest!.revision], [5, (await t.get()).revision]);
+  } finally {
+    t.close();
+  }
+});
+
 test("镜头表送去剪辑：按镜头顺序排上主轨，没出图的镜头跳过", async () => {
   const t = await boot({ ffmpeg: "没有", ffprobe: "没有" });
   try {

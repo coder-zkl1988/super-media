@@ -21,8 +21,19 @@ interface Data {
   references: Reference[];
   /** 从免费素材站导进来的视频，带着作者和许可。 */
   footage: Footage[];
+  /** 轻量副本：大视频转的一份小的，预览时用它，导出还是用原片。 */
+  proxies: Proxy[];
   /** 资产编号用到几了。只增不减，删掉的编号不复用。 */
   assetSeq: number;
+}
+
+export interface Proxy {
+  /** 原片的地址。 */
+  src: string;
+  status: "running" | "ready" | "failed";
+  /** 副本的地址，做好了才有。 */
+  url?: string;
+  error?: string;
 }
 
 /**
@@ -58,6 +69,7 @@ export class Store {
       transcripts: loaded.transcripts ?? [],
       productions: loaded.productions ?? [],
       references: loaded.references ?? [],
+      proxies: (loaded.proxies ?? []).filter((p) => p.status === "ready"),
       footage: loaded.footage ?? [],
       assetSeq: loaded.assetSeq ?? 0,
     };

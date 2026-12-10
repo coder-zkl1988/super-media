@@ -107,6 +107,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     productions: store.data.productions.map((p) => ({ ...p, spent: director.spent(p) })),
     references: store.data.references,
     footage: store.data.footage,
+    proxies: store.data.proxies,
     stock: stock.status(),
     timelineUndo: store.data.timelines.filter((t) => timelines.canUndo(t.id)).map((t) => t.id),
     /** 这台电脑上有没有 ffmpeg。没有就不能导出。 */
@@ -517,6 +518,14 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     return timelines.deliver(params.id!, { presets: Array.isArray(input.presets) ? input.presets.filter((p): p is string => typeof p === "string").slice(0, 12) : [], reframe: input.reframe === "fit" ? "fit" : "fill", platformLoudness: input.platformLoudness === true });
   });
   on("POST", "/api/timelines/:id/duplicate", ({ params }) => timelines.duplicate(params.id!));
+  on("POST", "/api/timelines/:id/beats", ({ params, body }) => timelines.detectBeats(params.id!, text(asObject(body).clipId)));
+  on("POST", "/api/timelines/:id/proxies", ({ params }) => ({ proxies: timelines.makeProxies(params.id!) }));
+  on("DELETE", "/api/proxies", () => (timelines.removeProxies(), { ok: true }));
+  on("POST", "/api/timelines/:id/nest", ({ params, body }) => {
+    const input = asObject(body);
+    return timelines.nest(params.id!, text(input.timelineId), { trackId: text(input.trackId) || undefined, start: typeof input.start === "number" ? input.start : undefined });
+  });
+  on("POST", "/api/timelines/:id/nest/:clip/refresh", ({ params }) => timelines.refreshNest(params.id!, params.clip!));
   on("POST", "/api/timelines/:id/comments", ({ params, body }) => timelines.addComment(params.id!, Number(asObject(body).t), text(asObject(body).text)));
   on("PATCH", "/api/timelines/:id/comments/:comment", ({ params, body }) => timelines.updateComment(params.id!, params.comment!, asObject(body)));
   on("DELETE", "/api/timelines/:id/comments/:comment", ({ params }) => timelines.removeComment(params.id!, params.comment!));

@@ -75,6 +75,8 @@ export class HandoffManager {
 const GROUPS: Array<{ id: string; label: string; test: (name: string) => boolean }> = [
   { id: "export", label: "导出的成片", test: (n) => n.startsWith("export-") },
   { id: "motion", label: "动效", test: (n) => n.startsWith("motion-") },
+  { id: "proxy", label: "轻量副本", test: (n) => n.startsWith("proxy-") },
+  { id: "nest", label: "嵌套渲染出来的", test: (n) => n.startsWith("nest-") },
   { id: "stock", label: "素材站下载的", test: (n) => n.startsWith("stock-") },
   { id: "upload", label: "导入的文件", test: (n) => n.startsWith("up-") },
   { id: "made", label: "生成的图片、视频和声音", test: () => true },
