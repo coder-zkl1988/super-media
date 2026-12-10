@@ -229,6 +229,7 @@ function Proposal({ item, proposal, session, state }: { item: Extract<ChatItem, 
         <span style={{ fontSize: 12, fontWeight: 600 }}>{proposal.status === "pending" ? `打算这样改${proposal.target === "timeline" ? "时间线" : "画布"}` : `对${proposal.target === "timeline" ? "时间线" : "画布"}的改动`}</span>
         <span className={`tag${proposal.status === "applied" ? " ok" : proposal.status === "pending" ? " ink" : ""}`}>{PROPOSAL_STATE[proposal.status]}</span>
       </div>
+      {proposal.external && <span className="tag warn" style={{ alignSelf: "flex-start" }}>这是“{proposal.external}”从外面提的，不是内置助手</span>}
       {proposal.summary && <span>{proposal.summary}</span>}
       <ol style={{ margin: 0, paddingLeft: 18, color: "var(--text-body)" }}>
         {proposal.lines.map((line, i) => (

@@ -1,3 +1,4 @@
+import type { StickerName } from "./stickers";
 /**
  * 整个产品的导航，和设计稿一一对应。
  * phase 是这个界面计划在第几阶段做（见 docs/roadmap.md）；
@@ -13,12 +14,15 @@ export interface Screen {
 
 export interface Area {
   label: string;
+  /** 导航上这个工作区的贴纸。 */
+  sticker: StickerName;
   screens: Screen[];
 }
 
 export const AREAS: Area[] = [
   {
     label: "生成",
+    sticker: "spark",
     screens: [
       { path: "/", label: "快速生成" },
       { path: "/lab", label: "创作对话" },
@@ -26,6 +30,7 @@ export const AREAS: Area[] = [
   },
   {
     label: "导演",
+    sticker: "clapper",
     screens: [
       { path: "/director", label: "制作看板" },
       { path: "/director/reference", label: "拆参考片" },
@@ -35,14 +40,16 @@ export const AREAS: Area[] = [
   },
   {
     label: "画布",
+    sticker: "nodes",
     screens: [
       { path: "/canvas", label: "节点画布" },
       { path: "/canvas/image-tools", label: "图片工具" },
-      { path: "/canvas/director-3d", label: "3D 导演台", phase: 10, will: ["摆人偶、道具、灯光和机位", "录运镜，输出参考帧和深度图"] },
+      { path: "/canvas/director-3d", label: "3D 导演台" },
     ],
   },
   {
     label: "分镜",
+    sticker: "frames",
     screens: [
       { path: "/story/scenes", label: "剧本划场" },
       { path: "/story", label: "镜头表" },
@@ -53,6 +60,7 @@ export const AREAS: Area[] = [
   },
   {
     label: "剪辑",
+    sticker: "scissors",
     screens: [
       { path: "/edit", label: "时间线" },
       { path: "/edit/transcript", label: "文字剪辑" },
@@ -65,10 +73,11 @@ export const AREAS: Area[] = [
   },
   {
     label: "资产",
+    sticker: "box",
     screens: [
       { path: "/assets", label: "资产库" },
       { path: "/assets/projects", label: "项目" },
-      { path: "/assets/import", label: "导入", phase: 10, will: ["设计稿、网址、演示稿导入"] },
+      { path: "/assets/import", label: "导入" },
     ],
   },
 ];
@@ -77,8 +86,7 @@ export const AREAS: Area[] = [
 export const SETTINGS: Screen[] = [
   { path: "/settings/models", label: "模型与接口" },
   { path: "/settings/agents", label: "智能体与技能" },
-  { path: "/settings/plugins", label: "插件与存储", phase: 10, will: ["插件市场", "存储占用、回收站、备份"] },
-  { path: "/settings/render", label: "渲染", phase: 8, will: ["本机、云端、分段并行", "渲染前检查"] },
+  { path: "/settings/plugins", label: "扩展与存储" },
 ];
 
 export const ALL_SCREENS: Screen[] = [...AREAS.flatMap((a) => a.screens), ...SETTINGS];

@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { STICKERS, STICKER_OUTLINE, type StickerName } from "./stickers";
 import { STATUS_LABEL, type Task, type TaskOutput } from "@super-media/core";
 import type { CallError } from "./api";
 
@@ -64,23 +65,28 @@ export function ErrorNote({ error }: { error: CallError | { message: string; raw
   );
 }
 
-export function Icon({ name, size = 16 }: { name: "play" | "search" | "check" | "plus"; size?: number }) {
-  const paths = {
-    play: <path d="M8 5.5v13l11-6.5z" />,
-    search: (
-      <>
-        <circle cx="11" cy="11" r="6" />
-        <path d="M20 20l-4.5-4.5" />
-      </>
-    ),
-    check: <path d="M5 12.5l4.5 4.5L19 7.5" />,
-    plus: <path d="M12 5v14M5 12h14" />,
-  };
+/**
+ * 一张贴纸。界面里原来放图标的地方都用它。
+ * 它只是装饰：旁边要有字，或者所在的按钮有 aria-label。off 表示“关着”，变灰变淡。
+ */
+export function Sticker({ name, size = 20, off = false, className = "" }: { name: StickerName; size?: number; off?: boolean; className?: string }) {
+  // 内容是构建时生成的固定字符串（apps/web/src/stickers.ts），不含任何用户输入。
+  return <svg className={`sticker${off ? " off" : ""}${className ? ` ${className}` : ""}`} width={size} height={size} viewBox="0 0 40 40" aria-hidden="true" dangerouslySetInnerHTML={{ __html: `<defs>${STICKER_OUTLINE}</defs>${STICKERS[name].body}` }} />;
+}
+
+/** 空状态：一张大贴纸加一句话，说清楚这里为什么是空的、下一步做什么。 */
+export function Empty({ sticker = "empty", children }: { sticker?: StickerName; children: ReactNode }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      {paths[name]}
-    </svg>
+    <div className="empty-state">
+      <Sticker name={sticker} size={64} />
+      <p className="muted">{children}</p>
+    </div>
   );
+}
+
+/** 老名字。新代码直接用 Sticker。 */
+export function Icon({ name, size = 16 }: { name: "play" | "search" | "check" | "plus"; size?: number }) {
+  return <Sticker name={name} size={Math.round(size * 1.35)} />;
 }
 
 /** 一个生成结果：图片、视频或声音，各用各的播放方式。 */

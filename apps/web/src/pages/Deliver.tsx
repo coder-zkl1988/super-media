@@ -428,7 +428,7 @@ function Checks({ record }: { record: ExportRecord }) {
 }
 
 function DeliveryPanel({ timeline, state }: { timeline: Timeline; state: AppState }) {
-  const [tab, setTab] = useState<"export" | "subtitles" | "credits">("export");
+  const [tab, setTab] = useState<"export" | "subtitles" | "credits" | "handoff">("export");
   return (
     <div className="stack" style={{ gap: 12 }}>
       <Seg
@@ -439,12 +439,14 @@ function DeliveryPanel({ timeline, state }: { timeline: Timeline; state: AppStat
         options={[
           { value: "export", label: "批量导出" },
           { value: "subtitles", label: "翻译和配音" },
-          { value: "credits", label: "生成内容清单" },
+          { value: "credits", label: "清单" },
+          { value: "handoff", label: "工程文件" },
         ]}
       />
       {tab === "export" && <BatchExport timeline={timeline} state={state} />}
       {tab === "subtitles" && <Localize timeline={timeline} state={state} />}
       {tab === "credits" && <Credits timeline={timeline} />}
+      {tab === "handoff" && <Handoff timeline={timeline} />}
     </div>
   );
 }
@@ -490,7 +492,7 @@ function BatchExport({ timeline, state }: { timeline: Timeline; state: AppState 
         导出这 <Num>{picked.length}</Num> 个文件
       </button>
       {waiting > 0 && <span className="meta">还有 {waiting} 个在排队或者正在导。进度在左边。</span>}
-      <div className="notice">这些是常用的画幅和清晰度，不是平台的官方要求。各平台对时长、文件大小的上限会变，上传前以平台当时的说明为准。剪映和 Premiere 的工程文件还不能导。</div>
+      <div className="notice">这些是常用的画幅和清晰度，不是平台的官方要求。各平台对时长、文件大小的上限会变，上传前以平台当时的说明为准。要在别的剪辑软件里接着改，用“工程文件”那一栏。</div>
     </>
   );
 }
@@ -654,6 +656,41 @@ function Credits({ timeline }: { timeline: Timeline }) {
       >
         {copied ? "已复制" : "复制"}
       </button>
+    </>
+  );
+}
+
+function Handoff({ timeline }: { timeline: Timeline }) {
+  const [made, setMade] = useState<{ folder: string; files: Array<{ name: string; what: string }>; notes: string[] } | null>(null);
+  const action = useAction();
+  return (
+    <>
+      <span className="meta">把这条时间线交给别的剪辑软件接着改：一份 Premiere、达芬奇、Final Cut 都认的 XML，一份剪映草稿，加上字幕文件。</span>
+      <button type="button" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={action.busy || timeline.clips.length === 0} onClick={() => void action.run(async () => setMade(await call("POST", `/api/timelines/${timeline.id}/handoff`)))}>
+        {action.busy ? "正在写…" : "写出工程文件"}
+      </button>
+      <ErrorNote error={action.error} />
+      {made && (
+        <>
+          <span className="name">写在这个文件夹里</span>
+          <span className="mono">{made.folder}</span>
+          <ul className="diff">
+            {made.files.map((f) => (
+              <li key={f.name}>
+                <span className="mono">{f.name}</span>：{f.what}
+              </li>
+            ))}
+          </ul>
+          <span className="name">带不过去的</span>
+          {made.notes.length === 0 && <span className="meta">这条时间线没有用到带不过去的东西。</span>}
+          {made.notes.map((note) => (
+            <div key={note} className="notice warn" style={{ fontWeight: 400 }}>
+              {note}
+            </div>
+          ))}
+        </>
+      )}
+      <div className="notice">带过去的只有：哪个素材、放在哪、用哪一段、多快、多响。素材没有复制，工程文件里记的是它们在这台电脑上的位置。XML 是照公开的 FCP7 XML 格式写的，剪映草稿是照 5.9 版的样子写的——两样都没有在对应的软件里实际打开验证过；新版剪映会给草稿加密，很可能认不了。</div>
     </>
   );
 }

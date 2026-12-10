@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router";
 import { OBJECT_KIND_LABEL, paragraphs, type Scene, type Script, type StoryObject } from "@super-media/core";
 import { call, useAction, useApp, type AppState } from "../api";
-import { ErrorNote, Icon, Num, Seg } from "../ui";
+import { Empty, ErrorNote, Icon, Num, Seg } from "../ui";
 
 const SCRIPT_KEY = "super-media.script";
 
@@ -141,7 +141,7 @@ function Editor({ script, state }: { script: Script; state: AppState }) {
             </div>
           </>
         ) : script.scenes.length === 0 ? (
-          <p className="muted">还没有划场。去“原文”里贴好剧本，点“智能划场”。</p>
+          <Empty sticker="frames">还没有划场。去“原文”里贴好剧本，点“智能划场”。</Empty>
         ) : (
           <>
             {script.stale && (

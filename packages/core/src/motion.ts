@@ -52,7 +52,7 @@ export interface Brand {
   text: string;
   font: BrandFont;
 }
-export const DEFAULT_BRAND: Brand = { primary: "#101314", accent: "#d6ff3f", onPrimary: "#ffffff", text: "#ffffff", font: "sans" };
+export const DEFAULT_BRAND: Brand = { primary: "#171717", accent: "#ffc53d", onPrimary: "#ffffff", text: "#ffffff", font: "sans" };
 
 const isColor = (v: unknown): v is string => typeof v === "string" && /^#[0-9a-fA-F]{6}$/.test(v);
 

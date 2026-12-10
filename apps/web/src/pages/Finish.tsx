@@ -26,7 +26,7 @@ import {
   type Word,
 } from "@super-media/core";
 import { call, upload, useAction, type AppState } from "../api";
-import { ErrorNote, Num, Seg } from "../ui";
+import { ErrorNote, Num, Seg, Sticker } from "../ui";
 import { Preview, fmt, gradeMatrix, renderText, usePlayback, useTimelinePick } from "./Edit";
 
 export type Playback = ReturnType<typeof usePlayback>;
@@ -524,12 +524,12 @@ function applyMatrix(ctx: CanvasRenderingContext2D, w: number, h: number, m: num
 function drawWave(canvas: HTMLCanvasElement | null, data: Uint8ClampedArray, w: number, h: number) {
   const ctx = canvas?.getContext("2d");
   if (!canvas || !ctx) return;
-  ctx.fillStyle = "#101314";
+  ctx.fillStyle = "#0a0a0a";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   // 10% 和 90% 两条参考线：压在线外的就是死黑和过曝。
   ctx.fillStyle = "rgba(255,255,255,0.14)";
   for (const level of [0.1, 0.5, 0.9]) ctx.fillRect(0, Math.round((1 - level) * (canvas.height - 1)), canvas.width, 1);
-  ctx.fillStyle = "rgba(214,255,63,0.22)";
+  ctx.fillStyle = "rgba(255,255,255,0.22)";
   for (let y = 0; y < h; y += 1) {
     for (let x = 0; x < w; x += 1) {
       const i = (y * w + x) * 4;
@@ -543,7 +543,7 @@ function drawHist(canvas: HTMLCanvasElement | null, data: Uint8ClampedArray) {
   const ctx = canvas?.getContext("2d");
   if (!canvas || !ctx) return;
   ctx.globalCompositeOperation = "source-over";
-  ctx.fillStyle = "#101314";
+  ctx.fillStyle = "#0a0a0a";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   const bins = [new Uint32Array(64), new Uint32Array(64), new Uint32Array(64)];
   for (let i = 0; i < data.length; i += 4) for (let c = 0; c < 3; c += 1) bins[c]![data[i + c]! >> 2]! += 1;
@@ -604,8 +604,8 @@ function Strip({ timeline, track }: { timeline: Timeline; track: Track }) {
     <article className={`strip${track.off ? " off" : ""}`}>
       <div className="row between">
         <span className="name">{track.name}</span>
-        <button type="button" className={`mini${track.off ? " on" : ""}`} title={track.off ? "这条轨停用了，点一下恢复" : "停用这条轨"} aria-pressed={!!track.off} onClick={() => void update({ off: !track.off })}>
-          停
+        <button type="button" className={`mini${track.off ? " on" : ""}`} title={track.off ? "这条轨停用了，点一下恢复" : "停用这条轨"} aria-pressed={!!track.off} aria-label={`停用轨道 ${track.name}`} onClick={() => void update({ off: !track.off })}>
+          <Sticker name="power" size={22} off={!!track.off} />
         </button>
       </div>
       <span className="meta">

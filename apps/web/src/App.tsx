@@ -1,8 +1,9 @@
-import type { ReactNode } from "react";
+import { Suspense, lazy, type ReactNode } from "react";
 import { Link, NavLink, Outlet, Route, Routes, useLocation } from "react-router";
 import { ALL_SCREENS, AREAS, SETTINGS, type Screen } from "./nav";
 import { useApp } from "./api";
-import { Icon, Num } from "./ui";
+import { Num, Sticker } from "./ui";
+import { ThemeToggle } from "./theme";
 import { QuickGenerate } from "./pages/QuickGenerate";
 import { Tasks } from "./pages/Tasks";
 import { Models } from "./pages/Models";
@@ -21,6 +22,9 @@ import { Edit } from "./pages/Edit";
 import { ColorPage, MixerPage, TranscriptPage } from "./pages/Finish";
 import { DeliveryPage, MotionPage, VersionsPage } from "./pages/Deliver";
 import { DirectorPage, FootagePage, ReferencePage, SpecialPage } from "./pages/Director";
+import { ExtendPage, ImportPage } from "./pages/Extend";
+// 3D 导演台带着一整个 three.js，用到的时候再加载，别拖慢别的页面。
+const Stage3D = lazy(() => import("./pages/Stage3D").then((m) => ({ default: m.Stage3D })));
 import { Audio } from "./pages/Audio";
 import { Character } from "./pages/Character";
 
@@ -42,6 +46,13 @@ const BUILT: Record<string, ReactNode> = {
   "/edit/mixer": <MixerPage />,
   "/edit/motion": <MotionPage />,
   "/director": <DirectorPage />,
+  "/canvas/director-3d": (
+    <Suspense fallback={<main className="lab" aria-busy="true" />}>
+      <Stage3D />
+    </Suspense>
+  ),
+  "/assets/import": <ImportPage />,
+  "/settings/plugins": <ExtendPage />,
   "/director/reference": <ReferencePage />,
   "/director/footage": <FootagePage />,
   "/director/special": <SpecialPage />,
@@ -78,7 +89,7 @@ function Shell() {
       <header className="topbar">
         <div className="topbar-side">
           <Link to="/" className="logo" aria-label="回到快速生成">
-            <Icon name="play" />
+            <Sticker name="play" size={34} />
           </Link>
           <span className="brand">多媒体工作台</span>
           {state && project && (
@@ -97,16 +108,20 @@ function Shell() {
         <nav className="areas" aria-label="工作区">
           {AREAS.map((a) => (
             <Link key={a.label} to={a.screens[0]!.path} className={a === area ? "on" : ""} aria-current={a === area ? "page" : undefined}>
+              <Sticker name={a.sticker} size={22} />
               {a.label}
             </Link>
           ))}
         </nav>
         <div className="topbar-side end">
           <NavLink to="/tasks" className={({ isActive }) => `btn${isActive ? " primary" : ""}`}>
+            <Sticker name="list" size={20} />
             任务
             {active > 0 && <span className="tag ink"><Num>{active}</Num></span>}
           </NavLink>
+          <ThemeToggle />
           <Link to="/settings/models" className={`btn${inSettings ? " primary" : ""}`}>
+            <Sticker name="gear" size={20} />
             设置
           </Link>
         </div>
