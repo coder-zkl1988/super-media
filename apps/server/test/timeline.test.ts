@@ -135,6 +135,35 @@ test("改动、撤销、版本", async () => {
   }
 });
 
+test("修剪工具、入出点和标记：走接口、存得住、撤得回", async () => {
+  const t = await boot({ ffmpeg: "没有", ffprobe: "没有" });
+  try {
+    const video = await t.upload(stubMp4(10));
+    const path = `/api/timelines/${t.timeline.id}`;
+    await t.ops([1, 2, 3].map((n) => ({ type: "add_clip", kind: "video", id: `c${n}`, src: video.url, sourceDuration: 10, offset: 3, duration: 4, name: `镜头 ${n}` })));
+    const row = async () => (await t.get()).clips.sort((a, b) => a.start - b.start).map((c) => [c.id, c.start, c.duration]);
+
+    await t.ops([{ type: "trim_clip", id: "c1", edge: "end", to: 3, ripple: true }, { type: "roll_edit", id: "c2", to: 8 }]);
+    assert.deepEqual(await row(), [["c1", 0, 3], ["c2", 3, 5], ["c3", 8, 3]]);
+    await t.ops([{ type: "slide_clip", id: "c2", start: 2 }]);
+    assert.deepEqual(await row(), [["c1", 0, 2], ["c2", 2, 5], ["c3", 7, 4]]);
+    assert.match((await t.ops([{ type: "slide_clip", id: "c1", start: 1 }])).data.error, /前后都紧挨着/);
+
+    await t.ops([{ type: "set_range", in: 1, out: 3 }, { type: "add_marker", t: 9, label: "高潮" }]);
+    let now = await t.get();
+    assert.deepEqual([now.range, now.markers!.map((m) => [m.label, m.t])], [{ in: 1, out: 3 }, [["高潮", 9]]]);
+    await t.ops([{ type: "remove_range", ripple: true }]);
+    now = await t.get();
+    assert.deepEqual([now.range, now.markers!.map((m) => m.t)], [null, [7]], "抽掉以后入出点清掉，后面的标记跟着往前");
+    assert.deepEqual(await row(), [["c1", 0, 1], ["c2", 1, 4], ["c3", 5, 4]]);
+
+    const undone = (await t.api("POST", `${path}/undo`)).data as Timeline;
+    assert.deepEqual([undone.range, undone.markers!.map((m) => m.t), undone.clips.length], [{ in: 1, out: 3 }, [9], 3]);
+  } finally {
+    t.close();
+  }
+});
+
 test("导出：真的用 ffmpeg 出一个文件，再用 ffprobe 核对长度、尺寸和声音", { skip: !hasFfmpeg && "这台机器没有 ffmpeg" }, async () => {
   const t = await boot();
   try {
