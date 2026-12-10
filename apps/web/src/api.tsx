@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
-import type { Asset, CanvasDoc, ChatSession, Footage, ModelRecord, Production, Reference, Script, StockProvider, Timeline, Transcript, Project, Provider, Settings, Task } from "@super-media/core";
+import type { Asset, CanvasDoc, ChatSession, CustomAction, ProjectTemplate, Recipe, Footage, ModelRecord, Production, Reference, Script, StockProvider, Timeline, Transcript, Project, Provider, Settings, Task } from "@super-media/core";
 
 export interface AppState {
   providers: Array<Provider & { keyHint: string }>;
@@ -25,6 +25,10 @@ export interface AppState {
   references: Reference[];
   /** 从免费素材站导进来的视频。 */
   footage: Footage[];
+  /** 自己存的动作、做过的流程、项目模板（内置的加自己存的）。 */
+  actions: CustomAction[];
+  recipes: Recipe[];
+  templates: ProjectTemplate[];
   /** 素材站的密钥填了没有（只有提示，没有密钥本身）。 */
   stock: Record<StockProvider, { hint: string }>;
   dubbing: Array<{ timelineId: string; done: number; total: number; running: boolean; notes: string[]; error?: string }>;

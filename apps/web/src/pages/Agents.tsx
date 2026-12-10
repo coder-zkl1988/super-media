@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link } from "react-router";
-import { AUTONOMY_LABEL, type Autonomy, type Skill } from "@super-media/core";
-import { call, useAction, useApp } from "../api";
+import { AUTONOMY_LABEL, type Autonomy, type CustomAction, type Recipe, type Skill } from "@super-media/core";
+import { call, useAction, useApp, type AppState } from "../api";
 import { ErrorNote, Seg } from "../ui";
 
 const AUTONOMY_NOTE: Record<Autonomy, string> = {
@@ -69,8 +69,112 @@ export function Agents() {
           ))}
           <p className="meta">技能目录每次都会告诉助手；全文只有在它决定用某一份时才去读。在快速生成里选“做法”也是用的这些。现在只能通过往 skills 文件夹放文件来加，界面里新建放在后面做。</p>
         </section>
+        <Actions state={state} />
+        <Recipes state={state} />
       </div>
     </main>
+  );
+}
+
+/** 自定义动作：自己存的一句“怎么改”，对图片用或者对文字用。 */
+function Actions({ state }: { state: AppState }) {
+  const [name, setName] = useState("");
+  const [target, setTarget] = useState<CustomAction["target"]>("image");
+  const [instruction, setInstruction] = useState("");
+  const action = useAction();
+  const canEdit = state.models.some((m) => m.category === "image" && m.enabled && m.modes.includes("image-edit"));
+  return (
+    <section className="card">
+      <div className="card-head">
+        <h2>自定义动作</h2>
+        <span className="meta">自己存的一句“怎么改”，点一下就用</span>
+      </div>
+      <p className="muted">对图片用的动作出现在每张出图结果下面（“对这张图用动作”），把这句话当改图指令发给能改图的模型。对文字用的动作出现在写提示词的地方的“小助手”里，交给对话模型改写。</p>
+      {state.actions.length === 0 && <p className="meta">还没有存过动作。</p>}
+      {state.actions.map((a) => (
+        <div key={a.id} className="row between" style={{ padding: "8px 0", borderTop: "1px solid var(--divider)", alignItems: "flex-start" }}>
+          <div className="stack" style={{ gap: 0, flex: "1 1 240px" }}>
+            <span className="row" style={{ gap: 6 }}>
+              <span className="name">{a.name}</span>
+              <span className="tag">{a.target === "image" ? "对图片用" : "对文字用"}</span>
+            </span>
+            <span className="meta">{a.instruction}</span>
+          </div>
+          <button type="button" className="btn quiet sm" disabled={action.busy} onClick={() => void action.run(() => call("DELETE", `/api/actions/${a.id}`))}>
+            删掉
+          </button>
+        </div>
+      ))}
+      <form
+        className="stack"
+        style={{ gap: 8, paddingTop: 8, borderTop: "1px solid var(--divider)" }}
+        onSubmit={(e) => {
+          e.preventDefault();
+          void action.run(async () => (await call("POST", "/api/actions", { name, target, instruction }), setName(""), setInstruction("")));
+        }}
+      >
+        <div className="row">
+          <input className="input" style={{ flex: "1 1 160px" }} aria-label="动作的名字" placeholder="名字，比如：换成冬天" value={name} onChange={(e) => setName(e.target.value)} />
+          <Seg label="对什么用" value={target} onChange={setTarget} small options={[{ value: "image", label: "对图片用" }, { value: "text", label: "对文字用" }]} />
+        </div>
+        <textarea className="input" rows={2} aria-label="要怎么改" placeholder={target === "image" ? "要怎么改这张图，比如：把季节换成冬天，地上有雪，人物穿上厚外套，其他不变" : "要怎么改这段文字，比如：改成第一人称，口语一点，不超过 40 个字"} value={instruction} onChange={(e) => setInstruction(e.target.value)} />
+        {target === "image" && !canEdit && <span className="meta">现在没有能改图的模型，对图片用的动作存了也用不了。在“模型与接口”里给一个图片模型勾上“图片编辑”。</span>}
+        <button type="submit" className="btn primary sm" style={{ alignSelf: "flex-start" }} disabled={action.busy || !name.trim() || instruction.trim().length < 4}>
+          存成动作
+        </button>
+      </form>
+      <ErrorNote error={action.error} />
+    </section>
+  );
+}
+
+/** 做过的流程：一次做成了的生成的整套参数，换一句话再做一遍。 */
+function Recipes({ state }: { state: AppState }) {
+  const { project } = useApp();
+  return (
+    <section className="card">
+      <div className="card-head">
+        <h2>做过的流程</h2>
+        <span className="meta">存下来的做法，换一句话再做一遍</span>
+      </div>
+      <p className="muted">在任何一次做成了的生成结果下面点“存成流程”，就会出现在这里。存的是那一次的整套参数（比例、数量、模型、引用的资产、带的图），再做的时候只换那句话。它只管一次生成，不是把好几步串起来的流程；好几步的做法存在画布里（画布可以导出、导入）。</p>
+      {state.recipes.length === 0 && <p className="meta">还没有存过流程。</p>}
+      {state.recipes.map((r) => (
+        <RecipeRow key={r.id} recipe={r} projectId={project?.id} />
+      ))}
+    </section>
+  );
+}
+
+function RecipeRow({ recipe, projectId }: { recipe: Recipe; projectId?: string }) {
+  const [prompt, setPrompt] = useState("");
+  const [done, setDone] = useState(false);
+  const action = useAction();
+  const was = String((recipe.request as { prompt?: unknown }).prompt ?? "");
+  return (
+    <div className="stack" style={{ gap: 6, padding: "8px 0", borderTop: "1px solid var(--divider)" }}>
+      <div className="row between">
+        <span className="row" style={{ gap: 6 }}>
+          <span className="name">{recipe.name}</span>
+          <span className="tag">{{ image: "图片", video: "视频", speech: "配音", music: "音乐" }[recipe.kind]}</span>
+        </span>
+        <span className="meta">
+          {recipe.summary}
+          {recipe.modelName ? ` · 当时用的 ${recipe.modelName}` : ""} · 用过 {recipe.uses} 次
+        </span>
+      </div>
+      <div className="row">
+        <input className="input sm" style={{ flex: "1 1 260px" }} aria-label="这次换成什么" placeholder={`这次换成什么（不写就用原来那句：${was.slice(0, 30)}）`} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+        <button type="button" className="btn sm" disabled={action.busy} onClick={() => void action.run(async () => (await call("POST", `/api/recipes/${recipe.id}/run`, { projectId, prompt }), setDone(true), setPrompt("")))}>
+          再做一遍
+        </button>
+        <button type="button" className="btn quiet sm" disabled={action.busy} onClick={() => void action.run(() => call("DELETE", `/api/recipes/${recipe.id}`))}>
+          删掉
+        </button>
+      </div>
+      {done && <span className="meta">已经开始了，结果在“任务”里看。</span>}
+      <ErrorNote error={action.error} />
+    </div>
   );
 }
 

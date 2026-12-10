@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync, chmodSync } from "n
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ExportRecord } from "./timeline";
-import { DEFAULT_SETTINGS, type Asset, type CanvasDoc, type ChatSession, type Footage, type Production, type Reference, type Script, type Timeline, type Transcript, type ModelRecord, type Project, type Provider, type Settings, type Task } from "@super-media/core";
+import { DEFAULT_SETTINGS, type Asset, type CanvasDoc, type CustomAction, type ProjectTemplate, type Recipe, type ChatSession, type Footage, type Production, type Reference, type Script, type Timeline, type Transcript, type ModelRecord, type Project, type Provider, type Settings, type Task } from "@super-media/core";
 
 interface Data {
   providers: Provider[];
@@ -23,6 +23,10 @@ interface Data {
   footage: Footage[];
   /** 轻量副本：大视频转的一份小的，预览时用它，导出还是用原片。 */
   proxies: Proxy[];
+  /** 用户自己存的动作、做过的流程、自己存的项目模板。 */
+  actions: CustomAction[];
+  recipes: Recipe[];
+  templates: ProjectTemplate[];
   /** 资产编号用到几了。只增不减，删掉的编号不复用。 */
   assetSeq: number;
 }
@@ -71,6 +75,9 @@ export class Store {
       references: loaded.references ?? [],
       proxies: (loaded.proxies ?? []).filter((p) => p.status === "ready"),
       footage: loaded.footage ?? [],
+      actions: loaded.actions ?? [],
+      recipes: loaded.recipes ?? [],
+      templates: loaded.templates ?? [],
       assetSeq: loaded.assetSeq ?? 0,
     };
     // 至少要有一个项目，任务、资产、对话都挂在项目下面。

@@ -17,7 +17,19 @@ import {
   readImageInfo,
   parseSkill,
   ASSET_KIND_LABEL,
+  ASSIST_ASKS,
+  PROJECT_TEMPLATES,
+  assistMessage,
+  readAction,
+  readAssist,
   readTraits,
+  selectModel,
+  type AssistPurpose,
+  type CustomAction,
+  type Project,
+  type Task,
+  type ProjectTemplate,
+  type Recipe,
   type Asset,
   type AssetKind,
   type Category,
@@ -27,7 +39,7 @@ import {
   type Skill,
   type VideoModeId,
 } from "@super-media/core";
-import { ApiError, listModels } from "./openai";
+import { ApiError, chat, listModels } from "./openai";
 import { Store } from "./store";
 import { RequestError, TaskManager } from "./tasks";
 import { verifyChatModel } from "./verify";
@@ -111,6 +123,9 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     references: store.data.references,
     footage: store.data.footage,
     proxies: store.data.proxies,
+    actions: store.data.actions,
+    recipes: store.data.recipes,
+    templates: [...PROJECT_TEMPLATES, ...store.data.templates],
     stock: stock.status(),
     timelineUndo: store.data.timelines.filter((t) => timelines.canUndo(t.id)).map((t) => t.id),
     /** 这台电脑上有没有 ffmpeg。没有就不能导出。 */
@@ -343,10 +358,149 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     const input = asObject(body);
     const name = text(input.name);
     if (!name) throw new RequestError("给项目起个名字。");
-    const created = { id: randomUUID().slice(0, 8), name, note: text(input.note), createdAt: new Date().toISOString(), archived: false };
+    // 可以照一个模板建：模板带着的说明、品牌、资产和起步稿一起带过来。
+    const templateId = text(input.templateId);
+    const template = templateId ? [...PROJECT_TEMPLATES, ...store.data.templates].find((t) => t.id === templateId) : undefined;
+    if (templateId && !template) throw new RequestError("找不到这个模板。");
+    const created: Project = { id: randomUUID().slice(0, 8), name, note: text(input.note) || template?.note || "", createdAt: new Date().toISOString(), archived: false, ...(template?.brand ? { brand: structuredClone(template.brand) } : {}) };
     store.data.projects.unshift(created);
+    for (const a of [...(template?.assets ?? [])].reverse()) {
+      // 模板里的图是本机媒体目录里的文件；文件已经不在了的图不带。
+      const keep = (url: string | undefined) => (url && existsSync(join(store.mediaDir, basename(url))) ? url : undefined);
+      store.data.assets.unshift({ ...structuredClone(a), images: a.images.flatMap((u) => keep(u) ?? []), sheet: keep(a.sheet), id: randomUUID().slice(0, 8), code: store.nextAssetCode(), projectId: created.id, rating: 0, createdAt: created.createdAt });
+    }
     saved();
+    if (template?.script) story.update(story.create(created.id, template.script.title, template.script.text).id, { ratio: template.script.ratio });
     return created;
+  });
+
+  // ---- 项目模板 ----
+  on("POST", "/api/templates", ({ body }) => {
+    const input = asObject(body);
+    const from = project(text(input.projectId));
+    const name = text(input.name).slice(0, 30);
+    if (!name) throw new RequestError("给模板起个名字。");
+    if (store.data.templates.length >= 30) throw new RequestError("自己存的模板最多 30 个。先删掉几个不用的。");
+    const assets = store.data.assets.filter((a) => a.projectId === from.id && !a.deletedAt).slice(0, 60);
+    const script = store.data.scripts.find((s) => s.projectId === from.id && s.text.trim());
+    const made: ProjectTemplate = {
+      id: `tpl-${randomUUID().slice(0, 8)}`,
+      name,
+      does: text(input.does).slice(0, 80) || `照“${from.name}”存的`,
+      builtin: false,
+      note: from.note,
+      ...(from.brand ? { brand: structuredClone(from.brand) } : {}),
+      assets: assets.map((a) => ({ kind: a.kind, name: a.name, description: a.description, tags: [...a.tags], images: [...a.images], sheet: a.sheet, traits: a.traits, voice: a.voice, folder: a.folder })),
+      ...(input.withScript === true && script ? { script: { title: script.title, text: script.text.slice(0, 20_000), ratio: script.ratio } } : {}),
+      createdAt: new Date().toISOString(),
+    };
+    store.data.templates.unshift(made);
+    saved();
+    return made;
+  });
+  on("DELETE", "/api/templates/:id", ({ params }) => {
+    if (PROJECT_TEMPLATES.some((t) => t.id === params.id)) throw new RequestError("内置的模板不能删。");
+    const before = store.data.templates.length;
+    store.data.templates = store.data.templates.filter((t) => t.id !== params.id);
+    if (store.data.templates.length === before) throw new RequestError("找不到这个模板。");
+    saved();
+    return { ok: true };
+  });
+
+  // ---- 自定义动作 ----
+  const read = <T>(make: () => T): T => {
+    try {
+      return make();
+    } catch (error) {
+      throw new RequestError(error instanceof Error ? error.message : String(error));
+    }
+  };
+  on("POST", "/api/actions", ({ body }) => {
+    if (store.data.actions.length >= 50) throw new RequestError("自己存的动作最多 50 个。先删掉几个不用的。");
+    const made: CustomAction = { id: `act-${randomUUID().slice(0, 8)}`, ...read(() => readAction(body)), createdAt: new Date().toISOString() };
+    if (store.data.actions.some((a) => a.name === made.name && a.target === made.target)) throw new RequestError("已经有一个同名的动作了。");
+    store.data.actions.unshift(made);
+    saved();
+    return made;
+  });
+  on("DELETE", "/api/actions/:id", ({ params }) => {
+    store.data.actions = store.data.actions.filter((a) => a.id !== params.id);
+    saved();
+    return { ok: true };
+  });
+  /** 对一张图用一个动作：把动作里那句话当改图的指令。 */
+  on("POST", "/api/actions/:id/run", ({ params, body }) => {
+    const input = asObject(body);
+    const action = store.data.actions.find((a) => a.id === params.id);
+    if (!action) throw new RequestError("找不到这个动作。");
+    if (action.target !== "image") throw new RequestError("这个动作是对文字用的，在写提示词的地方点“小助手”用它。");
+    if (!store.data.models.some((m) => m.category === "image" && m.enabled && m.modes.includes("image-edit"))) throw new RequestError("对图片用的动作要一个能改图的模型。在“设置 · 模型与接口”里给一个图片模型勾上“图片编辑”。");
+    const source = `/media/${basename(tasks.mediaFile(text(input.source)))}`;
+    return tasks.createImage({ prompt: action.instruction, ratio: text(input.ratio) || "1:1", count: 1, modelId: "auto", rewrite: false, edit: { tool: "reference", source } }, { projectId: text(input.projectId) || undefined });
+  });
+
+  // ---- 小助手：在写提示词的地方帮着改一段文字 ----
+  on("POST", "/api/assist", async ({ body }) => {
+    const input = asObject(body);
+    const original = typeof input.text === "string" ? input.text.trim().slice(0, 8000) : "";
+    if (!original) throw new RequestError("先写点东西，小助手才有得改。");
+    const mine = store.data.actions.find((a) => a.id === input.actionId && a.target === "text");
+    const ask = ASSIST_ASKS.find((a) => a.id === input.askId)?.ask ?? mine?.instruction ?? text(input.ask).slice(0, 500);
+    if (!ask) throw new RequestError("选一种改法，或者写一句想怎么改。");
+    const { models, settings, providers } = store.data;
+    const model = selectModel(models, { category: "chat", mode: "text", preference: settings.preference.chat }).chosen?.model;
+    const provider = model && providers.find((x) => x.id === model.providerId);
+    const apiKey = model && store.key(model.providerId);
+    if (!model || !provider || !apiKey) throw new RequestError("小助手需要一个对话模型。去“设置 · 模型与接口”接一个。");
+    const purpose = (["image", "video", "speech", "text"] as const).find((p) => p === input.purpose) ?? ("text" as AssistPurpose);
+    const answer = (await chat({ baseUrl: provider.baseUrl, apiKey }, model.name, [{ role: "user", content: assistMessage(original, ask, purpose) }], { timeoutMs: 60_000 })).text;
+    return { text: read(() => readAssist(answer, original)), model: model.name };
+  });
+
+  // ---- 做过的流程 ----
+  on("POST", "/api/recipes", ({ body }) => {
+    const input = asObject(body);
+    const task = tasks.tasks.find((t) => t.id === text(input.taskId));
+    if (!task) throw new RequestError("找不到这个任务。");
+    if (task.status !== "succeeded") throw new RequestError("只有做成了的任务才能存成流程。");
+    if (task.kind === "voice") throw new RequestError("克隆声音和设计音色不能存成流程。");
+    if (store.data.recipes.length >= 100) throw new RequestError("存下来的流程最多 100 个。先删掉几个不用的。");
+    const r = task.request;
+    const how = task.kind === "image" ? (r.edit ? `改图（${imageTool(r.edit.tool)?.label ?? r.edit.tool}）` : "文生图") : task.kind === "video" ? (r.video?.tool ? "改已有的视频" : `视频（${r.video?.mode ?? ""}，${r.video?.seconds ?? 5} 秒）`) : task.kind === "speech" ? `配音（${r.speech?.voice || "默认音色"}）` : `音乐（${r.music?.seconds ?? 30} 秒）`;
+    const made: Recipe = {
+      id: `rcp-${randomUUID().slice(0, 8)}`,
+      name: text(input.name).slice(0, 30) || r.prompt.slice(0, 20),
+      kind: task.kind,
+      request: structuredClone(r) as unknown as Record<string, unknown>,
+      summary: `${how} · ${r.ratio}${r.assetIds?.length ? ` · 引用 ${r.assetIds.length} 个资产` : ""}`,
+      modelName: store.data.models.find((m) => m.id === task.decision.modelId)?.name ?? "",
+      createdAt: new Date().toISOString(),
+      uses: 0,
+    };
+    store.data.recipes.unshift(made);
+    saved();
+    return made;
+  });
+  on("DELETE", "/api/recipes/:id", ({ params }) => {
+    store.data.recipes = store.data.recipes.filter((r) => r.id !== params.id);
+    saved();
+    return { ok: true };
+  });
+  /** 照存下来的流程再做一遍：参数都照旧，只把那句话换成新的。引用的资产、带的图要是不在了，会说清楚。 */
+  on("POST", "/api/recipes/:id/run", ({ params, body }) => {
+    const input = asObject(body);
+    const recipe = store.data.recipes.find((r) => r.id === params.id);
+    if (!recipe) throw new RequestError("找不到这个流程。");
+    const request = structuredClone(recipe.request) as unknown as Task["request"];
+    if (text(input.prompt)) request.prompt = text(input.prompt);
+    // 当时指定的模型不在了或者停用了，就让程序另挑。
+    if (!store.data.models.some((m) => m.id === request.modelId && m.enabled)) request.modelId = "auto";
+    const gone = (request.assetIds ?? []).filter((id) => !store.data.assets.some((a) => a.id === id && !a.deletedAt));
+    if (gone.length) throw new RequestError(`这个流程引用的资产有 ${gone.length} 个已经不在了，照着做不出原来的效果。删掉这个流程，或者把资产从回收站恢复。`);
+    const task = tasks.again(recipe.kind, request, { projectId: text(input.projectId) || undefined });
+    recipe.uses += 1;
+    saved();
+    return task;
   });
   on("PATCH", "/api/projects/:id", ({ params, body }) => {
     const p = project(params.id!);
@@ -432,6 +586,8 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     if (typeof input.image === "string") a.images = input.image ? [`/media/${basename(tasks.mediaFile(input.image))}`, ...a.images.filter((u) => u !== input.image)].slice(0, 12) : a.images;
     if (typeof input.sheet === "string") a.sheet = input.sheet ? `/media/${basename(tasks.mediaFile(input.sheet))}` : undefined;
     if (typeof input.voiceRef === "string") a.voiceRef = input.voiceRef || undefined;
+    if (typeof input.folder === "string") a.folder = input.folder.trim().replace(/[\\/]+/g, " ").slice(0, 30) || undefined;
+    if (typeof input.starred === "boolean") a.starred = input.starred || undefined;
     if (input.traits !== undefined) a.traits = readTraits(input.traits);
     // 造型：加一套（名字加一张已经在本机的图），改一套的名字和说明，或者删一套。
     const look = input.look === undefined ? null : asObject(input.look);

@@ -283,6 +283,15 @@ export class TaskManager extends EventEmitter {
     return this.createImage(task.request, options);
   }
 
+  /** 照一份存下来的请求再做一遍。种类决定走哪一种生成。 */
+  again(kind: Task["kind"], request: ImageRequest, options: TaskOptions): Task {
+    if (kind === "video") return this.createVideo(request, options);
+    if (kind === "speech") return this.createSpeech(request, options);
+    if (kind === "music") return this.createMusic(request, options);
+    if (kind === "image") return this.createImage(request, options);
+    throw new RequestError("这种任务不能照着再做。");
+  }
+
   /** 从几个候选里选定一个。 */
   pick(id: string, index: number): Task {
     const task = this.find(id);
