@@ -1,7 +1,7 @@
 import type { Readable } from "node:stream";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -18,6 +18,8 @@ import {
   reframeFilters,
   renderPlan,
   verifyDelivery,
+  readDetectors,
+  type FinalReview,
   type Check,
   type DeliveryPreset,
   type Reframe,
@@ -471,6 +473,28 @@ export class TimelineManager {
   /** 用 ffmpeg 的 ebur128 量一个文件的整体响度和峰值。 */
   measureLoudness(file: string): Promise<{ loudness: number; peak: number } | null> {
     return this.run(["-hide_banner", "-nostats", "-i", file, "-af", "ebur128=peak=true", "-f", "null", "-"]).then(readLoudness);
+  }
+
+  /**
+   * 成片导出后的自检：跑一遍黑屏、卡住、静音三个检测器，再在 10%、35%、65%、90% 的地方各抽一帧存下来给人看。
+   * 只说查到了什么，不判断画面好不好看。
+   */
+  async finalReview(url: string, seconds: number, expectAudio: boolean, expectMotion = true): Promise<FinalReview> {
+    if (!this.ffmpeg.available) return { frames: [], checks: [], skipped: "这台电脑上没有 ffmpeg，没法自检。" };
+    const file = this.tasks.mediaFile(url);
+    const log = await this.run(["-hide_banner", "-nostats", "-i", file, "-vf", `blackdetect=d=0.5:pix_th=0.10${expectMotion ? ",freezedetect=n=0.001:d=3" : ""}`, ...(expectAudio ? ["-af", "silencedetect=n=-50dB:d=4"] : ["-an"]), "-f", "null", "-"]);
+    const frames: FinalReview["frames"] = [];
+    const tag = id();
+    for (const [i, share] of [0.1, 0.35, 0.65, 0.9].entries()) {
+      const at = Math.round(seconds * share * 100) / 100;
+      const jpeg = await this.grabFrame(file, at, 640);
+      if (!jpeg) continue;
+      const name = `review-${tag}-${i + 1}.jpg`;
+      writeFileSync(join(this.store.mediaDir, name), jpeg);
+      frames.push({ url: `/media/${name}`, at });
+    }
+    if (!log) return { frames, checks: [], skipped: "检测没有跑成（ffmpeg 报错了），只抽了几帧。" };
+    return { frames, checks: readDetectors(log, seconds, expectAudio, expectMotion) };
   }
 
   /** 从视频里取一帧，缩小成 JPEG。取不出来返回 null。 */

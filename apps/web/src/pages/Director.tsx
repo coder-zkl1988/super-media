@@ -1,6 +1,6 @@
 import { useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router";
-import { STAGES, STOCK_PROVIDERS, stageIndex, type Concept, type Production, type Reference, type StockHit, type StockProvider } from "@super-media/core";
+import { PIPELINES, STAGES, STOCK_PROVIDERS, pipelineOf, stageIndex, type SlideshowRisk, type Concept, type Production, type Reference, type StockHit, type StockProvider } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState } from "../api";
 import { ErrorNote, Num, Seg } from "../ui";
 import { voicesOf } from "./Audio";
@@ -45,6 +45,13 @@ function NewProduction({ state, projectId, onMade, reference }: { state: AppStat
   const speech = state.models.find((m) => m.enabled && m.category === "speech" && m.modes.includes("tts"));
   const voices = voicesOf(speech);
   const [voice, setVoice] = useState(voices[0] ?? "");
+  const [pipeline, setPipeline] = useState<string>("narrated");
+  const [sources, setSources] = useState("");
+  const [searchUrl, setSearchUrl] = useState(state.settings.searchUrl ?? "");
+  const saving = useAction();
+  const line = pipelineOf(pipeline);
+  const hasVideo = state.models.some((m) => m.enabled && m.category === "video" && m.modes.includes("first-frame"));
+  const hasMusic = state.models.some((m) => m.enabled && m.category === "music" && m.modes.includes("music"));
   const action = useAction();
   const hasChat = state.models.some((m) => m.enabled && m.category === "chat");
   const hasImage = state.models.some((m) => m.enabled && m.category === "image");
@@ -57,6 +64,40 @@ function NewProduction({ state, projectId, onMade, reference }: { state: AppStat
         <label htmlFor="dir-brief">想做什么</label>
         <textarea id="dir-brief" className="input" style={{ height: 84, padding: "10px 12px" }} placeholder="比如：给第一次冬天露营的人讲讲怎么保暖，轻松一点，别像说明书" value={brief} onChange={(e) => setBrief(e.target.value)} />
       </div>
+      <div className="field">
+        <label htmlFor="dir-line">按哪种做法</label>
+        <select id="dir-line" className="input" value={pipeline} onChange={(e) => setPipeline(e.target.value)}>
+          {PIPELINES.map((x) => (
+            <option key={x.id} value={x.id}>
+              {x.label}
+            </option>
+          ))}
+        </select>
+        <span className="meta">{line.does}。</span>
+        {line.video && !hasVideo && <div className="notice warn" style={{ fontWeight: 400 }}>还没有能“图生视频”的模型（视频模型勾上“首帧”）。照这样做的话，镜头会退回成静态图加推拉。</div>}
+        {line.music && !hasMusic && <div className="notice warn" style={{ fontWeight: 400 }}>还没有能生成音乐的模型。照这样做的话，片子不会有配乐。</div>}
+      </div>
+      <details>
+        <summary>给研究这一步找资料（可以不给）</summary>
+        <div className="stack" style={{ marginTop: 8 }}>
+          <div className="field">
+            <label htmlFor="dir-sources">网址，或者直接贴一段资料</label>
+            <textarea id="dir-sources" className="input" style={{ height: 84, padding: "10px 12px" }} placeholder={"https://……（最多 5 个网址，一行一个）\n也可以直接贴一段文字"} value={sources} onChange={(e) => setSources(e.target.value)} />
+            <span className="meta">程序会把这些网页读成文字交给模型，要点后面会标出来自哪一份。要登录才能看的、内容靠脚本加载的网页读不到，读不到的会告诉你。</span>
+          </div>
+          <div className="field">
+            <label htmlFor="dir-search">搜索服务的地址（可以不填）</label>
+            <div className="row">
+              <input id="dir-search" className="input" style={{ flex: "1 1 320px" }} placeholder="https://你的搜索服务/search?q={q}&format=json" value={searchUrl} onChange={(e) => setSearchUrl(e.target.value)} />
+              <button type="button" className="btn sm" disabled={saving.busy || searchUrl.trim() === (state.settings.searchUrl ?? "")} onClick={() => void saving.run(() => call("PUT", "/api/settings", { searchUrl }))}>
+                存下来
+              </button>
+            </div>
+            <span className="meta">本程序自己不带搜索。填一个返回 JSON 的搜索接口（比如自己搭的 SearXNG），{"{q}"} 会被换成你写的那句话；填了以后每次研究会搜一下，读前 3 个结果。{state.settings.searchUrl ? "现在已经填了。" : "现在没填，所以不会去搜。"}</span>
+            <ErrorNote error={saving.error} />
+          </div>
+        </div>
+      </details>
       <div className="row">
         <label className="pill">
           大概多长
@@ -76,9 +117,9 @@ function NewProduction({ state, projectId, onMade, reference }: { state: AppStat
             ))}
           </select>
         </label>
-        <label className="pill">
+        <label className="pill" style={line.narration ? undefined : { opacity: 0.5 }}>
           旁白
-          <select value={voice} onChange={(e) => setVoice(e.target.value)}>
+          <select value={line.narration ? voice : ""} disabled={!line.narration} onChange={(e) => setVoice(e.target.value)}>
             <option value="">不要旁白</option>
             {voices.map((v) => (
               <option key={v} value={v}>
@@ -95,9 +136,9 @@ function NewProduction({ state, projectId, onMade, reference }: { state: AppStat
       )}
       {hasChat && !hasImage && <div className="notice warn">还没有能出图的模型。可以先走到脚本那一步，但画面出不了。</div>}
       {!speech && <span className="meta">没有接配音模型，所以只能做不带旁白的。</span>}
-      <span className="meta">画面是一张张生成的图，加上缓慢的推拉。现在不会自动出动态视频——要的话，做完之后去“分镜”里给镜头单独出。研究这一步不联网，只用模型自己知道的，拿不准的地方它会列出来让你核实。</span>
+      <span className="meta">没给资料、也没填搜索服务的话，研究这一步不联网，只用模型自己知道的，拿不准的地方它会列出来让你核实。</span>
       <ErrorNote error={action.error} />
-      <button type="button" className="btn primary lg" style={{ alignSelf: "flex-start" }} disabled={action.busy || !hasChat || brief.trim().length < 4} onClick={() => void action.run(async () => onMade((await call<Production>("POST", "/api/productions", { projectId, brief, seconds, ratio, voice, reference: reference ? { id: reference.id, approach: reference.approach } : undefined })).id))}>
+      <button type="button" className="btn primary lg" style={{ alignSelf: "flex-start" }} disabled={action.busy || !hasChat || brief.trim().length < 4} onClick={() => void action.run(async () => onMade((await call<Production>("POST", "/api/productions", { projectId, brief, seconds, ratio, voice, pipeline, sources, reference: reference ? { id: reference.id, approach: reference.approach } : undefined })).id))}>
         开始
       </button>
     </section>
@@ -176,6 +217,7 @@ function Board({ p, state }: { p: Made; state: AppState }) {
                 </li>
               ))}
             </ol>
+            {p.risk && <Risk risk={p.risk} />}
             <span className="meta">
               想改某个镜头，直接去<Link to="/story">分镜</Link>里改（加、删、改画面和旁白都行），改完回来点通过。到这里还没有花钱。
             </span>
@@ -229,10 +271,39 @@ function Board({ p, state }: { p: Made; state: AppState }) {
           </section>
         )}
 
+        {p.review && (
+          <section className="card">
+            <h2>成片自检</h2>
+            <span className="meta">导出以后把文件读回来查的。只查机器查得出来的：黑屏、画面卡住、长时间没声音。画面内容对不对，看下面抽的几帧。</span>
+            {p.review.skipped && <div className="notice warn" style={{ fontWeight: 400 }}>{p.review.skipped}</div>}
+            {p.review.checks.length > 0 && (
+              <ul className="diff">
+                {p.review.checks.map((c) => (
+                  <li key={c.label}>
+                    <span className={`tag ${c.ok ? "ok" : "bad"}`}>{c.ok ? "没问题" : "有问题"}</span> {c.label}：{c.note}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {p.review.frames.length > 0 && (
+              <div className="row" style={{ alignItems: "flex-start" }}>
+                {p.review.frames.map((f) => (
+                  <figure key={f.url} className="stack" style={{ margin: 0, flex: "1 1 140px", gap: 4 }}>
+                    <img src={f.url} alt={`成片第 ${f.at} 秒的画面`} style={{ width: "100%", borderRadius: 8, background: "var(--ink)" }} />
+                    <figcaption className="meta">第 {f.at} 秒</figcaption>
+                  </figure>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
         {p.research && (
           <section className="card">
             <h2>研究的结论</h2>
-            <span className="meta">没有联网查证，只用了模型自己知道的。</span>
+            <span className="meta">
+              {p.research.sources?.some((x) => x.ok) ? `读了 ${p.research.sources.filter((x) => x.ok).length} 份资料，要点后面方括号里的数字是资料的编号。资料说得对不对，程序没有核实。` : "没有联网查证，只用了模型自己知道的。"}
+            </span>
             <p className="muted">给谁看：{p.research.audience}</p>
             <div className="chips">
               {p.research.points.map((x) => (
@@ -242,6 +313,26 @@ function Board({ p, state }: { p: Made; state: AppState }) {
               ))}
             </div>
             {p.research.unsure.length > 0 && <div className="notice warn" style={{ fontWeight: 400 }}>模型自己拿不准、需要你核实的：{p.research.unsure.join("；")}</div>}
+            {p.research.sources && (
+              <ol className="diff" style={{ paddingLeft: 0, listStyle: "none" }}>
+                {p.research.sources.map((x) => (
+                  <li key={x.n}>
+                    <span className="tag">{x.n}</span> <span className={`tag ${x.ok ? (x.cited ? "ok" : "") : "bad"}`}>{x.ok ? (x.cited ? "用上了" : "读了，没引用") : "没读到"}</span>{" "}
+                    {x.url ? (
+                      <a href={x.url} target="_blank" rel="noreferrer noopener">
+                        {x.title}
+                      </a>
+                    ) : (
+                      x.title
+                    )}
+                    <span className="meta">
+                      {" "}
+                      · {{ given: "你给的网址", pasted: "你贴的", search: "搜到的" }[x.from]} · {x.note}
+                    </span>
+                  </li>
+                ))}
+              </ol>
+            )}
           </section>
         )}
       </div>
@@ -261,6 +352,28 @@ function Board({ p, state }: { p: Made; state: AppState }) {
         </ol>
       </aside>
     </>
+  );
+}
+
+/** 按镜头表估的“像不像幻灯片”。只是提醒，不拦着。 */
+function Risk({ risk }: { risk: SlideshowRisk }) {
+  const tone = risk.average >= 3.5 ? "bad" : risk.average >= 2.5 ? "warn" : "ok";
+  return (
+    <div className="stack" style={{ gap: 6 }}>
+      <div className="row" style={{ gap: 8 }}>
+        <span className={`tag ${tone}`}>像不像幻灯片：{risk.verdict}</span>
+        <span className="meta">
+          <Num>{risk.average.toFixed(1)}</Num> 分（0 最好，5 最差）。只按镜头表算的，没有看画面。
+        </span>
+      </div>
+      <ul className="diff">
+        {risk.dimensions.map((d) => (
+          <li key={d.label}>
+            <b>{d.label}</b> <Num>{d.score}</Num>：{d.reason}
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 
