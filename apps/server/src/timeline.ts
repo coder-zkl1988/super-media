@@ -593,6 +593,13 @@ export class TimelineManager {
     return { frames, checks: readDetectors(log, seconds, expectAudio, expectMotion) };
   }
 
+  /** 从视频里取一帧存成 PNG（最宽 1920，不放大），给改图用。取不出来返回 null。 */
+  grabStill(file: string, at: number): Promise<Buffer | null> {
+    return new Promise((resolve) => {
+      execFile(this.bin.ffmpeg, ["-hide_banner", "-loglevel", "error", "-ss", String(at), "-i", file, "-frames:v", "1", "-vf", "scale='min(1920,iw)':-2", "-f", "image2pipe", "-c:v", "png", "-"], { timeout: 30_000, encoding: "buffer", maxBuffer: 64 * 1024 * 1024 }, (error, stdout) => resolve(error || stdout.length === 0 ? null : stdout));
+    });
+  }
+
   /** 从视频里取一帧，缩小成 JPEG。取不出来返回 null。 */
   grabFrame(file: string, at: number, width = 512): Promise<Buffer | null> {
     return new Promise((resolve) => {

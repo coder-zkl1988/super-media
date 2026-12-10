@@ -3,7 +3,7 @@ import { Link } from "react-router";
 import { CAMERA_MOVES, VIDEO_MODES, VIDEO_TOOLS, estimateCost, gate, selectModel, videoModeBlocked, videoToolBlocked, type Project, type VideoModeId } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState, type Uploaded } from "../api";
 import { AudioSlot, Helper, ImageList, ImageSlot, LookPicks } from "../pickers";
-import { ErrorNote, Money, Num, Seg, Switch } from "../ui";
+import { ErrorNote, Money, Num, Seg, StatusTag, Switch } from "../ui";
 import { ResultCard } from "./QuickGenerate";
 
 const RATIOS = ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"];
@@ -252,6 +252,10 @@ function VideoEdit({ state, project }: { state: AppState; project: Project }) {
   const [from, setFrom] = useState(0);
   const [to, setTo] = useState(2);
   const [modelId, setModelId] = useState("auto");
+  // “改一帧，套用整段”可以一步做完：在视频里停在某一帧，写一句怎么改，程序先改图再接着套用整段。
+  const [oneStep, setOneStep] = useState(true);
+  const [at, setAt] = useState(0);
+  const [instruction, setInstruction] = useState("");
   const picker = useRef<HTMLInputElement>(null);
   const action = useAction();
   const uploading = useAction();
@@ -270,11 +274,31 @@ function VideoEdit({ state, project }: { state: AppState; project: Project }) {
     .slice(0, 12);
   const seconds = Math.max(1, Math.round(source?.seconds ?? 5));
   const estimate = model ? estimateCost(model, seconds) : null;
-  const missing = !source ? "先选一段视频。" : tool.required.includes("prompt") && !prompt.trim() ? "这个工具要写一句话。" : tool.required.includes("image") && !image ? "这个工具还要一张图。" : ranged && to - from < 0.2 ? "结束要比开始晚至少 0.2 秒。" : null;
+  const framed = tool.id === "restyle" && oneStep;
+  const canEditImage = state.models.some((m) => m.category === "image" && m.enabled && m.modes.includes("image-edit"));
+  const missing = !source
+    ? "先选一段视频。"
+    : framed
+      ? !canEditImage
+        ? "一步做完还要一个能改图的模型（图片模型勾上“图片编辑”）。"
+        : instruction.trim().length < 2
+          ? "写一句这一帧要怎么改。"
+          : null
+      : tool.required.includes("prompt") && !prompt.trim()
+        ? "这个工具要写一句话。"
+        : tool.required.includes("image") && !image
+          ? "这个工具还要一张图。"
+          : ranged && to - from < 0.2
+            ? "结束要比开始晚至少 0.2 秒。"
+            : null;
+  // 一步做完的那几次：先是改图的任务，接着是套用整段的视频任务。
+  const chains = state.tasks.filter((t) => t.next?.kind === "restyle" && t.projectId === project.id).slice(0, 4);
 
   const submit = () =>
     action.run(() =>
-      call("POST", "/api/generate/video", {
+      framed
+        ? call("POST", "/api/video-tools/restyle-frame", { projectId: project.id, source: source!.url, at, instruction, prompt })
+        : call("POST", "/api/generate/video", {
         projectId: project.id,
         tool: tool.id,
         source: source!.url,
@@ -313,7 +337,8 @@ function VideoEdit({ state, project }: { state: AppState; project: Project }) {
         <>
           <div className="stack">
             <span className="meta">要改的视频</span>
-            {source && <video src={source.url} controls preload="metadata" style={{ width: "100%", maxHeight: 220, background: "var(--stage)", borderRadius: "var(--radius-md)" }} aria-label="要改的视频" />}
+            {/* 停在哪一帧就记下第几秒：“改一帧，套用整段”一步做完时取的就是这一帧。 */}
+            {source && <video src={source.url} controls preload="metadata" style={{ width: "100%", maxHeight: 220, background: "var(--stage)", borderRadius: "var(--radius-md)" }} aria-label="要改的视频" onSeeked={(e) => setAt(Math.round(e.currentTarget.currentTime * 100) / 100)} onPause={(e) => setAt(Math.round(e.currentTarget.currentTime * 100) / 100)} />}
             <div className="row">
               {made.length > 0 && (
                 <label className="pill">
@@ -350,7 +375,30 @@ function VideoEdit({ state, project }: { state: AppState; project: Project }) {
             </div>
             <ErrorNote error={uploading.error} />
           </div>
-          {tool.inputs.includes("image") && <ImageSlot label={tool.id === "motion" ? "角色的图（让他照着视频里的动作动）" : "改好的那一帧（先在图片工具里把一帧改成想要的样子）"} value={image} onChange={setImage} />}
+          {tool.id === "restyle" && (
+            <Seg
+              label="那一帧从哪来"
+              value={oneStep ? "one" : "own"}
+              onChange={(v) => setOneStep(v === "one")}
+              small
+              options={[
+                { value: "one", label: "一步做完：在视频里挑一帧，写一句怎么改" },
+                { value: "own", label: "我已经改好了一张" },
+              ]}
+            />
+          )}
+          {framed && source && (
+            <div className="stack" style={{ gap: 6 }}>
+              <span className="meta">
+                在上面的视频里停在想改的那一帧（拖进度条或者暂停），现在选的是第 <Num>{at}</Num> 秒。程序会把这一帧取出来交给能改图的模型，改好以后自动交给“改一帧，套用整段”。
+              </span>
+              <div className="field">
+                <label htmlFor="ve-instruction">这一帧要怎么改</label>
+                <textarea id="ve-instruction" className="input" rows={2} value={instruction} placeholder="比如：换成冬天，地上有雪，人物穿上厚外套，其他不变" onChange={(e) => setInstruction(e.target.value)} />
+              </div>
+            </div>
+          )}
+          {tool.inputs.includes("image") && !framed && <ImageSlot label={tool.id === "motion" ? "角色的图（让他照着视频里的动作动）" : "改好的那一帧（先在图片工具里把一帧改成想要的样子）"} value={image} onChange={setImage} />}
           {tool.inputs.includes("prompt") && (
             <div className="field">
               <label htmlFor="ve-prompt">{tool.required.includes("prompt") ? "要什么（必填）" : "补充说明（可以不写）"}</label>
@@ -405,7 +453,24 @@ function VideoEdit({ state, project }: { state: AppState; project: Project }) {
             </button>
           </div>
           {missing && <span className="meta">{missing}</span>}
-          <span className="meta">结果出现在右边的候选对比里，和生成的视频一样可以送去剪辑。</span>
+          <span className="meta">{framed ? "会先花一次改图的钱，再花一次视频的钱（上面的预计只算了视频）。改图没做成就不接着做视频。" : "结果出现在右边的候选对比里，和生成的视频一样可以送去剪辑。"}</span>
+          {tool.id === "restyle" && chains.length > 0 && (
+            <div className="stack" style={{ gap: 4 }}>
+              <span className="meta">最近一步做完的几次：</span>
+              {chains.map((t) => {
+                const video = state.tasks.find((x) => x.id === t.next!.taskId);
+                return (
+                  <div key={t.id} className="row" style={{ gap: 6 }}>
+                    <span className="meta">第 {t.next!.at} 秒 · 改图</span>
+                    <StatusTag task={t} />
+                    {t.outputs[0] && <img src={t.outputs[0].url} alt="改好的那一帧" style={{ height: 36, borderRadius: 4 }} />}
+                    <span className="meta">→ 套用整段</span>
+                    {video ? <StatusTag task={video} /> : <span className="meta">{t.next!.error ?? "等改图做完"}</span>}
+                  </div>
+                );
+              })}
+            </div>
+          )}
           <ErrorNote error={action.error} />
         </>
       )}

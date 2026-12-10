@@ -73,7 +73,9 @@ function NewProduction({ state, projectId, onMade, reference }: { state: AppStat
             </option>
           ))}
         </select>
-        <span className="meta">{line.does}。</span>
+        <span className="meta">
+          {line.does}。手上已经有一段长视频、想切成几条短的，不用从这里做：把它放上时间线，去<Link to="/edit/transcript">剪辑 · 文字剪辑</Link>里点“开始切条”。
+        </span>
         {line.video && !hasVideo && <div className="notice warn" style={{ fontWeight: 400 }}>还没有能“图生视频”的模型（视频模型勾上“首帧”）。照这样做的话，镜头会退回成静态图加推拉。</div>}
         {line.music && !hasMusic && <div className="notice warn" style={{ fontWeight: 400 }}>还没有能生成音乐的模型。照这样做的话，片子不会有配乐。</div>}
       </div>
@@ -274,7 +276,8 @@ function Board({ p, state }: { p: Made; state: AppState }) {
         {p.review && (
           <section className="card">
             <h2>成片自检</h2>
-            <span className="meta">导出以后把文件读回来查的。只查机器查得出来的：黑屏、画面卡住、长时间没声音。画面内容对不对，看下面抽的几帧。</span>
+            <span className="meta">导出以后把文件读回来查的：黑屏、画面卡住、长时间没声音；再抽几帧{p.review.lookedBy ? `，让 ${p.review.lookedBy} 对着镜头表看了一遍（它只看这几帧，也会看错）` : ""}。画面内容对不对，最后还是要你自己看。</span>
+            {p.review.lookSkipped && <span className="meta">{p.review.lookSkipped}</span>}
             {p.review.skipped && <div className="notice warn" style={{ fontWeight: 400 }}>{p.review.skipped}</div>}
             {p.review.checks.length > 0 && (
               <ul className="diff">
@@ -290,7 +293,16 @@ function Board({ p, state }: { p: Made; state: AppState }) {
                 {p.review.frames.map((f) => (
                   <figure key={f.url} className="stack" style={{ margin: 0, flex: "1 1 140px", gap: 4 }}>
                     <img src={f.url} alt={`成片第 ${f.at} 秒的画面`} style={{ width: "100%", borderRadius: 8, background: "var(--ink)" }} />
-                    <figcaption className="meta">第 {f.at} 秒</figcaption>
+                    <figcaption className="stack" style={{ gap: 2 }}>
+                      <span className="meta">
+                        第 {f.at} 秒{f.expect ? `：应该是${f.expect}` : ""}
+                      </span>
+                      {f.look && (
+                        <span style={{ fontSize: 12 }}>
+                          <span className={`tag ${f.look.ok === false ? "bad" : f.look.ok ? "ok" : ""}`}>{f.look.ok === false ? "模型说不对" : f.look.ok ? "模型说没问题" : "模型看不出"}</span> {f.look.note}
+                        </span>
+                      )}
+                    </figcaption>
                   </figure>
                 ))}
               </div>

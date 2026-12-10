@@ -127,3 +127,24 @@ test("成片自检：读检测器说的话；一直到片尾的那一段也算�
   assert.deepEqual(readDetectors("", 10, false, false).map((c) => [c.ok, c.note]), [[true, "没有超过半秒的黑屏"], [true, "这条片子全是静态图加缓慢的推拉，没查"], [true, "这条片子本来就没有声音，没查"]]);
   assert.equal(readDetectors("silence_start: 0\n", 10, true)[2]!.note, "从头到尾没有声音");
 });
+
+test("看抽帧：按 n 对上第几张，说不清的算看不出来，越界的不要；没给列表就是没按要求答", async () => {
+  const { frameLookMessage, readFrameLooks } = await import("../src/index");
+  const text = frameLookMessage([{ at: 0.6, expect: "雪地里的帐篷" }, { at: 3, expect: " " }]);
+  assert.match(text, /附了 2 张图/);
+  assert.match(text, /1\. 第 0\.6 秒。按镜头表，这里应该是：雪地里的帐篷/);
+  assert.match(text, /2\. 第 3 秒。按镜头表，这里应该是：（没有对应的镜头说明，只看有没有毛病）/);
+  // 写了 n 的按 n；没写 n 的按排第几，但不盖掉写了 n 的；n 不是整数的当没写；越界的不要。
+  assert.deepEqual(readFrameLooks({ frames: [{ n: 2, ok: false, note: "  手变形了  " }, { ok: true }, { n: 0, ok: false }, { n: 1.5, ok: "是" }] }, 4), [
+    { ok: null, note: "模型没说这一张。" },
+    { ok: false, note: "手变形了" },
+    { ok: null, note: "模型没说这一张。" },
+    { ok: null, note: "模型没说原因。" },
+  ]);
+  assert.deepEqual(readFrameLooks({ frames: [{ ok: true }, { ok: false, note: "黑的" }] }, 2), [
+    { ok: true, note: "没看出问题。" },
+    { ok: false, note: "黑的" },
+  ]);
+  assert.deepEqual(readFrameLooks({ frames: [] }, 1), [{ ok: null, note: "模型没说这一张。" }]);
+  assert.throws(() => readFrameLooks({ verdict: "ok" }, 2), /没有按要求回答/);
+});

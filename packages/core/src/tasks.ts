@@ -123,6 +123,22 @@ export interface Task {
   text?: string;
   /** 失败时的说明，raw 是模型服务返回的原文。 */
   error?: { message: string; raw?: string };
+  /** 这个任务做成以后自动接着做的那一步，和接上以后那个任务的编号（或者没接上的原因）。 */
+  next?: TaskNext;
+}
+
+/**
+ * 做成以后接着做的一步。现在只有一种：改好的这一帧拿去“改一帧，套用整段”。
+ * source 是原视频，seconds 是它多长，at 是这一帧在第几秒，said 是用户补充的话。
+ */
+export interface TaskNext {
+  kind: "restyle";
+  source: string;
+  seconds: number;
+  at: number;
+  said: string;
+  taskId?: string;
+  error?: string;
 }
 
 export const STATUS_LABEL: Record<TaskStatus, string> = {

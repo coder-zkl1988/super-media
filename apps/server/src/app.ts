@@ -12,6 +12,8 @@ import {
   imageTool,
   imageToolBlocked,
   imageToolPrompt,
+  videoTool,
+  videoToolBlocked,
   mergeDiscovered,
   readBrand,
   readImageInfo,
@@ -327,6 +329,75 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
       where(input),
     );
   });
+  /**
+   * 改一帧，套用整段，一步做完：从视频里取出第 at 秒那一帧，按 instruction 交给能改图的模型改；
+   * 改好以后自动把这张图和原视频交给“改一帧，套用整段”。两个模型都得先有，免得改了图却用不上。
+   */
+  on("POST", "/api/video-tools/restyle-frame", async ({ body }) => {
+    const input = asObject(body);
+    const instruction = text(input.instruction);
+    if (instruction.length < 2) throw new RequestError("写一句这一帧要怎么改。");
+    const tool = videoTool("restyle")!;
+    const blocked = videoToolBlocked(tool, store.data.models);
+    if (blocked) throw new RequestError(blocked);
+    if (!store.data.models.some((m) => m.category === "image" && m.enabled && m.modes.includes("image-edit"))) throw new RequestError("改那一帧要一个能改图的模型。在“设置 · 模型与接口”里给一个图片模型勾上“图片编辑”。");
+    if (!timelines.ffmpeg.available) throw new RequestError("这台电脑上没有 ffmpeg，没法从视频里取出那一帧。装好 ffmpeg 后重启本程序。");
+    const source = text(input.source);
+    const file = tasks.mediaFile(source);
+    const info = await timelines.probe(source);
+    if (info.kind !== "video" || !info.seconds) throw new RequestError("选的不是一段视频，或者读不出它多长。");
+    const at = typeof input.at === "number" && Number.isFinite(input.at) ? Math.min(Math.max(0, input.at), Math.max(0, info.seconds - 0.05)) : 0;
+    const png = await timelines.grabStill(file, at);
+    if (!png) throw new RequestError(`没能从视频里取出第 ${at.toFixed(2)} 秒那一帧。`);
+    const frame = `frame-${randomUUID()}.png`;
+    writeFileSync(join(store.mediaDir, frame), png);
+    const size = readImageInfo(png);
+    const gcd = (a: number, b: number): number => (b ? gcd(b, a % b) : a);
+    const ratio = size ? `${size.width / gcd(size.width, size.height)}:${size.height / gcd(size.width, size.height)}` : "16:9";
+    const said = text(input.prompt);
+    const image = tasks.createImage({ prompt: instruction, ratio, count: 1, modelId: "auto", rewrite: false, edit: { tool: "reference", source: `/media/${frame}` } }, where(input));
+    image.next = { kind: "restyle", source: `/media/${basename(file)}`, seconds: Math.min(120, Math.max(1, Math.round(info.seconds))), at: Math.round(at * 100) / 100, said };
+    saved();
+    followUps();
+    return image;
+  });
+  /**
+   * 任务做成以后接着做的那一步（现在只有“改好的一帧拿去套用整段”）。每次任务有变化都看一遍；
+   * 程序重启以后也会接着把没接上的接上。上一步没做成就不接，写明原因。
+   */
+  let following = false;
+  function followUps(): void {
+    if (following) return;
+    following = true;
+    try {
+      for (const t of store.data.tasks) {
+        const next = t.next;
+        if (!next || next.taskId || next.error) continue;
+        if (t.status === "failed" || t.status === "cancelled") {
+          next.error = `改那一帧${t.status === "cancelled" ? "被取消了" : "没做成"}，没有接着套用到整段。`;
+          saved();
+          continue;
+        }
+        if (t.status !== "succeeded") continue;
+        const edited = t.outputs[(t.pick ?? 1) - 1] ?? t.outputs[0];
+        try {
+          if (!edited || edited.kind === "video") throw new RequestError("改那一帧没有出图。");
+          const video = tasks.createVideo(
+            { prompt: next.said || "照着改好的这一帧改整段", ratio: t.request.ratio, count: 1, modelId: "auto", rewrite: false, video: { mode: "image", seconds: next.seconds, resolution: "720p", withAudio: false, tool: "restyle", source: next.source, first: edited.url, said: next.said } },
+            { projectId: t.projectId },
+          );
+          next.taskId = video.id;
+        } catch (error) {
+          next.error = `改好的那一帧没能接着套用到整段：${error instanceof Error ? error.message : String(error)}`;
+        }
+        saved();
+      }
+    } finally {
+      following = false;
+    }
+  }
+  tasks.on("change", followUps);
+  followUps();
   on("POST", "/api/generate/speech", ({ body }) => {
     const input = asObject(body);
     // 音色可以是模型自带的名字，也可以是一个音色资产（克隆出来的）。
@@ -808,6 +879,16 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     const input = asObject(body);
     if (typeof input.from !== "number" || typeof input.to !== "number") throw new RequestError("要说清楚是哪一段。");
     return transcripts.short(params.id!, text(input.clipId), { from: input.from, to: input.to }, typeof input.title === "string" ? input.title : "");
+  });
+  on("POST", "/api/timelines/:id/shorts", ({ params, body }) => {
+    const input = asObject(body);
+    const picks = Array.isArray(input.picks)
+      ? input.picks.map((raw) => {
+          const o = asObject(raw);
+          return { from: Number(o.from), to: Number(o.to), title: text(o.title).slice(0, 40) || "短片" };
+        })
+      : [];
+    return transcripts.shorts(params.id!, text(input.clipId), picks, text(input.ratio) || "same");
   });
   on("POST", "/api/timelines/:id/deliver", ({ params, body }) => {
     const input = asObject(body);
