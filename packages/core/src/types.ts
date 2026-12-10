@@ -14,7 +14,18 @@ export type Mode =
   | "first-last-frame"
   | "subject-reference"
   | "keyframes"
-  | "tts";
+  | "lip-sync"
+  | "multi-shot"
+  | "long-video"
+  | "tts"
+  | "voice-clone"
+  | "music"
+  | "sfx"
+  | "upscale"
+  | "cutout"
+  | "layers"
+  | "vectorize"
+  | "panorama";
 
 export interface ModelLimits {
   /** 接口接受的尺寸，形如 "1536x1024"。空表示用通用尺寸表。 */
@@ -23,6 +34,8 @@ export interface ModelLimits {
   maxReferenceImages?: number;
   maxSeconds?: number;
   audioTrack?: boolean;
+  /** 配音模型能用的音色名。空表示用协议自带的那一组。 */
+  voices?: string[];
 }
 
 export type PriceUnit = "image" | "second" | "1k-chars" | "1k-tokens";
@@ -61,6 +74,10 @@ export interface ModelRecord {
   /** guessed：按模型名猜的，等用户确认；user：用户确认或改过。 */
   source: "guessed" | "user";
   verify: Verification;
+  /** 按哪家的接口格式调用。图片和对话走通用格式，不用填。 */
+  protocol?: string;
+  /** protocol 为 "custom" 时，用户自己写的请求格式。 */
+  custom?: unknown;
 }
 
 export interface Provider {
@@ -80,6 +97,8 @@ export interface Settings {
   preference: Record<"image" | "video" | "speech" | "music" | "chat", Preference>;
   /** 生成前是否让对话模型把提示词改写成目标模型吃的格式。 */
   rewritePrompts: boolean;
+  /** 助手的放手程度。 */
+  autonomy: "ask" | "balanced" | "free";
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -87,6 +106,7 @@ export const DEFAULT_SETTINGS: Settings = {
   monthlyBudget: 200,
   preference: { image: "quality", video: "quality", speech: "balanced", music: "balanced", chat: "balanced" },
   rewritePrompts: true,
+  autonomy: "balanced",
 };
 
 export interface Skill {

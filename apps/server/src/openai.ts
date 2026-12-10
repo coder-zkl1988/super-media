@@ -20,6 +20,8 @@ export interface Endpoint {
 interface CallOptions {
   method?: "GET" | "POST";
   body?: unknown;
+  /** 带文件的请求用表单发，这时不传 body。 */
+  form?: FormData;
   timeoutMs: number;
   signal?: AbortSignal;
 }
@@ -32,8 +34,9 @@ async function call(endpoint: Endpoint, path: string, options: CallOptions): Pro
   try {
     response = await fetch(url, {
       method: options.method ?? "POST",
-      headers: { Authorization: `Bearer ${endpoint.apiKey}`, "Content-Type": "application/json" },
-      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      // 表单的 Content-Type 带分隔符，要让 fetch 自己写。
+      headers: options.form ? { Authorization: `Bearer ${endpoint.apiKey}` } : { Authorization: `Bearer ${endpoint.apiKey}`, "Content-Type": "application/json" },
+      body: options.form ?? (options.body === undefined ? undefined : JSON.stringify(options.body)),
       signal,
     });
   } catch (error) {
@@ -68,13 +71,19 @@ export type ChatContent = string | Array<{ type: "text"; text: string } | { type
 
 export interface ChatResult {
   text: string;
-  toolCalls: Array<{ name: string; arguments: string }>;
+  toolCalls: Array<{ id: string; name: string; arguments: string }>;
 }
+
+/** 发给对话接口的一条消息。带工具调用的多轮对话需要 tool_calls 和 tool 角色，所以这里不收得太紧。 */
+export type WireMessage =
+  | { role: "system" | "user"; content: ChatContent }
+  | { role: "assistant"; content: string | null; tool_calls?: Array<{ id: string; type: "function"; function: { name: string; arguments: string } }> }
+  | { role: "tool"; tool_call_id: string; content: string };
 
 export async function chat(
   endpoint: Endpoint,
   model: string,
-  messages: Array<{ role: ChatMessage["role"]; content: ChatContent }>,
+  messages: Array<{ role: ChatMessage["role"]; content: ChatContent }> | WireMessage[],
   options: { tools?: ChatTool[]; signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<ChatResult> {
   // 不传 max_tokens：新旧接口对这个参数的名字不一致，传错会直接报 400。
@@ -82,12 +91,13 @@ export async function chat(
     body: { model, messages, ...(options.tools ? { tools: options.tools } : {}) },
     timeoutMs: options.timeoutMs ?? 60_000,
     signal: options.signal,
-  })) as { choices?: Array<{ message?: { content?: unknown; tool_calls?: Array<{ function?: { name?: string; arguments?: string } }> } }> };
+  })) as { choices?: Array<{ message?: { content?: unknown; tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }> } }> };
   const message = body.choices?.[0]?.message;
   if (!message) throw new ApiError("对话接口没有返回内容", 200, JSON.stringify(body).slice(0, 2000));
   return {
     text: typeof message.content === "string" ? message.content : "",
-    toolCalls: (message.tool_calls ?? []).map((c) => ({ name: c.function?.name ?? "", arguments: c.function?.arguments ?? "" })),
+    // 有的兼容接口不给调用编号，自己补一个，后面回传结果时要对得上。
+    toolCalls: (message.tool_calls ?? []).map((c, i) => ({ id: c.id || `call_${Date.now()}_${i}`, name: c.function?.name ?? "", arguments: c.function?.arguments ?? "" })),
   };
 }
 
@@ -120,13 +130,51 @@ export async function generateImages(
     }
     for (const item of body.data) {
       if (images.length >= request.count) break;
-      if (typeof item.b64_json === "string") {
-        images.push({ bytes: new Uint8Array(Buffer.from(item.b64_json, "base64")) });
-      } else if (typeof item.url === "string" && /^https?:\/\//.test(item.url)) {
-        images.push({ bytes: await download(item.url, signal) });
-      } else {
-        throw new ApiError("出图接口返回的图片既没有数据也没有地址", 200, JSON.stringify(item).slice(0, 500));
-      }
+      images.push(await readImage(item, signal));
+    }
+  }
+  return images;
+}
+
+async function readImage(item: { b64_json?: unknown; url?: unknown }, signal?: AbortSignal): Promise<GeneratedImage> {
+  if (typeof item.b64_json === "string") return { bytes: new Uint8Array(Buffer.from(item.b64_json, "base64")) };
+  if (typeof item.url === "string" && /^https?:\/\//.test(item.url)) return { bytes: await download(item.url, signal) };
+  throw new ApiError("出图接口返回的图片既没有数据也没有地址", 200, JSON.stringify(item).slice(0, 500));
+}
+
+/**
+ * 改图：把一张已有的图（可以带涂抹区域）和一句话发给 /images/edits。
+ * 用表单上传文件，这是各家兼容接口支持得最广的写法。
+ * mask 里透明的地方是要改的；不带 mask 时，原图里透明的地方会被补上（扩图靠这个）。
+ */
+export async function editImages(
+  endpoint: Endpoint,
+  request: { model: string; prompt: string; count: number; size: string; image: Uint8Array; imageType: string; mask?: Uint8Array; more?: Array<{ bytes: Uint8Array; type: string }> },
+  signal?: AbortSignal,
+): Promise<GeneratedImage[]> {
+  const images: GeneratedImage[] = [];
+  let attempts = 0;
+  while (images.length < request.count && attempts < request.count + 1) {
+    attempts += 1;
+    const form = new FormData();
+    form.set("model", request.model);
+    form.set("prompt", request.prompt);
+    form.set("n", String(attempts === 1 ? request.count : 1));
+    form.set("size", request.size);
+    const name = (type: string, i: number) => `image${i || ""}.${type === "image/jpeg" ? "jpg" : "png"}`;
+    if (request.more?.length) {
+      // 多张图时字段名带方括号，这是接口对“一组图”的写法。
+      form.append("image[]", new Blob([request.image], { type: request.imageType }), name(request.imageType, 0));
+      request.more.forEach((m, i) => form.append("image[]", new Blob([m.bytes], { type: m.type }), name(m.type, i + 1)));
+    } else {
+      form.set("image", new Blob([request.image], { type: request.imageType }), name(request.imageType, 0));
+    }
+    if (request.mask) form.set("mask", new Blob([request.mask], { type: "image/png" }), "mask.png");
+    const body = (await call(endpoint, "/images/edits", { form, timeoutMs: 300_000, signal })) as { data?: Array<{ b64_json?: unknown; url?: unknown }> };
+    if (!Array.isArray(body.data) || body.data.length === 0) throw new ApiError("改图接口没有返回图片", 200, JSON.stringify(body).slice(0, 2000));
+    for (const item of body.data) {
+      if (images.length >= request.count) break;
+      images.push(await readImage(item, signal));
     }
   }
   return images;

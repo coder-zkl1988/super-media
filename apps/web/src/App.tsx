@@ -7,10 +7,35 @@ import { QuickGenerate } from "./pages/QuickGenerate";
 import { Tasks } from "./pages/Tasks";
 import { Models } from "./pages/Models";
 import { NotBuilt } from "./pages/NotBuilt";
+import { Lab } from "./pages/Lab";
+import { Assets } from "./pages/Assets";
+import { Projects } from "./pages/Projects";
+import { Agents } from "./pages/Agents";
+
+import { Canvas } from "./pages/Canvas";
+import { ImageTools } from "./pages/ImageTools";
+import { VideoGen } from "./pages/VideoGen";
+import { Scenes } from "./pages/Scenes";
+import { Shots } from "./pages/Shots";
+import { Edit } from "./pages/Edit";
+import { Audio } from "./pages/Audio";
+import { Character } from "./pages/Character";
 
 const BUILT: Record<string, ReactNode> = {
   "/": <QuickGenerate />,
   "/settings/models": <Models />,
+  "/lab": <Lab />,
+  "/assets": <Assets />,
+  "/assets/projects": <Projects />,
+  "/settings/agents": <Agents />,
+  "/canvas": <Canvas />,
+  "/canvas/image-tools": <ImageTools />,
+  "/story": <Shots />,
+  "/story/scenes": <Scenes />,
+  "/story/video": <VideoGen />,
+  "/edit": <Edit />,
+  "/story/audio": <Audio />,
+  "/story/character": <Character />,
 };
 
 export function App() {
@@ -29,7 +54,7 @@ export function App() {
 
 function Shell() {
   const { pathname } = useLocation();
-  const { state, offline } = useApp();
+  const { state, offline, project, setProject } = useApp();
   const inSettings = pathname.startsWith("/settings");
   const area = inSettings ? null : AREAS.find((a) => a.screens.some((s) => s.path === pathname));
   const tabs: Screen[] = inSettings ? SETTINGS : (area?.screens ?? []);
@@ -43,6 +68,18 @@ function Shell() {
             <Icon name="play" />
           </Link>
           <span className="brand">多媒体工作台</span>
+          {state && project && (
+            <label className="pill" style={{ height: 30 }}>
+              <span className="sr">当前项目</span>
+              <select value={project.id} onChange={(e) => setProject(e.target.value)}>
+                {state.projects.filter((p) => !p.archived).map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
         </div>
         <nav className="areas" aria-label="工作区">
           {AREAS.map((a) => (

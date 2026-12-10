@@ -1,0 +1,797 @@
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { Link } from "react-router";
+import { NODE_TYPE_LABEL, composeNode, parentsOf, storyboardMembers, type CanvasDoc, type CanvasNode, type CanvasNodeType, type ChatSession, type Task } from "@super-media/core";
+import { call, upload, useAction, useApp, type AppState } from "../api";
+import { ErrorNote, Icon, Media, Num, Seg, StatusTag } from "../ui";
+import { voicesOf } from "./Audio";
+import { Thread } from "./Lab";
+import { ResultCard } from "./QuickGenerate";
+
+const RATIOS = ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"];
+type View = { x: number; y: number; k: number };
+
+/** 节点现在显示的图：直接放上来的，或者任务结果里的主图。 */
+function imageOf(node: CanvasNode, tasks: Task[]): string | undefined {
+  if (node.src) return node.src;
+  const task = tasks.find((t) => t.id === node.taskId);
+  return task?.outputs[(node.pick ?? 1) - 1]?.url ?? task?.outputs[0]?.url;
+}
+
+export function Canvas() {
+  const { state, project } = useApp();
+  const [picked, setPicked] = useState<string | null>(null);
+  const action = useAction();
+  if (!state || !project) return <main className="lab" aria-busy="true" />;
+
+  const docs = state.canvases.filter((c) => c.projectId === project.id);
+  const doc = docs.find((c) => c.id === picked) ?? docs[0] ?? null;
+  const create = () =>
+    action.run(async () => {
+      const made = await call<CanvasDoc>("POST", "/api/canvases", { projectId: project.id, title: "" });
+      setPicked(made.id);
+    });
+
+  if (!doc) {
+    return (
+      <main className="page">
+        <section className="card" style={{ flex: 1, alignItems: "flex-start" }}>
+          <h1 className="title-xl">用节点搭一条生成流程</h1>
+          <p className="muted">文本节点写提示词，连到图片节点上就会带进去；图片连到图片，上游那张会当参考。搭好的流程可以反复改、反复跑。</p>
+          <button type="button" className="btn primary" onClick={() => void create()} disabled={action.busy}>
+            <Icon name="plus" size={14} />
+            新建一张画布
+          </button>
+          <ErrorNote error={action.error} />
+        </section>
+      </main>
+    );
+  }
+  return <Board key={doc.id} doc={doc} docs={docs} state={state} onPick={setPicked} onCreate={() => void create()} />;
+}
+
+function Board({ doc, docs, state, onPick, onCreate }: { doc: CanvasDoc; docs: CanvasDoc[]; state: AppState; onPick: (id: string) => void; onCreate: () => void }) {
+  const [view, setView] = useState<View>({ x: 40, y: 40, k: 1 });
+  const [selected, setSelected] = useState<string[]>([]);
+  const [drag, setDrag] = useState<{ ids: string[]; dx: number; dy: number } | null>(null);
+  const [link, setLink] = useState<{ from: string; x: number; y: number } | null>(null);
+  const [side, setSide] = useState<"props" | "assistant">("props");
+  const stage = useRef<HTMLDivElement>(null);
+  const files = useRef<HTMLInputElement>(null);
+  const action = useAction();
+
+  // 拖动时先在本地挪，松手后把结果交给服务端；服务端的新版本回来后本地的偏移就不要了。
+  useEffect(() => setDrag(null), [doc.revision]);
+  useEffect(() => setSelected((ids) => ids.filter((id) => doc.nodes.some((n) => n.id === id))), [doc.nodes]);
+
+  const ops = (list: unknown[]) => action.run(() => call("POST", `/api/canvases/${doc.id}/ops`, { ops: list }));
+  const post = (path: string) => action.run(() => call("POST", `/api/canvases/${doc.id}${path}`));
+  const shown = useMemo(() => {
+    if (!drag) return doc.nodes;
+    const moving = new Set(drag.ids);
+    return doc.nodes.map((n) => (moving.has(n.id) || (n.groupId && moving.has(n.groupId)) ? { ...n, x: n.x + drag.dx, y: n.y + drag.dy } : n));
+  }, [doc.nodes, drag]);
+  const byId = new Map(shown.map((n) => [n.id, n]));
+  const single = selected.length === 1 ? doc.nodes.find((n) => n.id === selected[0]) : undefined;
+
+  /** 屏幕上的点换成画布里的坐标。 */
+  const toWorld = (clientX: number, clientY: number) => {
+    const box = stage.current!.getBoundingClientRect();
+    return { x: (clientX - box.left - view.x) / view.k, y: (clientY - box.top - view.y) / view.k };
+  };
+  const centre = () => {
+    const box = stage.current?.getBoundingClientRect();
+    return box ? { x: (box.width / 2 - view.x) / view.k, y: (box.height / 2 - view.y) / view.k } : { x: 80, y: 80 };
+  };
+  const zoom = (k: number) => {
+    const box = stage.current!.getBoundingClientRect();
+    const next = Math.min(2, Math.max(0.25, k));
+    const cx = box.width / 2;
+    const cy = box.height / 2;
+    setView((v) => ({ k: next, x: cx - ((cx - v.x) / v.k) * next, y: cy - ((cy - v.y) / v.k) * next }));
+  };
+
+  /** 把所有节点放进视野里。 */
+  const fit = () => {
+    const box = stage.current?.getBoundingClientRect();
+    if (!box || doc.nodes.length === 0) return setView({ x: 40, y: 40, k: 1 });
+    const left = Math.min(...doc.nodes.map((n) => n.x));
+    const top = Math.min(...doc.nodes.map((n) => n.y));
+    const right = Math.max(...doc.nodes.map((n) => n.x + n.w));
+    const bottom = Math.max(...doc.nodes.map((n) => n.y + Math.max(n.h, 320)));
+    const k = Math.min(1, Math.max(0.25, Math.min((box.width - 80) / (right - left), (box.height - 80) / (bottom - top))));
+    setView({ k, x: (box.width - (right - left) * k) / 2 - left * k, y: Math.max(30, (box.height - (bottom - top) * k) / 2) - top * k });
+  };
+  // 打开画布时先看到全貌。
+  useEffect(fit, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const add = (type: CanvasNodeType, extra: Record<string, unknown> = {}) => {
+    const c = centre();
+    const id = `${type}-${Math.random().toString(36).slice(2, 8)}`;
+    // 稍微错开一点，连着加几个不会完全叠在一起。
+    const jitter = (doc.nodes.length % 5) * 24;
+    void ops([{ type: "add_node", nodeType: type, id, x: Math.round(c.x - 130 + jitter), y: Math.round(c.y - 100 + jitter), ...extra }]).then((ok) => ok && setSelected([id]));
+  };
+  const addUpload = (file: File) =>
+    action.run(async () => {
+      const saved = await upload(file);
+      const c = centre();
+      await call("POST", `/api/canvases/${doc.id}/ops`, { ops: [{ type: "add_node", nodeType: "image", title: file.name.replace(/\.[^.]+$/, "").slice(0, 40) || "上传的图片", src: saved.url, x: Math.round(c.x - 140), y: Math.round(c.y - 150) }] });
+    });
+
+  /** 按上下游分列排开：没有上游的在最左，每往下游一层右移一列。分组里的节点不动。 */
+  const tidy = () => {
+    const free = doc.nodes.filter((n) => n.type !== "group" && !n.groupId);
+    const depth = new Map<string, number>();
+    const depthOf = (id: string): number => {
+      if (depth.has(id)) return depth.get(id)!;
+      const d = Math.max(-1, ...doc.edges.filter((e) => e.to === id).map((e) => depthOf(e.from))) + 1;
+      depth.set(id, d);
+      return d;
+    };
+    const columns = new Map<number, CanvasNode[]>();
+    for (const n of free) columns.set(depthOf(n.id), [...(columns.get(depthOf(n.id)) ?? []), n]);
+    const items: Array<{ id: string; x: number; y: number }> = [];
+    let x = 80;
+    for (const d of [...columns.keys()].sort((a, b) => a - b)) {
+      let y = 80;
+      const column = columns.get(d)!.sort((a, b) => a.y - b.y);
+      for (const n of column) {
+        items.push({ id: n.id, x, y });
+        y += n.h + 40;
+      }
+      x += Math.max(...column.map((n) => n.w)) + 80;
+    }
+    if (items.length) void ops([{ type: "move_nodes", items }]);
+  };
+
+  const startPan = (e: ReactPointerEvent) => {
+    if (e.target !== e.currentTarget && !(e.target as HTMLElement).classList.contains("world")) return;
+    setSelected([]);
+    const from = { x: e.clientX, y: e.clientY, vx: view.x, vy: view.y };
+    const move = (m: PointerEvent) => setView((v) => ({ ...v, x: from.vx + m.clientX - from.x, y: from.vy + m.clientY - from.y }));
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
+
+  const startDrag = (e: ReactPointerEvent, node: CanvasNode) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    const ids = e.shiftKey ? (selected.includes(node.id) ? selected.filter((id) => id !== node.id) : [...selected, node.id]) : selected.includes(node.id) ? selected : [node.id];
+    setSelected(ids);
+    if (e.shiftKey) return;
+    const from = { x: e.clientX, y: e.clientY };
+    let moved = { dx: 0, dy: 0 };
+    const move = (m: PointerEvent) => {
+      moved = { dx: Math.round((m.clientX - from.x) / view.k), dy: Math.round((m.clientY - from.y) / view.k) };
+      if (Math.abs(moved.dx) + Math.abs(moved.dy) > 2) setDrag({ ids, ...moved });
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      if (Math.abs(moved.dx) + Math.abs(moved.dy) <= 2) return setDrag(null);
+      // 成员跟着分组走，所以同时选中分组和它的成员时只发分组的移动。
+      const movingGroups = new Set(ids.filter((id) => doc.nodes.find((n) => n.id === id)?.type === "group"));
+      const items = ids.filter((id) => !movingGroups.has(doc.nodes.find((n) => n.id === id)?.groupId ?? "")).map((id) => ({ id, ...moved }));
+      void ops([{ type: "move_nodes", items }]).then((ok) => !ok && setDrag(null));
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
+
+  const startLink = (e: ReactPointerEvent, node: CanvasNode) => {
+    e.stopPropagation();
+    e.preventDefault();
+    setLink({ from: node.id, ...toWorld(e.clientX, e.clientY) });
+    const move = (m: PointerEvent) => setLink({ from: node.id, ...toWorld(m.clientX, m.clientY) });
+    const up = (m: PointerEvent) => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      setLink(null);
+      const target = (document.elementFromPoint(m.clientX, m.clientY) as HTMLElement | null)?.closest<HTMLElement>("[data-node]")?.dataset.node;
+      if (target && target !== node.id) void ops([{ type: "connect", from: node.id, to: target }]);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
+
+  const onKey = (e: React.KeyboardEvent) => {
+    const tag = (e.target as HTMLElement).tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if ((e.key === "Delete" || e.key === "Backspace") && selected.length) {
+      e.preventDefault();
+      void ops([{ type: "delete_nodes", ids: selected }]);
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+      e.preventDefault();
+      void post("/undo");
+    }
+  };
+
+  const groupable = selected.length >= 1 && selected.every((id) => doc.nodes.find((n) => n.id === id)?.type !== "group");
+  const group = (storyboard: boolean) => void ops([{ type: "group", ids: selected, title: storyboard ? "分镜组" : "分组", storyboard }]);
+
+  return (
+    <main className="lab canvas-page" onKeyDown={onKey}>
+      <aside className="card sessions" aria-label="画布列表">
+        <button type="button" className="btn" onClick={onCreate}>
+          <Icon name="plus" size={14} />
+          新画布
+        </button>
+        <div className="navlist">
+          {docs.map((d) => (
+            <button key={d.id} type="button" aria-pressed={d.id === doc.id} onClick={() => onPick(d.id)}>
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{d.title}</span>
+              <Num>{d.nodes.filter((n) => n.type !== "group").length}</Num>
+            </button>
+          ))}
+        </div>
+        <div className="hr" />
+        <span className="meta">往画布上加</span>
+        <div className="row" style={{ gap: 6 }}>
+          <button type="button" className="btn sm" onClick={() => add("text")}>
+            文本
+          </button>
+          <button type="button" className="btn sm" onClick={() => add("script")}>
+            剧本
+          </button>
+          <button type="button" className="btn sm" onClick={() => add("image", { ratio: "1:1", count: 1 })}>
+            图片
+          </button>
+          <button type="button" className="btn sm" onClick={() => add("video", { ratio: "16:9", seconds: 5 })}>
+            视频
+          </button>
+          <button type="button" className="btn sm" onClick={() => add("audio", { audioKind: "speech", title: "配音" })}>
+            配音
+          </button>
+          <button type="button" className="btn sm" onClick={() => add("audio", { audioKind: "music", title: "音乐", seconds: 30 })}>
+            音乐
+          </button>
+          <button type="button" className="btn sm" onClick={() => add("note")}>
+            备忘
+          </button>
+          <button type="button" className="btn sm" onClick={() => files.current?.click()}>
+            上传图片
+          </button>
+          <input
+            ref={files}
+            type="file"
+            accept="image/png,image/jpeg,image/webp"
+            hidden
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (file) void addUpload(file);
+            }}
+          />
+        </div>
+        <span className="meta">剧本节点可以把一段文字拆成一个分镜组。3D 节点在第 10 阶段加。</span>
+        <CanvasMenu doc={doc} />
+      </aside>
+
+      <section className="card stage-card" aria-label={`画布 ${doc.title}`}>
+        <div className="row between">
+          <div className="row">
+            <h1 className="sec-title">{doc.title}</h1>
+            <span className="meta">
+              <Num>{doc.nodes.filter((n) => n.type !== "group").length}</Num> 个节点 · 改动自动保存
+            </span>
+          </div>
+          <div className="row" style={{ gap: 6 }}>
+            <button type="button" className="btn sm" disabled={!state.canvasUndo.includes(doc.id) || action.busy} onClick={() => void post("/undo")}>
+              撤销
+            </button>
+            <button type="button" className="btn sm" disabled={doc.nodes.length === 0} onClick={tidy}>
+              整理
+            </button>
+            <button type="button" className="btn sm" disabled={!groupable} onClick={() => group(false)}>
+              分组
+            </button>
+            <button type="button" className="btn sm" disabled={!groupable} onClick={() => group(true)}>
+              分镜组
+            </button>
+            <button type="button" className="btn sm" disabled={selected.length === 0} onClick={() => void ops([{ type: "delete_nodes", ids: selected }])}>
+              删除
+            </button>
+            <button type="button" className="btn sm" disabled={doc.nodes.length === 0} onClick={fit}>
+              看全部
+            </button>
+            <span className="row" style={{ gap: 2 }}>
+              <button type="button" className="btn sm" aria-label="缩小" onClick={() => zoom(view.k - 0.15)}>
+                −
+              </button>
+              <button type="button" className="btn sm" aria-label="回到原始大小" onClick={() => zoom(1)}>
+                <Num>{Math.round(view.k * 100)}%</Num>
+              </button>
+              <button type="button" className="btn sm" aria-label="放大" onClick={() => zoom(view.k + 0.15)}>
+                +
+              </button>
+            </span>
+          </div>
+        </div>
+        <ErrorNote error={action.error} />
+        <div
+          ref={stage}
+          className="stage"
+          tabIndex={0}
+          aria-label="画布，拖空白处平移"
+          onPointerDown={startPan}
+          onWheel={(e) => {
+            if (e.ctrlKey || e.metaKey) zoom(view.k - e.deltaY * 0.002);
+            else setView((v) => ({ ...v, x: v.x - e.deltaX, y: v.y - e.deltaY }));
+          }}
+        >
+          <div className="world" style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.k})` }}>
+            <svg className="edges" aria-hidden="true">
+              {doc.edges.map((edge) => {
+                const a = byId.get(edge.from);
+                const b = byId.get(edge.to);
+                return a && b ? <path key={edge.id} d={curve(a.x + a.w, a.y + a.h / 2, b.x, b.y + b.h / 2)} /> : null;
+              })}
+              {link && byId.get(link.from) && <path className="draft" d={curve(byId.get(link.from)!.x + byId.get(link.from)!.w, byId.get(link.from)!.y + byId.get(link.from)!.h / 2, link.x, link.y)} />}
+            </svg>
+            {shown.map((node) => (
+              <NodeView
+                key={node.id}
+                node={node}
+                doc={doc}
+                state={state}
+                selected={selected.includes(node.id)}
+                onDrag={(e) => startDrag(e, node)}
+                onLink={(e) => startLink(e, node)}
+                onSelect={() => setSelected([node.id])}
+                ops={ops}
+              />
+            ))}
+          </div>
+          {doc.nodes.length === 0 && <p className="stage-empty">画布是空的。从左边加一个文本和一个图片节点，把文本右边的圆点拖到图片上连起来；或者让右边的助手帮你搭。</p>}
+        </div>
+      </section>
+
+      <aside className="card side-panel" aria-label="属性和助手">
+        <Seg
+          label="右侧面板"
+          value={side}
+          onChange={setSide}
+          small
+          options={[
+            { value: "props", label: selected.length ? `属性 ${selected.length}` : "属性" },
+            { value: "assistant", label: "助手" },
+          ]}
+        />
+        {side === "props" ? (
+          single ? (
+            <Inspector key={single.id} node={single} doc={doc} state={state} ops={ops} />
+          ) : (
+            <p className="muted">{selected.length > 1 ? `选中了 ${selected.length} 个节点。可以一起拖、分组或删除；按住 Shift 点节点可以加选。` : "点一个节点看它的属性。按住 Shift 点可以多选。"}</p>
+          )
+        ) : (
+          <Assistant doc={doc} state={state} selected={selected} />
+        )}
+      </aside>
+    </main>
+  );
+}
+
+function curve(x1: number, y1: number, x2: number, y2: number): string {
+  const bend = Math.max(40, Math.abs(x2 - x1) / 2);
+  return `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`;
+}
+
+type Ops = (list: unknown[]) => Promise<boolean>;
+
+function NodeView({ node, doc, state, selected, onDrag, onLink, onSelect, ops }: { node: CanvasNode; doc: CanvasDoc; state: AppState; selected: boolean; onDrag: (e: ReactPointerEvent) => void; onLink: (e: ReactPointerEvent) => void; onSelect: () => void; ops: Ops }) {
+  const action = useAction();
+  const style = { left: node.x, top: node.y, width: node.w, height: node.type === "group" ? node.h : undefined, minHeight: node.type === "group" ? undefined : node.h };
+  const head = (
+    <div className="node-head" onPointerDown={onDrag}>
+      <span className="tag">{node.storyboard ? "分镜组" : NODE_TYPE_LABEL[node.type]}</span>
+      <span className="node-title">{node.title}</span>
+      {node.order !== undefined && <span className="tag ink">#{node.order}</span>}
+    </div>
+  );
+
+  if (node.type === "group") {
+    const running = state.canvasRuns.includes(`${doc.id}:${node.id}`);
+    const members = storyboardMembers(doc, node.id);
+    return (
+      <div className={`node group${selected ? " on" : ""}`} style={style} data-group={node.id}>
+        <div className="node-head" onPointerDown={onDrag}>
+          <span className="tag">{node.storyboard ? "分镜组" : "分组"}</span>
+          <span className="node-title">{node.title}</span>
+          {node.storyboard && members.length > 0 && (
+            <button
+              type="button"
+              className="btn sm primary"
+              style={{ marginLeft: "auto" }}
+              disabled={action.busy}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={() => void action.run(() => call("POST", `/api/canvases/${doc.id}/groups/${node.id}/${running ? "stop" : "run"}`))}
+            >
+              {running ? "停止" : "整组执行"}
+            </button>
+          )}
+        </div>
+        <ErrorNote error={action.error} />
+      </div>
+    );
+  }
+
+  const task = state.tasks.find((t) => t.id === node.taskId);
+  const image = imageOf(node, state.tasks);
+  const busy = task?.status === "queued" || task?.status === "running";
+  const output = task?.outputs[(task.pick ?? node.pick ?? 1) - 1] ?? task?.outputs[0];
+  const waiting = <div className={`shot empty${node.type === "audio" ? " slim" : ""}`}>{busy ? (task?.step ?? "排队中") : task?.status === "awaiting_approval" ? "等你确认" : task?.status === "failed" ? "没成功" : "还没生成"}</div>;
+  const summary =
+    node.type === "audio" && node.audioKind !== "music"
+      ? node.text || (parentsOf(doc, node.id).some((p) => p.type === "text") ? "念上游文本节点的内容" : "没写稿子（可以连一个文本节点）")
+      : node.prompt || (node.src ? "直接放上来的图片" : "没写提示词");
+  const params = node.type === "video" ? `${node.ratio ?? "16:9"} · ${node.seconds ?? 5} 秒` : node.type === "audio" ? (node.audioKind === "music" ? `音乐 · ${node.seconds ?? 30} 秒` : `配音 · ${node.voice ? (state.assets.find((a) => a.id === node.voice)?.name ?? node.voice) : "没选音色"}`) : `${node.ratio ?? "1:1"} · ${node.count ?? 1} 张`;
+  return (
+    <div className={`node ${node.type}${selected ? " on" : ""}`} style={style} data-node={node.id} onPointerDown={(e) => e.stopPropagation()} onClick={onSelect}>
+      {head}
+      {node.type === "image" || node.type === "video" || node.type === "audio" ? (
+        <>
+          {node.type === "image" ? image ? <img className="shot" src={image} alt={node.title} draggable={false} /> : waiting : output ? <Media output={output} alt={node.title} /> : waiting}
+          {task?.status === "running" && (
+            <div className="bar busy" aria-hidden="true">
+              <div />
+            </div>
+          )}
+          <p className="node-text">{summary}</p>
+          <div className="row between">
+            {task ? <StatusTag task={task} /> : <span className="meta">{params}</span>}
+            {!node.src && (
+              <button
+                type="button"
+                className="btn sm"
+                disabled={busy || action.busy}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void action.run(() => call("POST", `/api/canvases/${doc.id}/nodes/${node.id}/run`));
+                }}
+              >
+                {task ? "再生成" : "生成"}
+              </button>
+            )}
+          </div>
+          <ErrorNote error={action.error} />
+        </>
+      ) : (
+        <NodeText node={node} ops={ops} />
+      )}
+      {(node.type === "text" || node.type === "image") && <button type="button" className="port" aria-label={`从“${node.title}”拖出连线`} title="拖到一个图片节点上，把它连成下游" onPointerDown={onLink} />}
+    </div>
+  );
+}
+
+/** 文本和备忘直接在节点上改，离开输入框时保存。 */
+function NodeText({ node, ops }: { node: CanvasNode; ops: Ops }) {
+  const [text, setText] = useState(node.text ?? "");
+  useEffect(() => setText(node.text ?? ""), [node.text]);
+  return (
+    <textarea
+      className="node-input"
+      aria-label={`${node.title}的内容`}
+      placeholder={node.type === "note" ? "写给自己或同事看的，不会发给模型" : node.type === "script" ? "贴一段剧本，然后在右边点“拆成分镜组”" : "写提示词。连到图片节点上会带进去"}
+      value={text}
+      onChange={(e) => setText(e.target.value)}
+      onBlur={() => text !== (node.text ?? "") && void ops([{ type: "update_node", id: node.id, text }])}
+    />
+  );
+}
+
+function Inspector({ node, doc, state, ops }: { node: CanvasNode; doc: CanvasDoc; state: AppState; ops: Ops }) {
+  const [title, setTitle] = useState(node.title);
+  const [prompt, setPrompt] = useState(node.prompt ?? "");
+  useEffect(() => setTitle(node.title), [node.title]);
+  useEffect(() => setPrompt(node.prompt ?? ""), [node.prompt]);
+  const action = useAction();
+  const patch = (fields: Record<string, unknown>) => void ops([{ type: "update_node", id: node.id, ...fields }]);
+  const task = state.tasks.find((t) => t.id === node.taskId);
+  const parents = parentsOf(doc, node.id);
+  const candidates = doc.nodes.filter((n) => (n.type === "text" || (n.type === "image" && node.type !== "audio")) && n.id !== node.id && !parents.includes(n));
+  const groups = doc.nodes.filter((n) => n.type === "group");
+  const image = imageOf(node, state.tasks);
+  const models = state.models.filter((m) => m.category === "image" && m.enabled);
+  const composed = node.type === "image" || node.type === "video" || node.type === "audio" ? composeNode(doc, node) : null;
+
+  return (
+    <div className="stack" style={{ gap: 10 }}>
+      <div className="field">
+        <label htmlFor="n-title">{NODE_TYPE_LABEL[node.type]}节点的名字</label>
+        <input id="n-title" className="input" value={title} onChange={(e) => setTitle(e.target.value)} onBlur={() => title.trim() && title !== node.title && patch({ title })} />
+      </div>
+
+      {node.type === "script" && (
+        <>
+          <p className="muted">把这段文字拆成镜头，在画布上建一个分镜组，每个镜头一个图片节点，可以整组执行。要认真做一整集（划场、认角色、验收审看），去“分镜 · 剧本划场”。</p>
+          <button type="button" className="btn primary sm" style={{ alignSelf: "flex-start" }} disabled={action.busy || !node.text?.trim()} onClick={() => void action.run(() => call("POST", `/api/canvases/${doc.id}/nodes/${node.id}/breakdown`))}>
+            {action.busy ? "正在拆" : "拆成分镜组"}
+          </button>
+        </>
+      )}
+
+      {node.type === "group" && (
+        <>
+          <p className="muted">{node.storyboard ? "分镜组：里面的图片节点按序号一个个执行，某一个没成功不影响后面的，可以单独再试。" : "普通分组：只是把节点圈在一起，方便一起拖。"}</p>
+          <div className="row">
+            <button type="button" className="btn sm" onClick={() => patch({ storyboard: !node.storyboard })}>
+              {node.storyboard ? "改成普通分组" : "改成分镜组"}
+            </button>
+            <button type="button" className="btn sm" onClick={() => void ops([{ type: "ungroup", id: node.id }])}>
+              解散分组
+            </button>
+          </div>
+        </>
+      )}
+
+      {node.type === "audio" && node.audioKind !== "music" && <SpeechFields node={node} state={state} patch={patch} />}
+
+      {(node.type === "video" || (node.type === "audio" && node.audioKind === "music")) && (
+        <>
+          <div className="field">
+            <label htmlFor="n-prompt2">{node.type === "video" ? "画面里发生什么" : "风格、乐器、情绪"}</label>
+            <textarea id="n-prompt2" className="input" style={{ height: 96, padding: "8px 12px" }} value={prompt} onChange={(e) => setPrompt(e.target.value)} onBlur={() => prompt !== (node.prompt ?? "") && patch({ prompt })} />
+          </div>
+          <div className="row">
+            {node.type === "video" && (
+              <label className="pill">
+                比例
+                <select value={node.ratio ?? "16:9"} onChange={(e) => patch({ ratio: e.target.value })}>
+                  {RATIOS.map((r) => (
+                    <option key={r}>{r}</option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <label className="pill">
+              时长
+              <select value={node.seconds ?? (node.type === "video" ? 5 : 30)} onChange={(e) => patch({ seconds: Number(e.target.value) })}>
+                {(node.type === "video" ? [3, 4, 5, 6, 8, 10, 12, 15] : [15, 30, 60, 120]).map((n) => (
+                  <option key={n} value={n}>
+                    {n} 秒
+                  </option>
+                ))}
+              </select>
+            </label>
+            {node.type === "video" && (
+              <label className="pill">
+                候选
+                <select value={node.count ?? 1} onChange={(e) => patch({ count: Number(e.target.value) })}>
+                  {[1, 2, 3, 4].map((n) => (
+                    <option key={n} value={n}>
+                      {n} 个
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+          </div>
+        </>
+      )}
+
+      {node.type === "image" && !node.src && (
+        <>
+          <div className="field">
+            <label htmlFor="n-prompt">提示词</label>
+            <textarea id="n-prompt" className="input" style={{ height: 96, padding: "8px 12px" }} value={prompt} onChange={(e) => setPrompt(e.target.value)} onBlur={() => prompt !== (node.prompt ?? "") && patch({ prompt })} />
+          </div>
+          <div className="row">
+            <label className="pill">
+              比例
+              <select value={node.ratio ?? "1:1"} onChange={(e) => patch({ ratio: e.target.value })}>
+                {RATIOS.map((r) => (
+                  <option key={r}>{r}</option>
+                ))}
+              </select>
+            </label>
+            <label className="pill">
+              数量
+              <select value={node.count ?? 1} onChange={(e) => patch({ count: Number(e.target.value) })}>
+                {[1, 2, 3, 4].map((n) => (
+                  <option key={n} value={n}>
+                    {n} 张
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="pill">
+              模型
+              <select value={node.modelId || "auto"} onChange={(e) => patch({ modelId: e.target.value })}>
+                <option value="auto">自动</option>
+                {models.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        </>
+      )}
+
+      {(node.type === "image" || node.type === "video" || node.type === "audio") && (
+        <div className="stack">
+          <span className="meta">{node.type === "video" ? "上游（文本会拼进提示词；一张图是首帧，两张是首帧和尾帧）" : node.type === "audio" ? "上游（文本会接在后面）" : "上游（文本会拼进提示词，图片当参考）"}</span>
+          {parents.length === 0 && <span className="muted">还没有连上游。</span>}
+          {parents.map((p) => (
+            <div key={p.id} className="row between">
+              <span className="row" style={{ gap: 6 }}>
+                <span className="tag">{NODE_TYPE_LABEL[p.type]}</span>
+                {p.title}
+              </span>
+              <button type="button" className="btn quiet sm" onClick={() => void ops([{ type: "disconnect", from: p.id, to: node.id }])}>
+                断开
+              </button>
+            </div>
+          ))}
+          {!node.src && candidates.length > 0 && (
+            <label className="pill" style={{ alignSelf: "flex-start" }}>
+              连一个上游
+              <select value="" onChange={(e) => e.target.value && void ops([{ type: "connect", from: e.target.value, to: node.id }])}>
+                <option value="">选节点</option>
+                {candidates.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {NODE_TYPE_LABEL[c.type]} · {c.title}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {composed && composed.texts.length > 0 && (
+            <details>
+              <summary className="meta">看拼好的提示词</summary>
+              <pre className="raw" style={{ marginTop: 6 }}>{composed.prompt}</pre>
+            </details>
+          )}
+        </div>
+      )}
+
+      {node.type !== "group" && groups.length > 0 && (
+        <label className="pill" style={{ alignSelf: "flex-start" }}>
+          所在分组
+          <select value={node.groupId ?? ""} onChange={(e) => void ops([{ type: "set_group", ids: [node.id], groupId: e.target.value || null }])}>
+            <option value="">不在分组里</option>
+            {groups.map((g) => (
+              <option key={g.id} value={g.id}>
+                {g.title}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {node.order !== undefined && (
+        <label className="pill" style={{ alignSelf: "flex-start" }}>
+          组内序号
+          <select value={node.order} onChange={(e) => patch({ order: Number(e.target.value) })}>
+            {Array.from({ length: Math.max(node.order, storyboardMembers(doc, node.groupId!).length) }, (_, i) => (
+              <option key={i} value={i + 1}>
+                {i + 1}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+
+      {(node.type === "image" || node.type === "video" || node.type === "audio") && (
+        <div className="row">
+          {!node.src && (
+            <button type="button" className="btn primary sm" disabled={action.busy || task?.status === "running" || task?.status === "queued"} onClick={() => void action.run(() => call("POST", `/api/canvases/${doc.id}/nodes/${node.id}/run`))}>
+              {task ? "再生成一次" : "生成"}
+            </button>
+          )}
+          {image && node.type === "image" && (
+            <Link className="btn sm" to={`/canvas/image-tools?src=${encodeURIComponent(image)}&canvas=${doc.id}&node=${node.id}`}>
+              用图片工具处理
+            </Link>
+          )}
+        </div>
+      )}
+      <ErrorNote error={action.error} />
+
+      {task && task.kind === "image" && task.outputs.length > 1 && (
+        <div className="stack">
+          <span className="meta">点一张设为主图，下游用的是主图</span>
+          <div className="row" style={{ gap: 6 }}>
+            {task.outputs.map((o, i) => (
+              <button key={o.url} type="button" className={`thumb-pick${(node.pick ?? 1) === i + 1 ? " on" : ""}`} aria-pressed={(node.pick ?? 1) === i + 1} aria-label={`第 ${i + 1} 张`} onClick={() => patch({ pick: i + 1 })}>
+                <img src={o.url} alt="" />
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+      {task && <ResultCard task={task} />}
+    </div>
+  );
+}
+
+/** 配音节点的稿子和音色。 */
+function SpeechFields({ node, state, patch }: { node: CanvasNode; state: AppState; patch: (fields: Record<string, unknown>) => void }) {
+  const [text, setText] = useState(node.text ?? "");
+  useEffect(() => setText(node.text ?? ""), [node.text]);
+  const tts = state.models.find((m) => m.category === "speech" && m.enabled && m.modes.includes("tts"));
+  const voices = [...voicesOf(tts).map((v) => ({ value: v, label: v })), ...state.assets.filter((a) => a.kind === "voice" && !a.deletedAt).map((a) => ({ value: a.id, label: `${a.name}（克隆）` }))];
+  return (
+    <>
+      <div className="field">
+        <label htmlFor="n-say">要念的稿子</label>
+        <textarea id="n-say" className="input" style={{ height: 96, padding: "8px 12px" }} value={text} onChange={(e) => setText(e.target.value)} onBlur={() => text !== (node.text ?? "") && patch({ text })} />
+      </div>
+      <label className="pill" style={{ alignSelf: "flex-start" }}>
+        音色
+        <select value={node.voice ?? ""} onChange={(e) => patch({ voice: e.target.value })}>
+          <option value="">选一个</option>
+          {voices.map((v) => (
+            <option key={v.value} value={v.value}>
+              {v.label}
+            </option>
+          ))}
+        </select>
+      </label>
+      {!tts && <span className="meta">还没有能配音的模型。</span>}
+    </>
+  );
+}
+
+/** 画布的助手：这张画布专用的一段对话，发消息时带上当前选中的节点。 */
+function Assistant({ doc, state, selected }: { doc: CanvasDoc; state: AppState; selected: string[] }) {
+  const action = useAction();
+  const session = state.chats.find((c) => c.canvasId === doc.id);
+  const names = selected.flatMap((id) => doc.nodes.find((n) => n.id === id)?.title ?? []);
+  if (!state.assistantModelId) {
+    return (
+      <div className="notice warn stack">
+        <span>助手需要一个能调用工具的对话模型。接好后在模型列表里点“测一下”。</span>
+        <Link to="/settings/models" className="btn primary sm">
+          去接模型
+        </Link>
+      </div>
+    );
+  }
+  if (!session) {
+    return (
+      <div className="stack" style={{ gap: 10 }}>
+        <p className="muted">助手能看到这张画布上的节点和连线。它想改画布时会先把打算怎么改给你看，你点了“照这样做”才会动。</p>
+        <button type="button" className="btn primary" disabled={action.busy} onClick={() => void action.run(() => call<ChatSession>("POST", "/api/chats", { projectId: doc.projectId, canvasId: doc.id }))}>
+          叫助手来
+        </button>
+        <ErrorNote error={action.error} />
+      </div>
+    );
+  }
+  return (
+    <>
+      <span className="meta">{names.length ? `正在看：${names.join("、")}` : "没选节点时，助手看的是整张画布"}</span>
+      <Thread session={session} state={state} selected={selected} compact hint="比如：搭一个出产品主图的流程；或者选中一个节点说“把它延展成三个尺寸”。" />
+    </>
+  );
+}
+
+function CanvasMenu({ doc }: { doc: CanvasDoc }) {
+  const [title, setTitle] = useState(doc.title);
+  const action = useAction();
+  useEffect(() => setTitle(doc.title), [doc.title]);
+  return (
+    <div className="stack" style={{ marginTop: "auto" }}>
+      <label htmlFor="c-title" className="meta">
+        这张画布的名字
+      </label>
+      <input id="c-title" className="input" value={title} onChange={(e) => setTitle(e.target.value)} onBlur={() => title.trim() && title !== doc.title && void action.run(() => call("PATCH", `/api/canvases/${doc.id}`, { title }))} />
+      <button
+        type="button"
+        className="btn quiet sm"
+        onClick={() => {
+          if (window.confirm(`删除画布“${doc.title}”？节点和连线会一起删掉，找不回来。已经生成的图还在任务里。`)) void action.run(() => call("DELETE", `/api/canvases/${doc.id}`));
+        }}
+      >
+        删除这张画布
+      </button>
+      <ErrorNote error={action.error} />
+    </div>
+  );
+}

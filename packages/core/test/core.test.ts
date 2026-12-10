@@ -164,3 +164,30 @@ test("尺寸：按比例选最接近的，模型声明了尺寸就只在里面�
   assert.equal(sizeForRatio("1:1"), "1024x1024");
   assert.equal(sizeForRatio("16:9", ["1024x1024", "1920x1080"]), "1920x1080");
 });
+
+test("资产设定：只带有设定且没进回收站的", async () => {
+  const { assetBrief } = await import("../src/index");
+  const base = { projectId: null, tags: [], images: [], rating: 0, createdAt: "" };
+  const text = assetBrief([
+    { ...base, id: "1", code: "A-0001", kind: "character", name: "阿岳", description: " 红色围巾 " },
+    { ...base, id: "2", code: "A-0002", kind: "scene", name: "山脊", description: "" },
+    { ...base, id: "3", code: "A-0003", kind: "style", name: "胶片", description: "颗粒", deletedAt: "2026-01-01" },
+  ]);
+  assert.equal(text, "角色「阿岳」(A-0001): 红色围巾");
+  assert.equal(assetBrief([]), "");
+});
+
+test("计划：丢掉格式不对的步骤，状态不认识的当成没开始", async () => {
+  const { readPlan } = await import("../src/index");
+  assert.deepEqual(readPlan({ steps: [{ title: " 出图 ", status: "in_progress" }, { title: "" }, null, { title: "检查", status: "weird" }] }), [
+    { title: "出图", status: "in_progress" },
+    { title: "检查", status: "pending" },
+  ]);
+  assert.deepEqual(readPlan("不是对象"), []);
+});
+
+test("对话说明：放手程度和能不能看图都写进去", async () => {
+  const { chatTaskText } = await import("../src/index");
+  assert.match(chatTaskText("雪山之约", "ask", false), /项目「雪山之约」[\s\S]*每步都问[\s\S]*你不能看图/);
+  assert.match(chatTaskText("x", "free", true), /尽量自己推进[\s\S]*你能看图/);
+});

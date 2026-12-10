@@ -109,3 +109,56 @@ export function sizeForRatio(ratio: string, sizes?: string[]): string {
   }
   return best;
 }
+
+export interface MediaInfo {
+  kind: "video" | "audio";
+  /** 文件扩展名。 */
+  ext: string;
+  mime: string;
+  /** 时长（秒）。读不出来就是 null。 */
+  seconds: number | null;
+}
+
+/** 看文件开头认出它是哪种视频或音频。认不出来返回 null。只读 MP4 的时长，别的格式要等接了 ffmpeg。 */
+export function readMediaInfo(bytes: Uint8Array): MediaInfo | null {
+  if (bytes.length < 12) return null;
+  const head = ascii(bytes, 0, 4);
+  if (ascii(bytes, 4, 4) === "ftyp") {
+    const brand = ascii(bytes, 8, 4);
+    if (brand.startsWith("M4A")) return { kind: "audio", ext: "m4a", mime: "audio/mp4", seconds: mp4Seconds(bytes) };
+    return { kind: "video", ext: brand.startsWith("qt") ? "mov" : "mp4", mime: brand.startsWith("qt") ? "video/quicktime" : "video/mp4", seconds: mp4Seconds(bytes) };
+  }
+  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) return { kind: "video", ext: "webm", mime: "video/webm", seconds: null };
+  if (head === "RIFF" && ascii(bytes, 8, 4) === "WAVE") return { kind: "audio", ext: "wav", mime: "audio/wav", seconds: null };
+  if (head === "OggS") return { kind: "audio", ext: "ogg", mime: "audio/ogg", seconds: null };
+  if (head === "fLaC") return { kind: "audio", ext: "flac", mime: "audio/flac", seconds: null };
+  if (head.startsWith("ID3") || (bytes[0] === 0xff && (bytes[1]! & 0xe0) === 0xe0)) return { kind: "audio", ext: "mp3", mime: "audio/mpeg", seconds: null };
+  return null;
+}
+
+/** 在 MP4 的 moov/mvhd 里读总时长。 */
+function mp4Seconds(bytes: Uint8Array): number | null {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const find = (start: number, end: number, name: string): [number, number] | null => {
+    let offset = start;
+    while (offset + 8 <= end) {
+      let size = view.getUint32(offset);
+      let header = 8;
+      if (size === 1 && offset + 16 <= end) {
+        size = Number(view.getBigUint64(offset + 8));
+        header = 16;
+      }
+      if (size === 0) size = end - offset;
+      if (size < header) return null;
+      if (ascii(bytes, offset + 4, 4) === name) return [offset + header, Math.min(end, offset + size)];
+      offset += size;
+    }
+    return null;
+  };
+  const moov = find(0, bytes.length, "moov");
+  const mvhd = moov && find(moov[0], moov[1], "mvhd");
+  if (!mvhd || mvhd[0] + 32 > bytes.length) return null;
+  const version = bytes[mvhd[0]];
+  const [scale, duration] = version === 1 ? [view.getUint32(mvhd[0] + 20), Number(view.getBigUint64(mvhd[0] + 24))] : [view.getUint32(mvhd[0] + 12), view.getUint32(mvhd[0] + 16)];
+  return scale > 0 ? Math.round((duration / scale) * 100) / 100 : null;
+}
