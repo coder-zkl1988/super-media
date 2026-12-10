@@ -538,3 +538,21 @@ textarea.input.raw-edit { height: 180px; padding: 8px 10px; font-family: ui-mono
   .search-open kbd { display: none; }
   .save-state { display: none; }
 }
+
+/* 第 30 阶段：快速生成的两个起步区、提示词库、项目的批量管理和状态 */
+.starter-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(200px, 100%), 1fr)); gap: 10px; }
+.starter-card { display: flex; flex-direction: column; align-items: stretch; gap: 4px; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); color: var(--ink); text-align: left; text-decoration: none; font: inherit; cursor: pointer; }
+.starter-card:hover:not(:disabled):not(.off) { border-color: var(--ink); }
+.starter-card.over { border-style: dashed; border-color: var(--ink); background: var(--surface); }
+.starter-card.off { cursor: default; opacity: 0.7; }
+.starter-card:disabled { cursor: default; opacity: 0.6; }
+.starter-card .tag { align-self: flex-start; }
+.prompt-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr)); gap: 8px; max-height: 420px; overflow: auto; }
+.prompt-card { display: flex; flex-direction: column; gap: 6px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+.prompt-card p { margin: 0; color: var(--text-body); font-size: 13px; line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+.batch-bar { padding: 10px; }
+.project-card.picked { border-color: var(--ink); box-shadow: 0 0 0 1px var(--ink); }
+.tag.status-done { background: var(--teal-tint); color: var(--ink); }
+.tag.status-waiting { background: var(--amber-tint); color: var(--amber); }
+.tag.status-shooting { background: var(--ink); color: var(--lime); }
+.tag.status-draft { background: var(--surface-2); }

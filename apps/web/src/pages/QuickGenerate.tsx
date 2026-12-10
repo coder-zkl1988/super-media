@@ -1,14 +1,25 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
-import { ASSET_KIND_LABEL, estimateCost, gate, selectModel, type AssetKind, type ModelRecord, type Task } from "@super-media/core";
-import { call, useAction, useApp, type AppState } from "../api";
+import { ASSET_KIND_LABEL, WRITING_KINDS, estimateCost, gate, selectModel, type AssetKind, type ModelRecord, type Task, type Timeline } from "@super-media/core";
+import { call, upload, useAction, useApp, type AppState } from "../api";
+import { PromptLibrary } from "../prompts";
 import { Helper as Assist, LookPicks, ModeSwitch } from "../pickers";
 import { Empty, ErrorNote, Media, Money, Num, Seg, StatusTag, Switch, taskAmount } from "../ui";
 
 const RATIOS = ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"];
-const STYLES = ["", "胶片写实", "干净商业", "电影感", "手绘插画", "水墨"];
+export const STYLES = ["", "胶片写实", "干净商业", "电影感", "手绘插画", "水墨"];
 
-type Kind = "image" | "video" | "speech" | "music";
+type Kind = "image" | "video" | "speech" | "music" | "text";
+
+/** 设计稿“从模板开始”的几张卡：去哪个页面、做什么。 */
+const STARTERS: Array<{ title: string; where: string; does: string; to: string; needs?: string }> = [
+  { title: "文字生图", where: "画布", does: "一句话出 4 张图，挑一张继续改", to: "/canvas?start=text-image" },
+  { title: "故事转分镜", where: "分镜", does: "贴进剧本，自动拆成镜头和角色", to: "/story/scenes" },
+  { title: "一句话成片", where: "导演", does: "研究、写稿、出素材、剪好", to: "/director" },
+  { title: "口播出镜", where: "视频生成", does: "写好稿子，选个形象和声音", to: "/story/video?mode=lip-sync", needs: "要一个能按声音对口型的视频模型" },
+  { title: "长视频切短片", where: "剪辑", does: "自动找高光，加字幕，出竖版", to: "/edit/transcript" },
+  { title: "商品图换背景", where: "图片工具", does: "抠图、换景、延展多个尺寸", to: "/canvas/image-tools?tool=cutout" },
+];
 
 export function QuickGenerate() {
   const { state, project } = useApp();
@@ -23,6 +34,8 @@ export function QuickGenerate() {
           <ModeSwitch now="one" />
         </div>
         <Composer state={state} />
+        <FromHand />
+        <Starters />
         <Recent tasks={tasks} />
       </div>
       <aside className="col side">
@@ -45,9 +58,17 @@ function Composer({ state }: { state: AppState }) {
   const [rewrite, setRewrite] = useState(true);
   const [assetIds, setAssetIds] = useState<string[]>([]);
   const [looks, setLooks] = useState<Record<string, string>>({});
+  const [quality, setQuality] = useState<"standard" | "high">("standard");
+  const [library, setLibrary] = useState(false);
   const action = useAction();
   const navigate = useNavigate();
   const { project } = useApp();
+  // 项目默认设置：切到一个项目时，比例和风格先照它的来（之后可以改）。
+  useEffect(() => {
+    const defaults = project?.defaults;
+    if (defaults?.ratio && RATIOS.includes(defaults.ratio)) setRatio(defaults.ratio);
+    if (defaults?.style) setStyle(defaults.style);
+  }, [project?.id, project?.defaults?.ratio, project?.defaults?.style]);
   const assets = state.assets.filter((a) => !a.deletedAt && a.description.trim() && a.kind !== "video" && a.kind !== "voice" && (a.projectId === null || a.projectId === project?.id));
 
   const imageModels = state.models.filter((m) => m.category === "image" && m.enabled);
@@ -66,7 +87,7 @@ function Composer({ state }: { state: AppState }) {
 
   const submit = () =>
     action.run(async () => {
-      await call("POST", "/api/generate/image", { prompt, ratio, count, modelId, style, skillId, rewrite, projectId: project?.id, assetIds, looks });
+      await call("POST", "/api/generate/image", { prompt, ratio, count, modelId, style, skillId, rewrite, projectId: project?.id, assetIds, looks, quality });
       setPrompt("");
     });
 
@@ -76,16 +97,31 @@ function Composer({ state }: { state: AppState }) {
         <Seg
           label="生成类型"
           value={kind}
-          onChange={(next) => (next === "image" ? setKind(next) : navigate(next === "video" ? "/story/video" : "/story/audio"))}
+          onChange={(next) => (next === "image" || next === "text" ? setKind(next) : navigate(next === "video" ? "/story/video" : "/story/audio"))}
           options={[
             { value: "image", label: "图片" },
             { value: "video", label: "视频" },
             { value: "speech", label: "配音" },
             { value: "music", label: "音乐" },
+            { value: "text", label: "文字" },
           ]}
         />
         <span className="meta">视频、配音、音乐的选项多，点了会带你去它们各自的页面</span>
       </div>
+      {kind === "text" ? (
+        <Writing state={state} projectId={project?.id} />
+      ) : (
+        <>
+      <div className="row" style={{ gap: 6 }}>
+        <button type="button" className={`pill${library ? " on" : ""}`} aria-expanded={library} onClick={() => setLibrary((v) => !v)}>
+          提示词库
+        </button>
+      </div>
+      {library && (
+        <div className="card" style={{ padding: 10 }}>
+          <PromptLibrary mode="pick" onUse={(text) => (setPrompt(text), setLibrary(false))} />
+        </div>
+      )}
 
       <label htmlFor="prompt" className="sr">
         描述你想要的画面
@@ -106,7 +142,8 @@ function Composer({ state }: { state: AppState }) {
         <Pick label="比例" value={ratio} onChange={setRatio} options={RATIOS.map((r) => [r, r])} />
         <Pick label="数量" value={String(count)} onChange={(v) => setCount(Number(v))} options={[1, 2, 3, 4, 6, 8].map((n) => [String(n), `${n} 张`])} />
         <Pick label="模型" value={modelId} onChange={setModelId} options={[["auto", "自动"], ...imageModels.map((m): [string, string] => [m.id, m.name])]} />
-        <Pick label="风格" value={style} onChange={setStyle} options={STYLES.map((s) => [s, s || "不指定"])} />
+        <Pick label="风格" value={style} onChange={setStyle} options={(STYLES.includes(style) ? STYLES : [...STYLES, style]).map((s) => [s, s || "不指定"])} />
+        <Pick label="画质" value={quality} onChange={(v) => setQuality(v as "standard" | "high")} options={[["standard", "标准"], ["high", "高"]]} />
         <Pick label="做法" value={skillId} onChange={setSkillId} options={[["", "自由发挥"], ...state.skills.map((s): [string, string] => [s.id, s.name])]} />
         {assets.length > 0 && (
           <details className="pick-assets">
@@ -132,6 +169,7 @@ function Composer({ state }: { state: AppState }) {
       </div>
 
       {rewrite && !hasChat && <p className="meta">没有接可用的对话模型，会按你的原话直接生成。接一个对话模型后，提示词会先改写成图片模型吃的写法。</p>}
+      {quality === "high" && plan && !/gpt-image|dall-e-3/i.test(plan.model.name) && <p className="meta">{plan.model.name} 不一定认“画质”这个参数，为了不被拒，这次不发，按它自己的默认画质出。现在只有 gpt-image 系列和 dall-e-3 会真的收到“高画质”。</p>}
       {skillId && (!rewrite || !hasChat) && <p className="meta">选了做法但没开改写：做法是通过改写提示词起作用的，这次不会生效。</p>}
 
       {imageModels.length === 0 ? (
@@ -161,7 +199,180 @@ function Composer({ state }: { state: AppState }) {
           </button>
         </div>
       )}
+        </>
+      )}
       <ErrorNote error={action.error} />
+    </section>
+  );
+}
+
+/** 快速生成里的“文字”：让对话模型写文案、标题、口播稿或出图提示词。写出来能复制、存成资产、再写一版。 */
+function Writing({ state, projectId }: { state: AppState; projectId?: string }) {
+  const [kind, setKind] = useState("copy");
+  const [said, setSaid] = useState("");
+  const [result, setResult] = useState<{ text: string; model: string } | null>(null);
+  const [note, setNote] = useState("");
+  const action = useAction();
+  const hasChat = state.models.some((m) => m.category === "chat" && m.enabled && m.verify.state !== "failed");
+  const write = () => action.run(async () => (setNote(""), setResult(await call<{ text: string; model: string }>("POST", "/api/generate/text", { prompt: said, kind, projectId }))));
+  return (
+    <div className="stack">
+      <div className="row" style={{ gap: 6 }}>
+        <Pick label="写什么" value={kind} onChange={setKind} options={WRITING_KINDS.map((k): [string, string] => [k.id, k.label])} />
+      </div>
+      <label htmlFor="say-text" className="sr">
+        要写什么
+      </label>
+      <textarea id="say-text" className="input" placeholder="比如：露营炉新品，主打零下也能一次点着，给小红书写" value={said} onChange={(e) => setSaid(e.target.value)} />
+      {!hasChat && <p className="meta">写文字要一个对话模型，现在没有能用的。去“设置 · 模型与接口”接一个。</p>}
+      <div className="row between">
+        <span className="meta">写文字不算生成任务，不进任务列表；对话模型的钱一般按字数算，这里不估价。</span>
+        <button type="button" className="btn primary lg" disabled={!said.trim() || !hasChat || action.busy} onClick={() => void write()}>
+          {action.busy ? "在写" : result ? "再写一版" : "写"}
+        </button>
+      </div>
+      {result && (
+        <div className="card" style={{ padding: 12, gap: 8 }}>
+          <span className="meta">{result.model} 写的：</span>
+          <p style={{ whiteSpace: "pre-wrap", margin: 0 }}>{result.text}</p>
+          <div className="row" style={{ gap: 6 }}>
+            <button type="button" className="btn sm" onClick={() => void navigator.clipboard?.writeText(result.text).then(() => setNote("复制了。"), () => setNote("浏览器不让复制，手动选中复制吧。"))}>
+              复制
+            </button>
+            <button
+              type="button"
+              className="btn sm"
+              disabled={action.busy || !projectId}
+              onClick={() =>
+                void action.run(async () => {
+                  await call("POST", "/api/assets", { projectId, kind: kind === "prompt" ? "prompt" : "text", name: said.trim().slice(0, 20) || "写的文字", description: result.text });
+                  setNote(`存进资产库了（${kind === "prompt" ? "提示词" : "文本"}）。`);
+                })
+              }
+            >
+              存成资产
+            </button>
+          </div>
+          {note && <span className="meta">{note}</span>}
+        </div>
+      )}
+      <ErrorNote error={action.error} />
+    </div>
+  );
+}
+
+/**
+ * 设计稿的“从手上的东西开始”：手上已经有东西时，拖进来直接去对应的地方。
+ * 视频（或声音）→ 放上一条新时间线，去文字剪辑；图片 → 去图片工具；参考片 → 去拆参考片。
+ */
+function FromHand() {
+  const { state, project } = useApp();
+  const navigate = useNavigate();
+  const action = useAction();
+  const [step, setStep] = useState("");
+  if (!state || !project) return null;
+  const take = (want: "talk" | "image" | "reference", file: File) =>
+    action.run(async () => {
+      setStep(`正在传 ${file.name}…`);
+      try {
+        const saved = await upload(file);
+        const name = file.name.replace(/\.[^.]+$/, "").slice(0, 40) || "素材";
+        if (want === "image") {
+          if (saved.kind !== "image") throw new Error("这里要拖一张图片。");
+          return navigate(`/canvas/image-tools?src=${encodeURIComponent(saved.url)}`);
+        }
+        if (saved.kind !== "video" && !(want === "talk" && saved.kind === "audio")) throw new Error(want === "talk" ? "这里要拖一段视频或者声音。" : "这里要拖一段视频。");
+        if (want === "reference") {
+          await call("POST", "/api/references", { projectId: project.id, src: saved.url, name, note: "" });
+          return navigate("/director/reference");
+        }
+        const made = await call<Timeline>("POST", "/api/timelines", { projectId: project.id, title: name });
+        await call("POST", `/api/timelines/${made.id}/media`, { src: saved.url, name });
+        try {
+          localStorage.setItem("super-media.timeline", made.id);
+        } catch {
+          // 记不住就让剪辑页自己挑最新的那条。
+        }
+        navigate("/edit/transcript");
+      } finally {
+        setStep("");
+      }
+    });
+  return (
+    <section className="stack" aria-label="从手上的东西开始">
+      <h2 className="sec-title">从手上的东西开始</h2>
+      <div className="starter-grid">
+        <Drop title="拖进一段视频" does="按文字剪、切成短片" accept="video/*,audio/*" busy={action.busy} onFile={(f) => void take("talk", f)} />
+        <Drop title="拖进一张图" does="重绘、扩图、换光" accept="image/png,image/jpeg,image/webp" busy={action.busy} onFile={(f) => void take("image", f)} />
+        <Drop title="拖进一段参考片" does="拆开它的节奏照着做" accept="video/*" busy={action.busy || !state.ffmpeg.available} onFile={(f) => void take("reference", f)} hint={state.ffmpeg.available ? "视频链接读不了，先把参考片存到电脑上" : "要先装 ffmpeg"} />
+        <div className="starter-card off" aria-disabled="true">
+          <span className="name">贴网址或设计稿</span>
+          <span className="meta">做成产品介绍</span>
+          <span className="tag">还没做（第 37 阶段）</span>
+        </div>
+      </div>
+      {step && <span className="meta">{step}</span>}
+      <ErrorNote error={action.error} />
+    </section>
+  );
+}
+
+function Drop({ title, does, accept, busy, onFile, hint }: { title: string; does: string; accept: string; busy: boolean; onFile: (file: File) => void; hint?: string }) {
+  const input = useRef<HTMLInputElement>(null);
+  const [over, setOver] = useState(false);
+  return (
+    <button
+      type="button"
+      className={`starter-card${over ? " over" : ""}`}
+      disabled={busy}
+      onClick={() => input.current?.click()}
+      onDragOver={(e) => (e.preventDefault(), setOver(true))}
+      onDragLeave={() => setOver(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setOver(false);
+        const file = e.dataTransfer.files[0];
+        if (file) onFile(file);
+      }}
+    >
+      <span className="name">{title}</span>
+      <span className="meta">{does}</span>
+      {hint && <span className="meta">{hint}</span>}
+      <input
+        ref={input}
+        type="file"
+        accept={accept}
+        hidden
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = "";
+          if (file) onFile(file);
+        }}
+      />
+    </button>
+  );
+}
+
+/** 设计稿的“从模板开始”：常做的几件事，点了直接去那个地方。 */
+function Starters() {
+  return (
+    <section className="stack" aria-label="从模板开始">
+      <div className="row between">
+        <h2 className="sec-title">从模板开始</h2>
+        <Link to="/settings/agents">全部模板和技能</Link>
+      </div>
+      <div className="starter-grid">
+        {STARTERS.map((s) => (
+          <Link key={s.title} to={s.to} className="starter-card">
+            <span className="row between">
+              <span className="name">{s.title}</span>
+              <span className="tag">{s.where}</span>
+            </span>
+            <span className="meta">{s.does}</span>
+            {s.needs && <span className="meta">{s.needs}</span>}
+          </Link>
+        ))}
+      </div>
     </section>
   );
 }

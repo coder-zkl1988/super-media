@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
-import type { Asset, CanvasDoc, ChatSession, CustomAction, ProjectTemplate, Recipe, Footage, ModelRecord, Production, Reference, Script, StockProvider, Timeline, Transcript, Project, Provider, Settings, Task } from "@super-media/core";
+import type { Asset, PromptSource, CanvasDoc, ChatSession, CustomAction, ProjectTemplate, Recipe, Footage, ModelRecord, Production, Reference, Script, StockProvider, Timeline, Transcript, Project, Provider, Settings, Task } from "@super-media/core";
 
 export interface AppState {
   providers: Array<Provider & { keyHint: string }>;
@@ -29,6 +29,7 @@ export interface AppState {
   actions: CustomAction[];
   recipes: Recipe[];
   templates: ProjectTemplate[];
+  promptSources: PromptSource[];
   /** 素材站的密钥填了没有（只有提示，没有密钥本身）。 */
   stock: Record<StockProvider, { hint: string }>;
   dubbing: Array<{ timelineId: string; done: number; total: number; running: boolean; notes: string[]; error?: string }>;

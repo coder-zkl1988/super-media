@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { CAMERA_MOVES, VIDEO_MODES, VIDEO_TOOLS, estimateCost, gate, selectModel, videoModeBlocked, videoToolBlocked, type Project, type VideoModeId } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState, type Uploaded } from "../api";
@@ -11,7 +11,11 @@ const RATIOS = ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"];
 /** 视频生成：选一种生成方式，给素材，出几个候选，挑一个。 */
 export function VideoGen() {
   const { state, project } = useApp();
-  const [modeId, setModeId] = useState<VideoModeId>("text");
+  // 地址里带 mode=生成方式（从“从模板开始 · 口播出镜”过来是 lip-sync）就先选它。
+  const [modeId, setModeId] = useState<VideoModeId>(() => {
+    const asked = new URLSearchParams(window.location.search).get("mode");
+    return VIDEO_MODES.find((m) => m.id === asked)?.id ?? "text";
+  });
   const [prompt, setPrompt] = useState("");
   const [first, setFirst] = useState<string>();
   const [last, setLast] = useState<string>();
@@ -19,6 +23,11 @@ export function VideoGen() {
   const [audio, setAudio] = useState<Uploaded>();
   const [seconds, setSeconds] = useState(5);
   const [ratio, setRatio] = useState("16:9");
+  // 项目默认比例：切到一个项目时先照它的来。
+  useEffect(() => {
+    const wanted = project?.defaults?.ratio;
+    if (wanted && RATIOS.includes(wanted)) setRatio(wanted);
+  }, [project?.id, project?.defaults?.ratio]);
   const [resolution, setResolution] = useState("720p");
   const [withAudio, setWithAudio] = useState(false);
   const [count, setCount] = useState(1);

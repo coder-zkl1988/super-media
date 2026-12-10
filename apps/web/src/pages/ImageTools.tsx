@@ -25,7 +25,11 @@ function toBlob(canvas: HTMLCanvasElement): Promise<Blob> {
 export function ImageTools() {
   const { state, project } = useApp();
   const [params, setParams] = useSearchParams();
-  const [toolId, setToolId] = useState("inpaint");
+  // 地址里带 tool=工具（“从模板开始 · 商品图换背景”带的是 cutout）就先选它。
+  const [toolId, setToolId] = useState(() => {
+    const asked = new URLSearchParams(window.location.search).get("tool");
+    return IMAGE_TOOLS.some((t) => t.id === asked) ? asked! : "inpaint";
+  });
   const [local, setLocal] = useState<Uploaded[]>([]);
   const files = useRef<HTMLInputElement>(null);
   const picker = useAction();

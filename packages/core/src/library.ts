@@ -11,6 +11,61 @@ export interface Project {
   archived: boolean;
   /** 品牌套件：这个项目里动效块共用的颜色和字体。 */
   brand?: Brand;
+  /** 做到哪了。没有就是“进行中”。 */
+  status?: ProjectStatus;
+  /** 属于哪个系列（几个项目一起做的一组，比如“新品季”）。 */
+  series?: string;
+  /** 项目默认设置：这个项目里新开的生成沿用它。 */
+  defaults?: ProjectDefaults;
+}
+
+export type ProjectStatus = "draft" | "active" | "shooting" | "waiting" | "done";
+export const PROJECT_STATUS: Array<{ id: ProjectStatus; label: string }> = [
+  { id: "draft", label: "草稿" },
+  { id: "active", label: "进行中" },
+  { id: "shooting", label: "拍摄中" },
+  { id: "waiting", label: "等你拍板" },
+  { id: "done", label: "已完成" },
+];
+
+/**
+ * 项目默认设置。style 是画面风格（一句话），ratio 是默认比例，
+ * seed 给了就是“全项目固定随机种子”：这个项目里的生成都带上它（只有收这个参数的接口会用上）。
+ */
+export interface ProjectDefaults {
+  style?: string;
+  ratio?: string;
+  seed?: number;
+}
+
+/** 读项目默认设置。给 null 或空的就是去掉那一项；比例要是“宽:高”的样子。 */
+export function readProjectDefaults(value: unknown, before: ProjectDefaults = {}): ProjectDefaults {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("项目默认设置的格式不对。");
+  const input = value as Record<string, unknown>;
+  const out: ProjectDefaults = { ...before };
+  if ("style" in input) {
+    const style = typeof input.style === "string" ? input.style.trim().slice(0, 40) : "";
+    if (style) out.style = style;
+    else delete out.style;
+  }
+  if ("ratio" in input) {
+    const ratio = typeof input.ratio === "string" ? input.ratio.trim() : "";
+    if (!ratio) delete out.ratio;
+    else if (/^\d{1,2}:\d{1,2}$/.test(ratio) && !ratio.split(":").some((n) => Number(n) === 0)) out.ratio = ratio;
+    else throw new Error("默认比例要写成“宽:高”，比如 16:9。");
+  }
+  if ("seed" in input) {
+    if (input.seed === null || input.seed === "") delete out.seed;
+    else if (typeof input.seed === "number" && Number.isInteger(input.seed) && input.seed >= 0 && input.seed <= 2147483647) out.seed = input.seed;
+    else throw new Error("随机种子要是 0 到 2147483647 之间的整数。");
+  }
+  return out;
+}
+
+/** 系列名：去掉两头空白，最多 20 个字；空的就是不属于哪个系列。 */
+export function readSeries(value: unknown): string | undefined {
+  const series = typeof value === "string" ? value.trim().slice(0, 20) : "";
+  return series || undefined;
 }
 
 export type AssetKind = "character" | "scene" | "prop" | "style" | "image" | "prompt" | "text" | "voice" | "video";
@@ -429,3 +484,112 @@ export const PROJECT_TEMPLATES: ProjectTemplate[] = [
     ],
   },
 ];
+
+// ---- 提示词库 ----
+
+/** 提示词库里的一条。source 是从哪来的：builtin 是程序自带的，其余是用户加的来源的编号。 */
+export interface PromptEntry {
+  id: string;
+  category: string;
+  title: string;
+  prompt: string;
+  source: string;
+}
+
+/**
+ * 用户自己加的提示词来源：一个网址，返回一份 JSON 提示词列表。按设的周期自动更新，
+ * 取不到的时候用上一次取到的（entries 就是上一次的缓存）。
+ */
+export interface PromptSource {
+  id: string;
+  name: string;
+  url: string;
+  every: "day" | "week" | "manual";
+  /** 上一次取成功的时间。 */
+  fetchedAt?: string;
+  /** 上一次去取的时间（成没成都算）。 */
+  triedAt?: string;
+  /** 上一次没取成的原因；取成了就清掉。 */
+  error?: string;
+  entries: PromptEntry[];
+}
+
+export const PROMPT_CATEGORIES = ["产品", "人像", "海报", "插画", "场景"];
+
+const builtin = (id: string, category: string, title: string, prompt: string): PromptEntry => ({ id: `builtin-${id}`, category, title, prompt, source: "builtin" });
+
+/** 程序自带的一批提示词。写的是看得见的东西，按“主体、环境、光线、镜头、质感、风格”的顺序。 */
+export const BUILTIN_PROMPTS: PromptEntry[] = [
+  builtin("float", "产品", "悬浮产品，纯色底", "产品悬浮在画面正中，略微倾斜，下方有柔和的投影；纯色背景，颜色取产品的辅助色；柔和的大面积顶光加一盏轮廓光勾出边缘；正面平视，85mm，背景干净无杂物；商业摄影质感。"),
+  builtin("desk", "产品", "桌面俯拍，自然光", "产品放在浅色木纹桌面上，旁边散放两三样相关的小物件；窗边自然光从左侧斜照，留下长长的柔和阴影；正上方俯拍，构图留白；生活方式摄影，温暖、安静。"),
+  builtin("snow", "产品", "雪地微距，逆光", "产品半埋在新雪里，表面挂着细小的冰晶；清晨低角度逆光，雪粒发亮，背景虚化成冷蓝色光斑；微距镜头，浅景深；户外装备广告的质感。"),
+  builtin("splash", "产品", "水花定格", "饮料瓶在画面中央，四周溅起的水花被瞬间定格，水珠清晰；深色背景，两侧各一盏条形灯勾出瓶身轮廓；高速摄影，锐利，高对比。"),
+  builtin("studio-white", "产品", "白底主图", "产品正面摆放在纯白无缝背景上，影子很淡；均匀的柔光箱照明，没有高光溢出；正面略俯视，产品占画面七成；电商主图的标准拍法，清楚、干净。"),
+  builtin("portrait-window", "人像", "窗边自然光人像", "一个人坐在窗边，侧脸望向窗外，表情放松；午后柔和的窗光从一侧照来，另一侧暗下去；胸像构图，85mm，背景是虚化的室内；胶片质感，颜色偏暖。"),
+  builtin("portrait-street", "人像", "街头抓拍", "一个年轻人走在傍晚的街道上，回头看向镜头；路边的霓虹和车灯在背景里化成光斑；中景，35mm，略带运动感；纪实街拍风格，颗粒感。"),
+  builtin("portrait-studio", "人像", "棚拍形象照", "一个人正面半身，自然微笑，穿简单的纯色上衣；灰色背景，一盏大柔光箱从前上方照来，加一盏发光；85mm，眼睛清晰；干净的职业形象照。"),
+  builtin("portrait-outdoor", "人像", "户外逆光", "一个人站在开阔的草地上，头发被风吹起；日落前的逆光把轮廓镀成金色，脸部有柔和补光；中景，长焦压缩背景；温暖、自由的感觉。"),
+  builtin("poster-bold", "海报", "大字标题海报", "海报上方三分之一留给一行粗大的标题字，下方是主体的特写；高饱和的两种主色撞色；平面设计感，边距整齐，留白充分；印刷海报的质感。"),
+  builtin("poster-film", "海报", "电影海报", "主角站在画面中央偏下，背对镜头望向远方的城市剪影；天空占画面大半，云层厚重，有一道光从云缝里落下；画面上下留出放片名和演职员表的位置；电影感，冷暖对比。"),
+  builtin("poster-event", "海报", "活动宣传海报", "画面中央是活动的主视觉图形，几何色块层层叠放；上方标题，下方是时间地点的信息区；明亮活泼的配色；扁平设计，适合竖版。"),
+  builtin("poster-minimal", "海报", "极简海报", "大面积单色背景，画面中只有一件小小的物体放在偏下的位置；大量留白；柔和的单侧光；极简主义，安静、高级。"),
+  builtin("illus-flat", "插画", "扁平插画", "扁平风格的插画，几个人在城市广场上活动，场景简洁；有限的五六种颜色，色块干净，没有渐变；轻微的颗粒纹理；适合做文章配图。"),
+  builtin("illus-watercolor", "插画", "水彩绘本", "水彩绘本风格，一只小动物在林间小路上走，背后是层层叠叠的树；颜色透明、边缘晕开，留有纸张纹理；温柔、童趣。"),
+  builtin("illus-ink", "插画", "水墨山水", "水墨画风，远山层叠，近处有一叶小舟和一个人影；大片留白当作水面和雾气；墨色有浓有淡，笔触自然；中国传统山水的意境。"),
+  builtin("illus-isometric", "插画", "等距小场景", "等距视角的小场景，一间小小的工作室，桌上有电脑、绿植和咖啡；明亮的配色，柔和的阴影；三维卡通渲染，干净可爱。"),
+  builtin("scene-mountain", "场景", "雪山日出", "雪山顶上的清晨，云海在脚下翻涌，第一缕阳光越过山脊照在雪面上；冷蓝的阴影和金色的高光对比；远景，广角；壮阔、安静。"),
+  builtin("scene-city-night", "场景", "雨夜城市", "雨夜的城市街口，湿漉漉的路面倒映着霓虹招牌和车灯；行人撑着伞走过；低机位，中景；赛博感的青品配色，空气里有雾。"),
+  builtin("scene-cafe", "场景", "清晨咖啡馆", "清晨的街角咖啡馆，阳光斜照进窗户，桌上有一杯拿铁冒着热气；室内是木头和绿植；中景，浅景深；温暖、松弛的生活感。"),
+];
+
+/**
+ * 读一个来源返回的内容。认两种写法：直接是一个列表，或者 {"prompts": 列表}；
+ * 每条要有 prompt，title 和 category 可以不写。最多 500 条，每条最多 2000 字。
+ */
+export function readPromptFeed(body: unknown, sourceId: string): PromptEntry[] {
+  const list = Array.isArray(body) ? body : body && typeof body === "object" && Array.isArray((body as { prompts?: unknown }).prompts) ? (body as { prompts: unknown[] }).prompts : null;
+  if (!list) throw new Error("来源返回的不是提示词列表。要么直接是一个列表，要么写成 {\"prompts\": [...]}。");
+  const out: PromptEntry[] = [];
+  for (const [i, raw] of list.slice(0, 500).entries()) {
+    const item = (raw && typeof raw === "object" ? raw : { prompt: raw }) as Record<string, unknown>;
+    const prompt = typeof item.prompt === "string" ? item.prompt.trim().slice(0, 2000) : "";
+    if (!prompt) continue;
+    const title = typeof item.title === "string" && item.title.trim() ? item.title.trim().slice(0, 30) : prompt.slice(0, 16);
+    const category = typeof item.category === "string" && item.category.trim() ? item.category.trim().slice(0, 10) : "未分类";
+    out.push({ id: `${sourceId}-${i}`, category, title, prompt, source: sourceId });
+  }
+  if (!out.length) throw new Error("来源里没有一条能用的提示词（每条要有 prompt）。");
+  return out;
+}
+
+/** 这个来源该不该重新取了。手动的不自动取；上一次没取成的，隔一小时再试。 */
+export function promptSourceDue(source: PromptSource, now: number): boolean {
+  if (source.every === "manual") return false;
+  if (source.error && source.triedAt && now - Date.parse(source.triedAt) < 3_600_000) return false;
+  const last = source.fetchedAt ? Date.parse(source.fetchedAt) : 0;
+  return now - last >= (source.every === "day" ? 86_400_000 : 7 * 86_400_000);
+}
+
+// ---- 文字生成（快速生成里的“文字”） ----
+
+/** 快速生成里能写的几种文字。ask 是交给对话模型的要求。 */
+export const WRITING_KINDS: Array<{ id: string; label: string; ask: string }> = [
+  { id: "copy", label: "文案", ask: "写一段宣传文案，口语、具体，三到五句话，不用感叹号堆砌。" },
+  { id: "title", label: "标题", ask: "写 5 个标题备选，每行一个，每个不超过 20 个字，风格各不相同。" },
+  { id: "script", label: "口播稿", ask: "写一段 30 秒左右的口播稿（约 120 字），开头三秒先给结论，按说话的节奏分句，一句一行。" },
+  { id: "prompt", label: "出图提示词", ask: "把它写成一段出图提示词，按“主体和动作、环境、光线、镜头和构图、材质、整体风格”的顺序写看得见的东西，一段话。" },
+  { id: "free", label: "照我说的写", ask: "照用户说的要求写。" },
+];
+
+/** 发给对话模型的一句话：要求加上用户说的。只要正文，不要解释。 */
+export function writingMessage(kindId: string, said: string): string {
+  const kind = WRITING_KINDS.find((k) => k.id === kindId) ?? WRITING_KINDS.at(-1)!;
+  return [`${kind.ask}`, "", `用户说：${said.trim()}`, "", "只回正文，不要解释，不要加“好的”“以下是”这类开头，不要用 Markdown 标记。"].join("\n");
+}
+
+/** 读模型写回来的：去掉两头空白和包着的代码块记号，最多 4000 字。空的算没写出来。 */
+export function readWriting(answer: string): string {
+  const text = answer.replace(/^```[a-z]*\n?|\n?```$/g, "").trim().slice(0, 4000);
+  if (!text) throw new Error("模型什么也没写出来，换个说法再试一次。");
+  return text;
+}

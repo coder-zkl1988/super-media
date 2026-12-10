@@ -23,6 +23,10 @@ export interface ImageRequest {
   looks?: Record<string, string>;
   /** 有这一项就是改一张已有的图，而不是从头生成。 */
   edit?: ImageEdit;
+  /** 画质：high 时对认这个参数的模型要高画质（见 decisions）；不写就是模型自己的默认。 */
+  quality?: "standard" | "high";
+  /** 随机种子。项目设了“全项目固定”时自动带上；只有收这个参数的接口会用上。 */
+  seed?: number;
   /** 视频任务的参数。prompt 是画面里发生什么，count 是候选数。 */
   video?: VideoSpec;
   /** 配音任务的参数。prompt 是要念的稿子。 */
@@ -125,6 +129,8 @@ export interface Task {
   error?: { message: string; raw?: string };
   /** 这个任务做成以后自动接着做的那一步，和接上以后那个任务的编号（或者没接上的原因）。 */
   next?: TaskNext;
+  /** 从别的工程文件导进来的（“导入旧工程”）：钱是在别处花的，不算进这里的花费。 */
+  imported?: boolean;
 }
 
 /**
