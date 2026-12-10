@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { Suspense, lazy, type ReactNode } from "react";
 import { Link, NavLink, Outlet, Route, Routes, useLocation } from "react-router";
 import { ALL_SCREENS, AREAS, SETTINGS, type Screen } from "./nav";
 import { useApp } from "./api";
@@ -21,6 +21,9 @@ import { Edit } from "./pages/Edit";
 import { ColorPage, MixerPage, TranscriptPage } from "./pages/Finish";
 import { DeliveryPage, MotionPage, VersionsPage } from "./pages/Deliver";
 import { DirectorPage, FootagePage, ReferencePage, SpecialPage } from "./pages/Director";
+import { ExtendPage, ImportPage } from "./pages/Extend";
+// 3D 导演台带着一整个 three.js，用到的时候再加载，别拖慢别的页面。
+const Stage3D = lazy(() => import("./pages/Stage3D").then((m) => ({ default: m.Stage3D })));
 import { Audio } from "./pages/Audio";
 import { Character } from "./pages/Character";
 
@@ -42,6 +45,13 @@ const BUILT: Record<string, ReactNode> = {
   "/edit/mixer": <MixerPage />,
   "/edit/motion": <MotionPage />,
   "/director": <DirectorPage />,
+  "/canvas/director-3d": (
+    <Suspense fallback={<main className="lab" aria-busy="true" />}>
+      <Stage3D />
+    </Suspense>
+  ),
+  "/assets/import": <ImportPage />,
+  "/settings/plugins": <ExtendPage />,
   "/director/reference": <ReferencePage />,
   "/director/footage": <FootagePage />,
   "/director/special": <SpecialPage />,

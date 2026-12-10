@@ -90,6 +90,8 @@ export interface CanvasProposal {
   /** 改完后要接着生成的图片节点。 */
   run: string[];
   status: "pending" | "applied" | "rejected" | "failed";
+  /** 这份改动不是内置助手提的，是从外面连进来的智能体提的。这里是它报的名字。 */
+  external?: string;
   /** 这次改动之后各节点对应的任务，界面用来显示结果。 */
   taskIds?: string[];
 }

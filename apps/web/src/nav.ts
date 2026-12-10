@@ -38,7 +38,7 @@ export const AREAS: Area[] = [
     screens: [
       { path: "/canvas", label: "节点画布" },
       { path: "/canvas/image-tools", label: "图片工具" },
-      { path: "/canvas/director-3d", label: "3D 导演台", phase: 10, will: ["摆人偶、道具、灯光和机位", "录运镜，输出参考帧和深度图"] },
+      { path: "/canvas/director-3d", label: "3D 导演台" },
     ],
   },
   {
@@ -68,7 +68,7 @@ export const AREAS: Area[] = [
     screens: [
       { path: "/assets", label: "资产库" },
       { path: "/assets/projects", label: "项目" },
-      { path: "/assets/import", label: "导入", phase: 10, will: ["设计稿、网址、演示稿导入"] },
+      { path: "/assets/import", label: "导入" },
     ],
   },
 ];
@@ -77,8 +77,7 @@ export const AREAS: Area[] = [
 export const SETTINGS: Screen[] = [
   { path: "/settings/models", label: "模型与接口" },
   { path: "/settings/agents", label: "智能体与技能" },
-  { path: "/settings/plugins", label: "插件与存储", phase: 10, will: ["插件市场", "存储占用、回收站、备份"] },
-  { path: "/settings/render", label: "渲染", phase: 8, will: ["本机、云端、分段并行", "渲染前检查"] },
+  { path: "/settings/plugins", label: "扩展与存储" },
 ];
 
 export const ALL_SCREENS: Screen[] = [...AREAS.flatMap((a) => a.screens), ...SETTINGS];

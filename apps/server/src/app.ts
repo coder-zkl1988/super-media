@@ -39,6 +39,7 @@ import { LocalizeManager } from "./localize";
 import { DirectorManager } from "./director";
 import { ReferenceManager } from "./reference";
 import { StockManager } from "./stock";
+import { HandoffManager, McpServer, StorageManager } from "./extend";
 
 export interface AppOptions {
   dataDir: string;
@@ -71,6 +72,9 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
   const director = new DirectorManager(store, tasks, story, timelines, () => skills);
   const references = new ReferenceManager(store, tasks, timelines, director, () => skills);
   const stock = new StockManager(store, tasks, timelines, options.stock);
+  const handoff = new HandoffManager(store, tasks, timelines);
+  const storage = new StorageManager(store, tasks);
+  const mcp = new McpServer(store, tasks, timelines, canvases, chats);
   const ready = timelines.detect();
   const routes: Array<{ method: string; pattern: RegExp; keys: string[]; handler: Handler }> = [];
 
@@ -375,6 +379,9 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     }
     const name = text(input.name);
     if (!name) throw new RequestError("给资产起个名字。");
+    // 可以带一张已经在本机的图（导入的文件、3D 导演台拍的参考帧）。只认媒体目录里的图片。
+    const picture = typeof input.image === "string" && input.image ? input.image : null;
+    if (picture && !readImageInfo(readFileSync(tasks.mediaFile(picture)))) throw new RequestError("带的那个文件不是图片。");
     const created: Asset = {
       id: randomUUID().slice(0, 8),
       code: store.nextAssetCode(),
@@ -383,7 +390,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
       name,
       description: text(input.description),
       tags: [],
-      images: [],
+      images: picture ? [picture] : [],
       rating: 0,
       createdAt: new Date().toISOString(),
     };
@@ -547,6 +554,13 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
   });
   on("POST", "/api/stock/import", ({ body }) => stock.import({ projectId: text(asObject(body).projectId), provider: text(asObject(body).provider), id: text(asObject(body).id) }));
   on("DELETE", "/api/footage/:id", ({ params }) => (stock.remove(params.id!), { ok: true }));
+  on("POST", "/api/timelines/:id/handoff", ({ params }) => handoff.write(params.id!));
+  on("GET", "/api/storage", () => storage.report());
+  on("POST", "/api/storage/clean", ({ body }) => storage.clean(text(asObject(body).what)));
+  // 令牌只在这一个接口里给，不放进大家都拿的状态里。
+  on("GET", "/api/mcp", () => mcp.status());
+  on("PUT", "/api/mcp", ({ body }) => mcp.setEnabled(asObject(body).enabled === true));
+  on("POST", "/api/mcp/token", () => mcp.renew());
   on("POST", "/api/exports/:id/cancel", ({ params }) => (timelines.cancelExport(params.id!), { ok: true }));
   on("DELETE", "/api/exports/:id", ({ params }) => (timelines.removeExport(params.id!), { ok: true }));
 
@@ -619,6 +633,21 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
 
     if (path === "/api/events") return events(req, res);
     if (path === "/api/uploads" && req.method === "POST") return upload(req, res);
+    if (path === "/mcp") {
+      // 外部智能体的入口。上面已经挡掉了不是本机来的请求；这里再认令牌。
+      let message: unknown = null;
+      if (req.method === "POST") {
+        try {
+          message = await readBody(req);
+        } catch {
+          return json(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "发来的不是 JSON。" } });
+        }
+      }
+      const version = req.headers["mcp-protocol-version"];
+      const answer = mcp.handle(req.method ?? "", { authorization: req.headers.authorization, version: typeof version === "string" ? version : undefined }, message);
+      if (answer.body === null) return void res.writeHead(answer.status).end();
+      return json(res, answer.status, answer.body);
+    }
     if (path === "/api/motion/render" && req.method === "POST") {
       // 请求体是一串 PNG 帧，可能很大，直接流给 ffmpeg，不走普通接口那条“先读完再解析”的路。
       try {
