@@ -9,6 +9,13 @@ import {
   applyTimelineOps,
   emptyTimeline,
   findBeats,
+  localAt,
+  maskCenterAt,
+  maskSizeAt,
+  sourceAt,
+  sourceUsed,
+  trackPoint,
+  simplifyPath,
   normalizeTimelineOps,
   readImageInfo,
   readMediaInfo,
@@ -52,6 +59,8 @@ export interface ExportRecord {
   filename?: string;
   /** 0 到 100。 */
   progress: number;
+  /** 正式开始前在干什么（比如先更新嵌套片段）。 */
+  step?: string;
   width: number;
   height: number;
   fps: number;
@@ -328,8 +337,78 @@ export class TimelineManager {
     this.check(timeline, size);
     this.store.data.exports.unshift(record);
     this.changed();
-    void this.launch({ record, timeline: structuredClone(timeline), render: { ...size, fps: timeline.fps }, out: size, loudness: timeline.loudness ?? null });
+    const go = () => this.launch({ record, timeline: structuredClone(this.find(timelineId)), render: { ...size, fps: timeline.fps }, out: size, loudness: timeline.loudness ?? null });
+    if (!this.hasStale(timelineId)) void go();
+    else void this.beforeExport(timelineId, [record]).then(async () => {
+      if (record.status === "running") await go();
+    });
     return record;
+  }
+
+  /** 这条时间线里（一层层往里看）有没有嵌套进来、那边又改过的片段。 */
+  private hasStale(timelineId: string, seen = new Set<string>()): boolean {
+    if (seen.has(timelineId)) return false;
+    seen.add(timelineId);
+    return this.find(timelineId).clips.some((c) => {
+      if (!c.nest) return false;
+      const child = this.store.data.timelines.find((t) => t.id === c.nest!.timelineId);
+      return !!child && (child.revision !== c.nest.revision || this.hasStale(child.id, seen));
+    });
+  }
+
+  /**
+   * 导出前把过时的嵌套片段先更新：那边改过的重新渲染换上，那边自己又嵌套了别的也先更新。
+   * 更新不了的（做了变速曲线、轨锁着、那条时间线删了）照旧用原来的内容，在导出记录里写明。
+   */
+  async refreshStale(timelineId: string, seen = new Set<string>()): Promise<{ done: number; skipped: string[] }> {
+    const out = { done: 0, skipped: [] as string[] };
+    if (seen.has(timelineId)) return out;
+    seen.add(timelineId);
+    for (const clip of this.find(timelineId).clips.filter((c) => c.nest)) {
+      const child = this.store.data.timelines.find((t) => t.id === clip.nest!.timelineId);
+      if (!child) {
+        out.skipped.push(`“${clip.name}”对应的时间线已经删了，用的是原来渲染好的内容`);
+        continue;
+      }
+      const inner = await this.refreshStale(child.id, seen);
+      out.done += inner.done;
+      out.skipped.push(...inner.skipped);
+      // 那边的嵌套更新过，那边的修订号也变了，所以这里要重新看。
+      const now = this.find(timelineId).clips.find((c) => c.id === clip.id);
+      if (!now?.nest || child.revision === now.nest.revision) continue;
+      if (now.ramp || this.find(timelineId).tracks.find((t) => t.id === now.trackId)?.locked) {
+        out.skipped.push(`“${now.name}”那边改过了，但这个片段${now.ramp ? "做了变速曲线" : "所在的轨锁着"}，没有自动更新，用的还是原来的内容`);
+        continue;
+      }
+      await this.refreshNest(timelineId, now.id);
+      out.done += 1;
+    }
+    return out;
+  }
+
+  /** 导出前更新嵌套，结果写进这几条导出记录；出错就把它们记成失败。 */
+  private async beforeExport(timelineId: string, records: ExportRecord[]): Promise<void> {
+    for (const r of records) r.step = "先更新嵌套进来的时间线";
+    this.changed();
+    try {
+      const result = await this.refreshStale(timelineId);
+      const fresh = this.find(timelineId);
+      for (const r of records) {
+        r.step = undefined;
+        r.duration = timelineDuration(fresh);
+        if (result.done) r.notes.push(`导出前先更新了 ${result.done} 个嵌套片段（那边改过了）。`);
+        r.notes.push(...result.skipped);
+      }
+    } catch (error) {
+      for (const r of records) {
+        if (r.status !== "running" && r.status !== "queued") continue;
+        r.status = "failed";
+        r.step = undefined;
+        r.error = { message: `导出前更新嵌套片段没成：${error instanceof Error ? error.message : String(error)}` };
+        r.finishedAt = new Date().toISOString();
+      }
+    }
+    this.changed();
   }
 
   /**
@@ -355,7 +434,13 @@ export class TimelineManager {
     // 新的排在最上面，同一批里保持选的顺序。
     this.store.data.exports.unshift(...jobs.map((j) => j.record));
     this.changed();
+    const stale = this.hasStale(timelineId);
     this.queue = this.queue.then(async () => {
+      if (stale) {
+        await this.beforeExport(timelineId, jobs.map((j) => j.record));
+        const fresh = structuredClone(this.find(timelineId));
+        for (const job of jobs) job.timeline = fresh;
+      }
       for (const job of jobs) {
         if (job.record.status !== "queued") continue;
         job.record.status = "running";
@@ -644,6 +729,50 @@ export class TimelineManager {
       const found = findBeats(new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2)), rate);
       if (!found || found.confidence < 0.15) throw new RequestError("这段声音里没找到明显的节拍。鼓点清楚的音乐才找得准；说话声、氛围音乐找不出来。");
       return this.apply(timelineId, [{ type: "set_beats", clipId, bpm: found.bpm, first: found.first }]);
+    } finally {
+      rmSync(raw, { force: true });
+    }
+  }
+
+  /**
+   * 蒙版跟踪：从片段的第 from 秒开始，让蒙版的中心跟着那一块画面走，一直到片段结尾或者跟丢。
+   * 把素材缩成 160 宽的灰度小图、每秒 12 帧，交给 trackPoint 去找；找到的位置精简以后记成关键帧。
+   * from 之后原来的蒙版位置关键帧会被换掉，之前的不动。
+   */
+  async trackMask(timelineId: string, clipId: string, from = 0): Promise<{ timeline: Timeline; seconds: number; lostAt?: number; flat?: boolean }> {
+    const timeline = this.find(timelineId);
+    const clip = timeline.clips.find((c) => c.id === clipId);
+    if (!clip) throw new RequestError("找不到这个片段。");
+    if (clip.kind !== "video" || !clip.sourceDuration) throw new RequestError("只有视频片段能跟踪。图片不会动，直接挪蒙版就行。");
+    if (clip.mask.shape === "none") throw new RequestError("先给这个片段加一个蒙版，把它放到要跟的东西上，再跟踪。");
+    if (!this.ffmpeg.available) throw new RequestError("这台电脑上没有找到 ffmpeg，没法逐帧看画面。装好 ffmpeg 后重启本程序。");
+    const start = Math.max(0, Math.min(clip.duration - 0.1, from));
+    const info = await this.probe(clip.src);
+    if (!info.width || !info.height) throw new RequestError("读不出这个视频的画面大小。");
+    const fps = 12;
+    const w = 160;
+    const h = Math.max(16, Math.round((w * info.height) / info.width / 2) * 2);
+    const u0 = sourceAt(clip, start);
+    const span = sourceUsed(clip) - u0;
+    const raw = join(tmpdir(), `sm-track-${id()}.raw`);
+    try {
+      await this.run(["-hide_banner", "-loglevel", "error", "-y", "-ss", String(clip.offset + u0), "-t", String(span), "-i", this.tasks.mediaFile(clip.src), "-an", "-vf", `fps=${fps},scale=${w}:${h},format=gray`, "-f", "rawvideo", raw]);
+      if (!existsSync(raw)) throw new RequestError("读不出这个视频的画面。");
+      const bytes = readFileSync(raw);
+      const frames: Uint8Array[] = [];
+      for (let at = 0; at + w * h <= bytes.length && frames.length < fps * 120; at += w * h) frames.push(new Uint8Array(bytes.buffer, bytes.byteOffset + at, w * h));
+      const result = trackPoint(frames, w, h, maskCenterAt(clip, start), maskSizeAt(clip, start));
+      if (result.flat) return { timeline, seconds: 0, flat: true };
+      const round = (v: number) => Math.round(v * 1000) / 1000;
+      // 第 k 帧在素材的 u0 + k/fps 秒，换回片段里的时间（变速了也对）。
+      const keys = result.points.map((p, k) => ({ t: round(Math.min(clip.duration, localAt(clip, u0 + k / fps))), x: round(p.x), y: round(p.y) }));
+      // 走直线的地方不用每帧都记，偏差不到画面 0.4% 的点都省掉。
+      const thin = simplifyPath(keys).slice(0, 300);
+      const gone = (["maskX", "maskY"] as const).flatMap((prop) => (clip.keys[prop] ?? []).filter((k) => k.t >= start - 1e-6).map((k) => ({ type: "set_key", id: clipId, prop, t: k.t, v: null })));
+      const ops = [...gone, ...thin.flatMap((k) => [{ type: "set_key", id: clipId, prop: "maskX", t: k.t, v: k.x }, { type: "set_key", id: clipId, prop: "maskY", t: k.t, v: k.y }])];
+      const next = this.apply(timelineId, ops);
+      const seconds = round((thin.at(-1)?.t ?? start) - start);
+      return { timeline: next, seconds, ...(result.lostAt !== undefined ? { lostAt: round(localAt(clip, u0 + result.lostAt / fps)) } : {}) };
     } finally {
       rmSync(raw, { force: true });
     }
