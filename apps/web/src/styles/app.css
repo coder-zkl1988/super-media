@@ -516,3 +516,25 @@ textarea.input.raw-edit { height: 180px; padding: 8px 10px; font-family: ui-mono
 .mention-list { position: absolute; left: 8px; right: 8px; top: calc(100% - 4px); z-index: 6; margin: 0; padding: 4px; list-style: none; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--card); box-shadow: var(--shadow-md, 0 6px 20px rgba(0,0,0,0.12)); max-height: 220px; overflow: auto; }
 .mention-list li { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: var(--radius-sm); font-size: 13px; cursor: pointer; }
 .mention-list li.on, .mention-list li:hover { background: var(--muted); }
+
+/* 第 29 阶段：顶栏的“已自动保存”和“找功能或素材”、剪辑页签右边的“导出成片”、对话里的“这一轮的参考”。 */
+.save-state { font-size: 12px; color: var(--text-2); white-space: nowrap; }
+.save-state.bad { color: var(--bad, #b42318); }
+.search-open { gap: 8px; color: var(--text-2); min-width: 0; }
+.search-open kbd { font: inherit; font-size: 11px; padding: 1px 5px; border: 1px solid var(--border); border-radius: 4px; color: var(--text-2); }
+.search-scrim { position: fixed; inset: 0; z-index: 50; background: rgba(0, 0, 0, 0.18); display: flex; justify-content: center; align-items: flex-start; padding-top: 12vh; }
+.search-panel { width: min(640px, calc(100vw - 32px)); gap: 6px; box-shadow: var(--shadow-md, 0 6px 20px rgba(0,0,0,0.12)); }
+.search-list { margin: 0; padding: 0; list-style: none; max-height: 52vh; overflow: auto; }
+.search-list li { display: flex; align-items: center; gap: 8px; padding: 7px 8px; border-radius: var(--radius-sm); font-size: 13px; cursor: pointer; }
+.search-list li .meta { margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 45%; }
+.search-list li.on { background: var(--muted); }
+.subnav .subnav-end { margin-left: auto; align-self: center; border-bottom: 0; padding: 0 12px; }
+.round-refs { font-size: 13px; }
+.round-refs summary { cursor: pointer; color: var(--text-2); padding: 2px 0; }
+.round-refs[open] { display: flex; flex-direction: column; gap: 6px; }
+@media (max-width: 760px) {
+  .search-open { font-size: 0; gap: 0; }
+  .search-open::before { content: "找"; font-size: 13px; }
+  .search-open kbd { display: none; }
+  .save-state { display: none; }
+}

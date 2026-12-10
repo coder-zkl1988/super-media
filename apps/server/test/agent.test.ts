@@ -149,6 +149,18 @@ test("助手走完一整轮：列计划、读技能、出图、看图、存资�
     assert.match(looked.content[1].image_url.url, /^data:image\/png;base64,/, "看图时真的把图片发给了模型");
     const toolMessage = agentCalls[1]!.body.messages.filter((m: any) => m.role === "tool");
     assert.deepEqual(toolMessage.map((m: any) => m.tool_call_id), ["c0_0", "c0_1"], "工具结果和调用一一对上");
+
+    // 这一轮的参考：选了首帧和主体，写在这句话后面，助手那边收到的也是这句。
+    assert.match((await api("POST", `/api/chats/${chat.id}/messages`, { text: "做个视频", refs: { first: "no-such-task" } })).data.error, /首帧选的那张图找不到了/);
+    assert.match((await api("POST", `/api/chats/${chat.id}/messages`, { text: "做个视频", refs: { assetIds: ["gone"] } })).data.error, /选的主体有一个找不到了/);
+    requests.length = 0;
+    const second = await api("POST", `/api/chats/${chat.id}/messages`, { text: " 用这张做个视频 ", refs: { first: task.id, assetIds: [asset.id, 3] } });
+    assert.equal(second.status, 200, JSON.stringify(second.data));
+    const line = `用这张做个视频\n（这一轮的参考：首帧用任务 ${task.id} 的图（${task.request.prompt.slice(0, 30)}）；主体是 ${asset.id}「露营炉主视觉」。生成时照这个用。）`;
+    assert.equal(second.data.items.findLast((i: ChatItem) => i.role === "user").text, line);
+    await until(async () => !(await state()).chats.find((c: ChatSession) => c.id === chat.id).running);
+    const heard = requests.find((r) => r.path === "/v1/chat/completions")!.body.messages.filter((m: any) => m.role === "user").at(-1);
+    assert.equal(heard.content, line);
   } finally {
     close();
   }

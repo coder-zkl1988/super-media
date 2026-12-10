@@ -1,7 +1,8 @@
 import { Suspense, lazy, type ReactNode } from "react";
-import { Link, NavLink, Outlet, Route, Routes, useLocation } from "react-router";
-import { ALL_SCREENS, AREAS, SETTINGS, type Screen } from "./nav";
-import { useApp } from "./api";
+import { Link, Navigate, NavLink, Outlet, Route, Routes, useLocation } from "react-router";
+import { ALL_SCREENS, AREAS, MOVED, SETTINGS, type Screen } from "./nav";
+import { useApp, useSaving } from "./api";
+import { SearchBox } from "./search";
 import { Num, Sticker } from "./ui";
 import { ThemeToggle } from "./theme";
 import { QuickGenerate } from "./pages/QuickGenerate";
@@ -21,8 +22,8 @@ import { Shots } from "./pages/Shots";
 import { Edit } from "./pages/Edit";
 import { ColorPage, MixerPage, TranscriptPage } from "./pages/Finish";
 import { DeliveryPage, MotionPage, VersionsPage } from "./pages/Deliver";
-import { DirectorPage, FootagePage, ReferencePage, SpecialPage } from "./pages/Director";
-import { ExtendPage, ImportPage } from "./pages/Extend";
+import { DirectorPage, FootagePage, ReferencePage } from "./pages/Director";
+import { ExtendPage } from "./pages/Extend";
 // 3D 导演台带着一整个 three.js，用到的时候再加载，别拖慢别的页面。
 const Stage3D = lazy(() => import("./pages/Stage3D").then((m) => ({ default: m.Stage3D })));
 import { Audio } from "./pages/Audio";
@@ -51,15 +52,13 @@ const BUILT: Record<string, ReactNode> = {
       <Stage3D />
     </Suspense>
   ),
-  "/assets/import": <ImportPage />,
   "/settings/plugins": <ExtendPage />,
   "/director/reference": <ReferencePage />,
   "/director/footage": <FootagePage />,
-  "/director/special": <SpecialPage />,
   "/edit/versions": <VersionsPage />,
   "/edit/delivery": <DeliveryPage />,
   "/story/audio": <Audio />,
-  "/story/character": <Character />,
+  "/assets/character": <Character />,
 };
 
 export function App() {
@@ -67,6 +66,9 @@ export function App() {
     <Routes>
       <Route element={<Shell />}>
         <Route path="/tasks" element={<Tasks />} />
+        {Object.entries(MOVED).map(([from, to]) => (
+          <Route key={from} path={from} element={<Moved to={to} />} />
+        ))}
         {ALL_SCREENS.map((screen) => (
           <Route key={screen.path} path={screen.path} element={BUILT[screen.path] ?? <NotBuilt screen={screen} />} />
         ))}
@@ -76,12 +78,33 @@ export function App() {
   );
 }
 
+/** 搬过家的页面：带着原来的查询参数转过去。 */
+function Moved({ to }: { to: string }) {
+  const { search } = useLocation();
+  const [path, own] = to.split("?") as [string, string | undefined];
+  const merged = new URLSearchParams(own);
+  new URLSearchParams(search).forEach((v, k) => merged.set(k, v));
+  const query = merged.toString();
+  return <Navigate replace to={query ? `${path}?${query}` : path} />;
+}
+
+/** 顶栏上的“已自动保存”：东西一改就存到本机，这里只说最近一次存没存上。 */
+function SaveState() {
+  const { pending, failed } = useSaving();
+  return (
+    <span className={`save-state${failed ? " bad" : ""}`} role="status">
+      {pending ? "正在保存…" : failed ? "上一次没存上" : "已自动保存"}
+    </span>
+  );
+}
+
 function Shell() {
   const { pathname } = useLocation();
   const { state, offline, project, setProject } = useApp();
   const inSettings = pathname.startsWith("/settings");
   const area = inSettings ? null : AREAS.find((a) => a.screens.some((s) => s.path === pathname));
-  const tabs: Screen[] = inSettings ? SETTINGS : (area?.screens ?? []);
+  // 不放在页签上的页面按设计稿从别处进来；图片工具正打开时才在页签上露出来。
+  const tabs: Screen[] = inSettings ? SETTINGS : (area?.screens ?? []).filter((s) => !s.hidden || (s.hidden === "unless-here" && s.path === pathname));
   const active = state?.tasks.filter((t) => t.status === "running" || t.status === "queued" || t.status === "awaiting_approval").length ?? 0;
 
   return (
@@ -92,6 +115,7 @@ function Shell() {
             <Sticker name="play" size={34} />
           </Link>
           <span className="brand">多媒体工作台</span>
+          <SaveState />
           {state && project && (
             <label className="pill" style={{ height: 30 }}>
               <span className="sr">当前项目</span>
@@ -114,6 +138,7 @@ function Shell() {
           ))}
         </nav>
         <div className="topbar-side end">
+          <SearchBox />
           <NavLink to="/tasks" className={({ isActive }) => `btn${isActive ? " primary" : ""}`}>
             <Sticker name="list" size={20} />
             任务
@@ -133,6 +158,12 @@ function Shell() {
               {s.label}
             </NavLink>
           ))}
+          {/* 剪辑下面随时能去导出成片（交付页上就不用了）。 */}
+          {area?.label === "剪辑" && pathname !== "/edit/delivery" && (
+            <Link to="/edit/delivery" className="btn primary sm subnav-end">
+              导出成片
+            </Link>
+          )}
         </nav>
       )}
       {offline && (

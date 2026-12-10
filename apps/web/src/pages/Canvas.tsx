@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { Link } from "react-router";
+import { Link, useSearchParams } from "react-router";
 import { CAMERA_MOVES, CANVAS_BACKGROUNDS, NODE_TYPE_LABEL, SHOT_SIZES, composeNode, insertMention, mentionAt, mentionChoices, copyNodes, parentsOf, type CanvasClip, storyboardMembers, linkProblem, type CanvasDoc, type CanvasNode, type CanvasNodeType, type ChatSession, type Task } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState } from "../api";
 import { Helper } from "../pickers";
@@ -20,7 +20,13 @@ function imageOf(node: CanvasNode, tasks: Task[]): string | undefined {
 
 export function Canvas() {
   const { state, project } = useApp();
-  const [picked, setPicked] = useState<string | null>(null);
+  // 从搜索框跳过来时地址里带着要打开哪张画布。
+  const [params] = useSearchParams();
+  const [picked, setPicked] = useState<string | null>(() => params.get("canvas"));
+  useEffect(() => {
+    const wanted = params.get("canvas");
+    if (wanted) setPicked(wanted);
+  }, [params]);
   const action = useAction();
   if (!state || !project) return <main className="lab" aria-busy="true" />;
 

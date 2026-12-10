@@ -166,7 +166,11 @@ function StoragePanel() {
 }
 
 /** 资产 → 导入：把电脑上的图片批量变成资产。 */
-export function ImportPage() {
+/**
+ * 把一批图片导成资产。设计稿里没有单独的导入页，这块放在资产库里（“导入图片”）；
+ * 视频和声音在剪辑的素材栏里导入。
+ */
+export function ImportImages({ onClose }: { onClose: () => void }) {
   const { state, project } = useApp();
   const [kind, setKind] = useState<AssetKind>("image");
   const [progress, setProgress] = useState("");
@@ -174,7 +178,7 @@ export function ImportPage() {
   const [skipped, setSkipped] = useState<string[]>([]);
   const input = useRef<HTMLInputElement>(null);
   const action = useAction();
-  if (!state || !project) return <main className="page" aria-busy="true" />;
+  if (!state || !project) return null;
   const run = (files: File[]) =>
     action.run(async () => {
       const bad: string[] = [];
@@ -194,10 +198,14 @@ export function ImportPage() {
       setProgress("");
     });
   return (
-    <main className="page">
-      <section className="card" style={{ flex: 1 }}>
-        <h1 className="title-xl">把图片导进资产库</h1>
-        <p className="muted">一次可以选很多张。每张图变成这个项目里的一个资产，名字用文件名，之后在资产库里补设定文字。生成时引用它，图会当参考图发给模型。</p>
+    <section className="card" aria-label="导入图片">
+      <div className="row between">
+        <span className="name">把图片导进资产库</span>
+        <button type="button" className="btn quiet sm" onClick={onClose}>
+          收起
+        </button>
+      </div>
+      <p className="muted">一次可以选很多张。每张图变成这个项目里的一个资产，名字用文件名，之后在详情里补设定文字。生成时引用它，图会当参考图发给模型。</p>
         <div className="row">
           <label className="pill">
             导成
@@ -233,9 +241,7 @@ export function ImportPage() {
         )}
         {made.length > 0 && (
           <>
-            <span className="meta">
-              导进来 {made.length} 张。去<Link to="/assets">资产库</Link>里看。
-            </span>
+            <span className="meta">导进来 {made.length} 张，已经在下面的列表里了。</span>
             <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(120px, 1fr))" }}>
               {made.map((m) => (
                 <figure key={m.url} className="stack" style={{ margin: 0 }}>
@@ -248,8 +254,7 @@ export function ImportPage() {
             </div>
           </>
         )}
-        <div className="notice">只做了图片。视频和声音在“剪辑”的素材栏里导入。设计稿（Figma、Sketch）、网址、演示稿的导入没有做：它们要么需要对方的账号授权，要么要让本程序去抓任意网址，这一版没有碰。可以先在那些软件里把画面导出成图片，再从这里导进来。</div>
-      </section>
-    </main>
+      <div className="notice">只导图片。视频和声音在“剪辑”的素材栏里导入。设计稿（Figma、Sketch）、网址、演示稿的导入没有做：它们要么需要对方的账号授权，要么要让本程序去抓任意网址。可以先在那些软件里把画面导出成图片，再从这里导进来。</div>
+    </section>
   );
 }

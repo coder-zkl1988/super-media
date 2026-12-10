@@ -1,7 +1,8 @@
 import { useRef, useState } from "react";
+import { useNavigate } from "react-router";
 import { ASSIST_ASKS, type Asset, type AssistPurpose } from "@super-media/core";
 import { call, upload, useAction, useApp, type Uploaded } from "./api";
-import { ErrorNote } from "./ui";
+import { ErrorNote, Seg } from "./ui";
 
 /** 这个项目里能拿来用的图：最近生成的，加上资产里的。 */
 export function useProjectImages(): Array<{ url: string; label: string }> {
@@ -224,5 +225,22 @@ export function LookPicks({ assets, chosen, looks, onChange }: { assets: Asset[]
         </label>
       ))}
     </div>
+  );
+}
+
+/** 快速生成和对话是同一个地方的两种用法（设计稿里“一句话 / 对话”的切换）。 */
+export function ModeSwitch({ now }: { now: "one" | "chat" }) {
+  const navigate = useNavigate();
+  return (
+    <Seg
+      label="怎么生成"
+      value={now}
+      small
+      onChange={(next) => next !== now && navigate(next === "one" ? "/" : "/lab")}
+      options={[
+        { value: "one", label: "一句话" },
+        { value: "chat", label: "对话" },
+      ]}
+    />
   );
 }

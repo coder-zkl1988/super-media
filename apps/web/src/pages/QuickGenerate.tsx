@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { ASSET_KIND_LABEL, estimateCost, gate, selectModel, type AssetKind, type ModelRecord, type Task } from "@super-media/core";
 import { call, useAction, useApp, type AppState } from "../api";
-import { Helper as Assist, LookPicks } from "../pickers";
+import { Helper as Assist, LookPicks, ModeSwitch } from "../pickers";
 import { Empty, ErrorNote, Media, Money, Num, Seg, StatusTag, Switch, taskAmount } from "../ui";
 
 const RATIOS = ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"];
@@ -18,7 +18,10 @@ export function QuickGenerate() {
   return (
     <main className="page">
       <div className="col main">
-        <h1 className="title-xl">想做什么，直接说</h1>
+        <div className="row between">
+          <h1 className="title-xl">想做什么，直接说</h1>
+          <ModeSwitch now="one" />
+        </div>
         <Composer state={state} />
         <Recent tasks={tasks} />
       </div>

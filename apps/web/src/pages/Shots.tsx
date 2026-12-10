@@ -169,7 +169,7 @@ export function Shots() {
         <section className="card">
           <div className="card-head">
             <h2>一致性资产</h2>
-            <Link className="btn sm" to="/story/character">
+            <Link className="btn sm" to="/assets/character">
               角色造型
             </Link>
           </div>
