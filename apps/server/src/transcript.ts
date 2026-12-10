@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { StoryError, applyTimelineOps, assembleSystemPrompt, cutOps, extractJson, highlightsMessage, normalizeTimelineOps, readHighlights, readMediaInfo, readTranscription, selectModel, speedOf, subtitleLines, wordsInClip, type Highlight, type Range, type Skill, type Timeline, type Transcript } from "@super-media/core";
+import { StoryError, applyTimelineOps, assembleSystemPrompt, cutOps, extractJson, highlightsMessage, normalizeTimelineOps, readHighlights, readMediaInfo, readTranscription, sourceUsed, selectModel, speedOf, subtitleLines, wordsInClip, type Highlight, type Range, type Skill, type Timeline, type Transcript } from "@super-media/core";
 import { ApiError, chat } from "./openai";
 import type { Store } from "./store";
 import { RequestError, type TaskManager } from "./tasks";
@@ -147,7 +147,7 @@ export class TranscriptManager {
     const speed = speedOf(clip);
     // 前后各留一点气口，但不超出这个片段用到的那段素材。
     const from = Math.max(clip.offset, range.from - 0.15);
-    const to = Math.min(clip.offset + clip.duration * speed, range.to + 0.3);
+    const to = Math.min(clip.offset + sourceUsed(clip), range.to + 0.3);
     if (!(to - from > 0.5)) throw new RequestError("这一段不在这个片段用到的素材里。");
     const made = this.timelines.create(timeline.projectId, title, `${timeline.width}:${timeline.height}`);
     const round = (n: number) => Math.round(n * 1000) / 1000;

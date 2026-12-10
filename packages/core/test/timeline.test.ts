@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { LOOKS, TimelineError, applyTimelineOps, cutOps, findFillers, findPauses, gradeFilters, readTranscription, subtitleLines, toSrt, trackFilters, wordsInClip, describeTimeline, describeTimelineOps, emptyTimeline, keyExpr, normalizeTimelineOps, renderPlan, renderSize, timelineDuration, valueAt, visibleAt, type Timeline } from "../src/index";
+import { LOOKS, TimelineError, applyTimelineOps, cutOps, findFillers, findPauses, gradeFilters, readTranscription, subtitleLines, toSrt, trackFilters, wordsInClip, describeTimeline, describeTimelineOps, adjustmentsAt, localAt, maskSizeAt, sourceAt, sourceUsed, speedAt, emptyTimeline, keyExpr, normalizeTimelineOps, renderPlan, renderSize, timelineDuration, valueAt, visibleAt, type Timeline } from "../src/index";
 
 const NOW = "2026-01-01T00:00:00.000Z";
 let seq = 0;
@@ -267,4 +267,61 @@ test("标记：按时间排好，能改名、挪位置、删掉，也写进给�
   t = run(t, [{ type: "remove_marker", id: "m2" }]);
   assert.equal(t.markers!.length, 1);
   assert.throws(() => run(t, [{ type: "remove_marker", id: "nope" }]), /没有编号为 nope 的标记/);
+});
+
+test("变速曲线：用到的素材不变，长度按曲线算；做了曲线的片段不能剪和切", () => {
+  let t = run(blank(), [video("a", { duration: 8 })]);
+  t = run(t, [{ type: "set_speed", id: "a", speed: 1, to: 2 }]);
+  const a = t.clips[0]!;
+  // 8 秒素材，速度 1→2：8 / (2−1) × ln 2 ≈ 5.545 秒。
+  assert.deepEqual([a.duration, a.ramp, sourceUsed(a)], [5.545, { to: 2, used: 8 }, 8]);
+  // 片段播到一半时，素材已经放了不到一半（前面慢后面快）；播完正好用完。
+  assert.ok(sourceAt(a, a.duration / 2) < 4 && Math.abs(sourceAt(a, a.duration) - 8) < 0.01);
+  assert.ok(Math.abs(localAt(a, sourceAt(a, 2)) - 2) < 1e-6);
+  assert.ok(Math.abs(speedAt(a, 0) - 1) < 1e-6 && Math.abs(speedAt(a, a.duration) - 2) < 0.01);
+  assert.throws(() => run(t, [{ type: "trim_clip", id: "a", edge: "end", to: 3 }]), /做了变速曲线，不能剪结尾/);
+  assert.throws(() => run(t, [{ type: "split_clip", id: "a", at: 2 }]), /做了变速曲线，不能切开/);
+  assert.match(describeTimeline(t), /变速曲线 1→2 倍速/);
+
+  const plan = renderPlan(t, (s) => s, "out.mp4", { width: 1280, height: 720, fps: 24 });
+  const graph = plan.args[plan.args.indexOf("-filter_complex") + 1]!;
+  assert.match(graph, /setpts='\(8\/1\)\*log\(1\+1\*\(PTS-STARTPTS\)\*TB\/8\)\/TB'/);
+  assert.match(graph, /asplit=8\[r1_0\]/);
+  assert.match(graph, /concat=n=8:v=0:a=1,apad,atrim=end=5\.545/);
+  assert.deepEqual(plan.args.slice(plan.args.indexOf("-t", 8), plan.args.indexOf("-t", 8) + 2), ["-t", "8"]);
+
+  // 去掉曲线：回到匀速，长度按匀速算。
+  t = run(t, [{ type: "set_speed", id: "a", speed: 2 }]);
+  assert.deepEqual([t.clips[0]!.duration, t.clips[0]!.ramp], [4, undefined]);
+});
+
+test("调整层、抠像、蒙版关键帧：都写进导出命令", () => {
+  let t = run(blank(), [
+    video("a", { duration: 6 }),
+    { type: "add_track", kind: "video", id: "v2", name: "调整" },
+    { type: "add_clip", kind: "adjust", id: "adj", trackId: "v2", start: 1, duration: 3, color: { contrast: 0.4 } },
+  ]);
+  assert.equal(t.clips.find((c) => c.id === "adj")!.src, "");
+  assert.deepEqual(visibleAt(t, 2).map((c) => c.id), ["a"], "调整层自己不是画面");
+  assert.deepEqual(adjustmentsAt(t, 2).map((x) => [x.clip.id, x.level]), [["adj", 0]]);
+  assert.equal(adjustmentsAt(t, 5).length, 0);
+  assert.throws(() => run(t, [{ type: "set_key", id: "adj", prop: "x", t: 0, v: 0.1 }]), /调整层没有位置和大小/);
+
+  assert.throws(() => run(t, [{ type: "set_key", id: "a", prop: "mask", t: 0, v: 0.2 }]), /还没有蒙版/);
+  t = run(t, [
+    { type: "update_clip", id: "a", chroma: { color: "#00FF00", similarity: 0.2 }, mask: { shape: "ellipse", size: 0.5, feather: 0.1 } },
+    { type: "set_key", id: "a", prop: "mask", t: 0, v: 0.2 },
+    { type: "set_key", id: "a", prop: "mask", t: 2, v: 1 },
+  ]);
+  const a = t.clips.find((c) => c.id === "a")!;
+  assert.deepEqual(a.chroma, { color: "#00ff00", similarity: 0.2, blend: 0.08 });
+  assert.ok(Math.abs(maskSizeAt(a, 1) - 0.6) < 1e-9);
+  const plan = renderPlan(t, (s) => s, "out.mp4", { width: 1280, height: 720, fps: 24 });
+  const graph = plan.args[plan.args.indexOf("-filter_complex") + 1]!;
+  assert.match(graph, /format=yuva444p,chromakey=0x00ff00:0\.2:0\.08,despill=type=green,format=rgba/);
+  assert.match(graph, /hypot\(\(X-W\/2\)\/\(\(.*T.*\)\*W\/2\)/, "蒙版的大小是一个跟着时间变的式子");
+  assert.match(graph, /\]eq=brightness=0:contrast=1\.2:saturation=1:enable='between\(t,1,4\)'\[j1\]/);
+  assert.equal(plan.args.filter((x) => x === "-i").length, 2, "调整层不占输入：只有底色和那一个视频");
+  t = run(t, [{ type: "update_clip", id: "a", chroma: null }]);
+  assert.equal(t.clips.find((c) => c.id === "a")!.chroma, undefined);
 });

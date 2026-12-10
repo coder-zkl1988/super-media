@@ -3,7 +3,7 @@
  *
  * 词的时间都是“素材里的第几秒”。同一段素材不管剪成几个片段、放在哪、变没变速，转写结果都能复用。
  */
-import { speedOf, type Clip, type Timeline } from "./timeline";
+import { localAt, sourceUsed, speedOf, type Clip, type Timeline } from "./timeline";
 
 export interface Word {
   text: string;
@@ -41,15 +41,15 @@ export function readTranscription(body: unknown): Word[] {
 }
 
 /** 落在这个片段用到的那段素材里的词。 */
-export function wordsInClip(clip: Pick<Clip, "offset" | "duration" | "speed">, words: Word[]): Word[] {
+export function wordsInClip(clip: Pick<Clip, "offset" | "duration" | "speed" | "ramp">, words: Word[]): Word[] {
   const from = clip.offset;
-  const to = clip.offset + clip.duration * speedOf(clip);
+  const to = clip.offset + sourceUsed(clip);
   return words.filter((w) => w.start >= from - 0.01 && w.end <= to + 0.01);
 }
 
 /** 素材里的时间换成时间线上的时间。 */
-export function toTimeline(clip: Pick<Clip, "start" | "offset" | "speed">, sourceTime: number): number {
-  return round(clip.start + (sourceTime - clip.offset) / speedOf(clip));
+export function toTimeline(clip: Pick<Clip, "start" | "offset" | "speed" | "ramp" | "duration">, sourceTime: number): number {
+  return round(clip.start + localAt(clip, sourceTime - clip.offset));
 }
 
 const FILLERS = ["嗯", "呃", "额", "啊", "那个", "这个", "就是", "然后呢", "怎么说", "就是说", "um", "uh", "er", "like", "you know"];
@@ -78,6 +78,7 @@ export function cutOps(timeline: Timeline, clipId: string, ranges: Range[], make
   const clip = timeline.clips.find((c) => c.id === clipId);
   if (!clip) throw new Error("找不到这个片段。");
   if (!clip.sourceDuration) throw new Error("图片和文字片段没有可以按词剪的内容。");
+  if (clip.ramp) throw new Error("这个片段做了变速曲线，不能按词剪。先把变速曲线去掉，剪完再加回来。");
   const speed = speedOf(clip);
   const from = clip.offset;
   const to = clip.offset + clip.duration * speed;

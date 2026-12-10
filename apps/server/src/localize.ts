@@ -141,7 +141,7 @@ export class LocalizeManager {
     const footage = new Set<string>();
     let own = 0;
     for (const clip of timeline.clips) {
-      if (clip.kind === "text") continue;
+      if (clip.kind === "text" || clip.kind === "adjust") continue;
       if (clip.motion) continue;
       const task = this.tasks.tasks.find((t) => t.outputs.some((o) => o.url === clip.src));
       const stock = this.store.data.footage.find((f) => f.url === clip.src);

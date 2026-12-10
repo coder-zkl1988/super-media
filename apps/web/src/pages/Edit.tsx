@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { Link } from "react-router";
-import { KEY_LABEL, KEY_PROPS, TRANSITION_LABEL, isGraded, speedOf, timelineDuration, valueAt, visibleAt, type ChatSession, type Grade, type Clip, type KeyProp, type Marker, type Timeline, type Track } from "@super-media/core";
+import { GRADE_KEYS, GRADE_LABEL, KEY_LABEL, KEY_PROPS, NO_GRADE, TRANSITION_LABEL, adjustmentsAt, isGraded, maskSizeAt, sourceAt, speedAt, speedOf, timelineDuration, valueAt, visibleAt, type ChatSession, type Grade, type Clip, type KeyProp, type Marker, type Timeline, type Track } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState, type ExportRecord } from "../api";
 import { ErrorNote, Icon, Num, Seg, Sticker } from "../ui";
 import { Thread } from "./Lab";
@@ -10,6 +10,11 @@ export const fmt = (s: number) => `${String(Math.floor(s / 60)).padStart(2, "0")
 type Ops = (list: unknown[]) => Promise<boolean>;
 /** 修剪工具。选择：各动各的；波纹：后面的跟着挪；滚动：挪两个片段之间的剪辑点；滑移：夹在中间的片段挪位置，前后跟着伸缩。 */
 type Tool = "select" | "ripple" | "roll" | "slide";
+const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4];
+const CHROMA_PRESETS = [
+  { color: "#00ff00", label: "绿幕" },
+  { color: "#0000ff", label: "蓝幕" },
+];
 const TOOL_HINT: Record<Tool, string> = {
   select: "拖片段挪位置，拖两头修剪，各动各的。",
   ripple: "拖片段的头或尾：它变长变短，同一条轨后面的片段跟着挪，不留空。",
@@ -61,14 +66,33 @@ export function gradeMatrix(grade: Grade): number[] {
 }
 
 /** 这条时间线里用到的调色，做成 SVG 滤镜给预览用。 */
+/**
+ * 预览里的抠像，只是个近似：绿幕按“绿比红蓝多多少”算透明度，蓝幕同理。别的颜色预览里不抠（返回 null），导出时照常抠。
+ * 导出用的是 ffmpeg 的 chromakey，边缘会比预览干净。
+ */
+function chromaMatrix(chroma: NonNullable<Clip["chroma"]>): number[] | null {
+  const [r, g, b] = [1, 3, 5].map((i) => parseInt(chroma.color.slice(i, i + 2), 16)) as [number, number, number];
+  const k = 1 / Math.max(0.05, chroma.similarity * 2);
+  const keep = [1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0];
+  if (g > r && g > b) return [...keep, k / 2, -k, k / 2, 0, 1];
+  if (b > r && b > g) return [...keep, k / 2, k / 2, -k, 0, 1];
+  return null;
+}
+
 function GradeDefs({ timeline }: { timeline: Timeline }) {
   const graded = timeline.clips.filter((c) => isGraded(c.color));
-  if (!graded.length && !isGraded(timeline.grade)) return null;
+  const keyed = timeline.clips.filter((c) => c.chroma && chromaMatrix(c.chroma));
+  if (!graded.length && !keyed.length && !isGraded(timeline.grade)) return null;
   return (
     <svg width="0" height="0" style={{ position: "absolute" }} aria-hidden="true">
       {graded.map((c) => (
         <filter key={c.id} id={`grade-${c.id}`} colorInterpolationFilters="sRGB">
           <feColorMatrix type="matrix" values={gradeMatrix(c.color!).join(" ")} />
+        </filter>
+      ))}
+      {keyed.map((c) => (
+        <filter key={c.id} id={`chroma-${c.id}`} colorInterpolationFilters="sRGB">
+          <feColorMatrix type="matrix" values={chromaMatrix(c.chroma!)!.join(" ")} />
         </filter>
       ))}
       {isGraded(timeline.grade) && (
@@ -200,6 +224,14 @@ function Workspace({ timeline, timelines, state, onPick, onCreate }: { timeline:
       await call("POST", `/api/timelines/${timeline.id}/ops`, { ops: [...(!top || busy ? [{ type: "add_track", kind: "video", id: trackId, name: "文字" }] : []), { type: "add_clip", kind: "text", src: saved.url, trackId, start: Math.round(time * 100) / 100, duration: 3, name: "文字", text }] });
     });
 
+  const addAdjust = () => {
+    // 调整层要压在画面上面：放最上面那条画面轨，那里这段时间有东西就新开一条。
+    const top = timeline.tracks.find((t) => t.kind === "video" && !t.locked);
+    const busy = top && timeline.clips.some((c) => c.trackId === top.id && time < c.start + c.duration && time + 3 > c.start);
+    const trackId = !top || busy ? `v-${Math.random().toString(36).slice(2, 8)}` : top.id;
+    void ops([...(!top || busy ? [{ type: "add_track", kind: "video", id: trackId, name: "调整层" }] : []), { type: "add_clip", kind: "adjust", trackId, start: at, duration: 3, color: { ...NO_GRADE, contrast: 0.2 } }]);
+  };
+
   const onKey = (e: React.KeyboardEvent) => {
     const tag = (e.target as HTMLElement).tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
@@ -295,6 +327,9 @@ function Workspace({ timeline, timelines, state, onPick, onCreate }: { timeline:
               </button>
               <button type="button" className="btn sm" disabled={action.busy} onClick={() => void addText()}>
                 + 文字
+              </button>
+              <button type="button" className="btn sm" onClick={addAdjust} title="加一个调整层：它的调色作用在它下面所有的画面上，只在它占的这段时间里生效">
+                + 调整层
               </button>
               <button type="button" className="btn sm" onClick={() => void ops([{ type: "add_track", kind: "video" }])}>
                 + 画面轨
@@ -440,8 +475,9 @@ export function Preview({ timeline, time, playing }: { timeline: Timeline; time:
     for (const el of frame.current?.querySelectorAll<HTMLMediaElement>("[data-clip]") ?? []) {
       const clip = timeline.clips.find((c) => c.id === el.dataset.clip);
       if (!clip) continue;
-      const speed = speedOf(clip);
-      const want = clip.offset + (time - clip.start) * speed;
+      // 变速曲线：素材放到哪、这一刻放多快，都按曲线算。
+      const speed = Math.max(0.25, Math.min(4, speedAt(clip, time - clip.start)));
+      const want = clip.offset + sourceAt(clip, time - clip.start);
       if (Math.abs(el.currentTime - want) > (playing ? 0.3 * speed : 0.04)) el.currentTime = want;
       if (el.playbackRate !== speed) el.playbackRate = speed;
       // 预览里只管音量。降噪、压缩这些效果要导出才听得到。
@@ -451,20 +487,26 @@ export function Preview({ timeline, time, playing }: { timeline: Timeline; time:
     }
   });
 
+  const order = timeline.tracks.filter((t) => t.kind === "video" && !t.off).map((t) => t.id);
+  const adjusts = adjustmentsAt(timeline, time);
   return (
     <div ref={frame} className="preview" style={{ aspectRatio: `${timeline.width} / ${timeline.height}`, filter: isGraded(timeline.grade) ? `url(#grade-all-${timeline.id})` : undefined }}>
       <GradeDefs timeline={timeline} />
       {visuals.map((clip) => {
         const t = time - clip.start;
-        const mask = clip.mask.shape === "ellipse" ? `radial-gradient(ellipse ${clip.mask.size * 50}% ${clip.mask.size * 50}% at center, #000 ${(1 - clip.mask.feather) * 100}%, transparent 100%)` : undefined;
-        const inset = clip.mask.shape === "rect" ? `inset(${((1 - clip.mask.size) / 2) * 100}%)` : undefined;
+        const size = maskSizeAt(clip, t);
+        const mask = clip.mask.shape === "ellipse" ? `radial-gradient(ellipse ${size * 50}% ${size * 50}% at center, #000 ${(1 - clip.mask.feather) * 100}%, transparent 100%)` : undefined;
+        const inset = clip.mask.shape === "rect" ? `inset(${((1 - size) / 2) * 100}%)` : undefined;
+        // 先抠像，再过片段自己的调色，最后过压在它上面的调整层（预览里是一层层分别调，导出是叠好了一起调，不透明的画面两者一样）。
+        const level = order.indexOf(clip.trackId);
+        const filters = [clip.chroma && chromaMatrix(clip.chroma) ? `url(#chroma-${clip.id})` : "", isGraded(clip.color) ? `url(#grade-${clip.id})` : "", ...adjusts.filter((a) => a.level < level).map((a) => `url(#grade-${a.clip.id})`)].filter(Boolean);
         const style = {
           transform: `translate(${valueAt(clip, "x", t) * 100}%, ${valueAt(clip, "y", t) * 100}%) scale(${valueAt(clip, "scale", t)})`,
           opacity: valueAt(clip, "opacity", t),
           maskImage: mask,
           WebkitMaskImage: mask,
           clipPath: inset,
-          filter: isGraded(clip.color) ? `url(#grade-${clip.id})` : undefined,
+          filter: filters.length ? filters.join(" ") : undefined,
         };
         return clip.kind === "video" ? <video key={clip.id} data-clip={clip.id} src={clip.src} style={style} muted={!clip.hasAudio || clip.volume === 0} playsInline preload="auto" /> : <img key={clip.id} data-still={clip.id} src={clip.src} alt={clip.name} style={style} />;
       })}
@@ -581,6 +623,7 @@ function Tracks({ timeline, time, pps, tool, selected, onSelect, onSeek, ops }: 
                       <span className="label">
                         {c.transition.type !== "none" && <b>{TRANSITION_LABEL[c.transition.type]} · </b>}
                         {c.kind === "text" ? c.text?.content : c.name}
+                        {c.ramp && ` · ${speedOf(c)}→${c.ramp.to}×`}
                         {Object.keys(c.keys).length > 0 && " ◆"}
                       </span>
                       <span className="grip r" onPointerDown={(e) => startMove(e, c, "end")} />
@@ -697,22 +740,49 @@ function Inspector({ clip, timeline, time, ops }: { clip: Clip; timeline: Timeli
           <>
             <Field label="素材起点" value={clip.offset} onCommit={(v) => void ops([{ type: "slip_clip", id: clip.id, offset: v }])} />
             <span className="meta">素材一共 {clip.sourceDuration} 秒。改“素材起点”是错位：片段的位置和长度不变，换一段内容。</span>
-            <label className="pill" style={{ alignSelf: "flex-start" }}>
-              速度
-              <select value={speedOf(clip)} onChange={(e) => void ops([{ type: "set_speed", id: clip.id, speed: Number(e.target.value) }])}>
-                {[...new Set([0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4, speedOf(clip)])].sort((a, b) => a - b).map((v) => (
-                  <option key={v} value={v}>
-                    {v}×
-                  </option>
-                ))}
-              </select>
-            </label>
+            <div className="row">
+              <label className="pill">
+                {clip.ramp ? "开头速度" : "速度"}
+                <select value={speedOf(clip)} onChange={(e) => void ops([{ type: "set_speed", id: clip.id, speed: Number(e.target.value), ...(clip.ramp ? { to: clip.ramp.to } : {}) }])}>
+                  {[...new Set([...SPEEDS, speedOf(clip)])].sort((a, b) => a - b).map((v) => (
+                    <option key={v} value={v}>
+                      {v}×
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="pill">
+                结尾速度
+                <select value={clip.ramp?.to ?? "same"} onChange={(e) => void ops([{ type: "set_speed", id: clip.id, speed: speedOf(clip), ...(e.target.value === "same" ? {} : { to: Number(e.target.value) }) }])}>
+                  <option value="same">和开头一样</option>
+                  {[...new Set([...SPEEDS, ...(clip.ramp ? [clip.ramp.to] : [])])].filter((v) => v !== speedOf(clip)).sort((a, b) => a - b).map((v) => (
+                    <option key={v} value={v}>
+                      {v}×
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            {clip.ramp && <span className="meta">变速曲线：速度从开头匀速变到结尾。做了曲线的片段不能剪、不能切，要改长度先把结尾速度设回“和开头一样”。声音是分 8 段台阶式变速的，不是连续的。</span>}
             <span className="meta">变速不改用到哪段素材，片段在时间线上变长或变短。声音跟着变快变慢，音调不变。</span>
           </>
         )}
       </div>
 
-      {clip.kind !== "audio" && (
+      {clip.kind === "adjust" && (
+        <div className="stack">
+          <span className="meta">调整层：下面这几项作用在它下面所有的画面上，只在它占的这段时间里生效。想换作用的时间，拖它或者拖它的两头。</span>
+          {GRADE_KEYS.map((key) => (
+            <label key={key} className="row" style={{ flexWrap: "nowrap" }}>
+              <span className="meta" style={{ width: 56 }}>{GRADE_LABEL[key]}</span>
+              <input type="range" min={-1} max={1} step={0.05} defaultValue={clip.color?.[key] ?? 0} key={clip.color?.[key] ?? 0} onPointerUp={(e) => update({ color: { ...NO_GRADE, ...clip.color, [key]: Number((e.target as HTMLInputElement).value) } })} onKeyUp={(e) => update({ color: { ...NO_GRADE, ...clip.color, [key]: Number((e.target as HTMLInputElement).value) } })} style={{ flex: 1 }} />
+              <Num>{Math.round((clip.color?.[key] ?? 0) * 100)}</Num>
+            </label>
+          ))}
+        </div>
+      )}
+
+      {clip.kind !== "audio" && clip.kind !== "adjust" && (
         <>
           <div className="stack">
             <span className="meta">入场转场（和前面紧挨着的片段之间）</span>
@@ -734,7 +804,7 @@ function Inspector({ clip, timeline, time, ops }: { clip: Clip; timeline: Timeli
 
           <div className="stack">
             <span className="meta">关键帧：把播放头停在片段里的某一刻，设一个值。两帧之间直线过渡。</span>
-            {KEY_PROPS.map((prop) => (
+            {KEY_PROPS.filter((prop) => prop !== "mask" || clip.mask.shape !== "none").map((prop) => (
               <KeyRow key={prop} prop={prop} clip={clip} local={local} inside={inside} ops={ops} />
             ))}
           </div>
@@ -755,11 +825,44 @@ function Inspector({ clip, timeline, time, ops }: { clip: Clip; timeline: Timeli
               <>
                 <Field label="大小" value={Math.round(clip.mask.size * 100)} step={5} min={5} unit="%" onCommit={(v) => update({ mask: { ...clip.mask, size: v / 100 } })} />
                 <Field label="羽化" value={Math.round(clip.mask.feather * 100)} step={1} unit="%" onCommit={(v) => update({ mask: { ...clip.mask, feather: v / 100 } })} />
-                <span className="meta">蒙版跟踪和按画面抠像还没做。</span>
+                <span className="meta">想让蒙版放大缩小，在上面“关键帧”里给“蒙版大小”打帧。蒙版的位置不能动，也不能跟着画面里的东西走。</span>
               </>
             )}
           </div>
         </>
+      )}
+
+      {(clip.kind === "video" || clip.kind === "image") && (
+        <div className="stack">
+          <span className="meta">抠像：把绿幕或蓝幕变透明，露出下面的画面</span>
+          <div className="row">
+            <label className="pill">
+              <span className="sr">抠像</span>
+              <select value={clip.chroma ? (CHROMA_PRESETS.find((p) => p.color === clip.chroma!.color)?.color ?? "custom") : "none"} onChange={(e) => update({ chroma: e.target.value === "none" ? null : { similarity: 0.15, blend: 0.08, ...clip.chroma, color: e.target.value === "custom" ? (clip.chroma?.color ?? "#00ff00") : e.target.value } })}>
+                <option value="none">不抠</option>
+                {CHROMA_PRESETS.map((p) => (
+                  <option key={p.color} value={p.color}>
+                    {p.label}
+                  </option>
+                ))}
+                {clip.chroma && !CHROMA_PRESETS.some((p) => p.color === clip.chroma!.color) && <option value="custom">自选颜色</option>}
+              </select>
+            </label>
+            {clip.chroma && (
+              <label className="pill">
+                颜色
+                <input type="color" value={clip.chroma.color} onChange={(e) => update({ chroma: { ...clip.chroma, color: e.target.value } })} style={{ width: 28, height: 20, border: "none", background: "none", padding: 0 }} />
+              </label>
+            )}
+          </div>
+          {clip.chroma && (
+            <>
+              <Field label="抠多少" value={Math.round(clip.chroma.similarity * 100)} step={1} min={1} unit="%" onCommit={(v) => update({ chroma: { ...clip.chroma, similarity: v / 100 } })} />
+              <Field label="边缘过渡" value={Math.round(clip.chroma.blend * 100)} step={1} unit="%" onCommit={(v) => update({ chroma: { ...clip.chroma, blend: v / 100 } })} />
+              <span className="meta">预览里的抠像是近似的，只认绿和蓝；边缘和别的颜色以导出的文件为准。</span>
+            </>
+          )}
+        </div>
       )}
 
       {(clip.kind === "audio" || clip.hasAudio) && (
@@ -774,7 +877,7 @@ function Inspector({ clip, timeline, time, ops }: { clip: Clip; timeline: Timeli
           <Field label="淡出" value={clip.fadeOut} onCommit={(v) => update({ fadeOut: v })} />
         </div>
       )}
-      <p className="meta">变速在上面“速度”里，调色和每轨效果链在“调色”“混音”两页。倒放和调整层还没做。</p>
+      <p className="meta">调色和每轨效果链在“调色”“混音”两页。倒放还没做。</p>
     </div>
   );
 }

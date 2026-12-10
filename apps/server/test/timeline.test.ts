@@ -220,6 +220,54 @@ test("导出：真的用 ffmpeg 出一个文件，再用 ffprobe 核对长度、
   }
 });
 
+test("导出：变速曲线、调整层、绿幕抠像、会动的蒙版，ffmpeg 都认，长度对得上", { skip: !hasFfmpeg && "这台机器没有 ffmpeg" }, async () => {
+  const t = await boot();
+  try {
+    const work = mkdtempSync(join(tmpdir(), "sm-src-"));
+    const make = (name: string, args: string[]) => {
+      execFileSync("ffmpeg", ["-loglevel", "error", "-y", ...args, join(work, name)]);
+      return readFileSync(join(work, name));
+    };
+    const base = await t.upload(make("a.mp4", ["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=4", "-f", "lavfi", "-i", "sine=frequency=440:duration=4", "-pix_fmt", "yuv420p", "-shortest"]));
+    // 一块纯绿上面放一个红方块：抠掉绿以后只剩方块。
+    const green = await t.upload(make("g.mp4", ["-f", "lavfi", "-i", "color=c=0x00ff00:size=320x180:rate=24:duration=3,drawbox=x=120:y=50:w=80:h=80:color=red:t=fill", "-pix_fmt", "yuv420p"]));
+    rmSync(work, { recursive: true, force: true });
+    const media = (body: Record<string, unknown>) => t.api("POST", `/api/timelines/${t.timeline.id}/media`, body);
+    const a = (await media({ src: base.url, name: "底" })).data.clips[0].id as string;
+    const edited = await t.ops([
+      { type: "set_speed", id: a, speed: 1, to: 2 },
+      { type: "add_track", kind: "video", id: "v2", name: "绿幕" },
+      { type: "add_clip", kind: "video", id: "g", src: green.url, sourceDuration: 3, trackId: "v2", start: 0, duration: 2.5, chroma: { color: "#00ff00", similarity: 0.25, blend: 0.05 }, mask: { shape: "ellipse", size: 1, feather: 0.05 } },
+      { type: "set_key", id: "g", prop: "mask", t: 0, v: 1 },
+      { type: "set_key", id: "g", prop: "mask", t: 2, v: 0.4 },
+      { type: "add_track", kind: "video", id: "v3", name: "调整" },
+      { type: "add_clip", kind: "adjust", trackId: "v3", start: 0.5, duration: 1.5, color: { saturation: -1 } },
+    ]);
+    assert.equal(edited.status, 200, JSON.stringify(edited.data));
+    const length = (await t.get()).clips.find((c) => c.id === a)!.duration;
+    assert.ok(Math.abs(length - 4 * Math.log(2)) < 0.01, "4 秒素材，1→2 倍速，约 2.77 秒");
+
+    const started = await t.api("POST", `/api/timelines/${t.timeline.id}/export`, { short: 480 });
+    assert.equal(started.status, 200, JSON.stringify(started.data));
+    const done = await t.until(async () => ((await t.state()).exports as ExportRecord[]).find((e) => e.id === started.data.id && e.status !== "running"));
+    assert.equal(done.status, "succeeded", JSON.stringify(done.error));
+    assert.deepEqual(done.check!.problems, []);
+    assert.ok(Math.abs(done.check!.seconds - length) < 0.15, `成片 ${done.check!.seconds} 秒，时间线 ${length} 秒`);
+
+    // 看两帧：0.2 秒时调整层还没开始，左上角是彩色的（绿幕抠掉了，露出下面的测试图）；1 秒时调整层把颜色全去掉了。
+    const pixel = (at: number) => {
+      const raw = execFileSync("ffmpeg", ["-loglevel", "error", "-ss", String(at), "-i", join(t.dataDir, "media", done.url!.slice(7)), "-frames:v", "1", "-vf", "crop=8:8:20:20,scale=1:1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
+      return [raw[0]!, raw[1]!, raw[2]!];
+    };
+    const early = pixel(0.2);
+    const late = pixel(1);
+    assert.ok(!(early[1]! > 200 && early[0]! < 80 && early[2]! < 80), `0.2 秒左上角不该还是绿幕的绿：${early}`);
+    assert.ok(Math.max(...late) - Math.min(...late) < 12, `1 秒时调整层应该把颜色去掉：${late}`);
+  } finally {
+    t.close();
+  }
+});
+
 test("镜头表送去剪辑：按镜头顺序排上主轨，没出图的镜头跳过", async () => {
   const t = await boot({ ffmpeg: "没有", ffprobe: "没有" });
   try {
