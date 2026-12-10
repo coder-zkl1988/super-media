@@ -654,3 +654,18 @@ textarea.input.raw-edit { height: 180px; padding: 8px 10px; font-family: ui-mono
 .view-cell > .view-empty { width: 100%; aspect-ratio: 3 / 4; border: 1px dashed var(--border); border-radius: 8px; display: grid; place-items: center; color: var(--text-2); font-size: 12px; }
 .part-dot { display: inline-block; width: 5px; height: 5px; margin-left: 5px; border-radius: 50%; background: currentColor; vertical-align: middle; opacity: 0.6; }
 .view-cell > img { width: 100%; aspect-ratio: 3 / 4; object-fit: cover; border-radius: 8px; background: var(--stage); }
+
+/* 第 34 阶段：3D 导演台 */
+.stage-left { flex: 1 1 250px; max-width: 300px; }
+.scene-item { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); font: inherit; text-align: left; cursor: pointer; }
+.scene-item.on { border-color: var(--ink); background: var(--surface); }
+.light-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; box-shadow: 0 0 0 1px var(--line); }
+.stage-views { position: relative; width: 100%; height: min(64vh, 680px); min-height: 320px; border-radius: 10px; overflow: hidden; background: #1f2325; }
+.stage-view { position: absolute; overflow: hidden; background: #2a2f31; }
+.stage-view canvas { display: block; width: 100% !important; height: 100% !important; }
+.stage-view.inset { z-index: 2; border: 2px solid rgba(255, 255, 255, 0.85); border-radius: 8px; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35); cursor: pointer; }
+.stage-view-label { position: absolute; z-index: 1; top: 6px; left: 8px; padding: 2px 6px; border-radius: 4px; background: rgba(0, 0, 0, 0.5); color: #fff; font-size: 11px; pointer-events: none; }
+.joint-grid.one { grid-template-columns: 1fr; }
+input.kelvin { accent-color: #e7a64a; }
+@media (max-width: 720px) { .stage-left { max-width: none; } .stage-views { height: 52vh; } }
+.path-keys .mini:first-child { width: auto; padding: 0 6px; white-space: nowrap; }

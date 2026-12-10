@@ -17,7 +17,7 @@ test("姿势：缺的关节按站立，超范围的夹回去；现成姿势都�
 
 test("体型和落地：站着时胯在腿长的高度，坐下和蹲下会降，小孩比大人矮", () => {
   const adult = readBody({});
-  assert.deepEqual(readBody({ height: 9, build: 0.1, head: "x" }), { height: 1.3, build: 0.7, head: 1 });
+  assert.deepEqual(readBody({ height: 9, build: 0.1, head: "x" }), { height: 1.3, build: 0.7, head: 1, legs: 1, shoulders: 1, hips: 1 });
   const { thigh, shin } = limbs(adult);
   const stand = pelvisHeight(presetPose("stand"), adult);
   near(stand, thigh + shin + 0.06, 0.02);
