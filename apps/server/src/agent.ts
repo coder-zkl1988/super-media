@@ -128,6 +128,31 @@ export class ChatManager {
   }
 
   /**
+   * 外面连进来的智能体提一份改动。它没有“放手去做”这一档：不管设置怎么样，都先交给用户看。
+   * 改动落在这张画布或这条时间线的助手对话里，用户在那里点同意或不同意。
+   */
+  proposeExternal(target: "canvas" | "timeline", targetId: string, summary: string, rawOps: unknown, who: string): { sessionId: string; itemId: string; lines: string[] } {
+    const text = summary.trim().slice(0, 300);
+    if (!text) throw new RequestError("要用一句话说明打算怎么改、为什么。");
+    const name = who.trim().slice(0, 40) || "外部智能体";
+    const projectId = target === "timeline" ? this.timelines.find(targetId).projectId : this.canvases.find(targetId).projectId;
+    const session = this.store.data.chats.find((c) => (target === "timeline" ? c.timelineId === targetId : c.canvasId === targetId)) ?? (target === "timeline" ? this.create(projectId, undefined, targetId) : this.create(projectId, targetId));
+    if (session.running) throw new RequestError("内置的助手正在改这里，等它停下来再提。");
+    if (session.items.some((i) => i.role === "tool" && i.proposal?.status === "pending")) throw new RequestError("已经有一份改动在等用户决定。等他处理完再提下一份。");
+    let proposal: CanvasProposal;
+    if (target === "timeline") {
+      const ops = this.timelines.prepare(targetId, rawOps);
+      proposal = { target: "timeline", summary: text, lines: describeTimelineOps(this.timelines.find(targetId), ops), ops, run: [], status: "pending", external: name };
+    } else {
+      const ops = this.canvases.prepare(targetId, rawOps);
+      // 外面来的改动不带“改完接着生成”：生成要花钱，得用户自己点。
+      proposal = { summary: text, lines: describeOps(this.canvases.find(targetId), ops), ops, run: [], status: "pending", external: name };
+    }
+    const item = this.pushTool(session, { id: randomUUID().slice(0, 8), name: target === "timeline" ? "timeline_apply" : "canvas_apply" }, { summary: text }, `这是“${name}”从外面提的改动，等你决定。`, { proposal });
+    return { sessionId: session.id, itemId: item.id, lines: proposal.lines };
+  }
+
+  /**
    * 用户对一份画布改动表态。同意就执行（包括计划里要生成的节点），然后让助手接着说；
    * 不同意只记下来，等用户说怎么改。
    */
@@ -143,8 +168,9 @@ export class ChatManager {
       this.changed();
       return session;
     }
-    const model = this.requireModel();
     const proposal = item.proposal;
+    // 外面的智能体提的改动：同意了就执行，不用内置助手接着说话，所以也不要求接了对话模型。
+    const model = proposal.external ? null : this.requireModel();
     const canvasId = session.canvasId ?? "";
     session.running = true;
     const controller = new AbortController();
@@ -153,7 +179,7 @@ export class ChatManager {
     void (async () => {
       item.result = await this.execute(session, canvasId, proposal, controller.signal);
       this.changed();
-      if (proposal.status === "applied" && !controller.signal.aborted) await this.loop(session, model, controller.signal);
+      if (model && proposal.status === "applied" && !controller.signal.aborted) await this.loop(session, model, controller.signal);
     })()
       .catch((error: unknown) => {
         this.push(session, { role: "error", text: controller.signal.aborted ? "已停止。" : error instanceof Error ? error.message : String(error) });
