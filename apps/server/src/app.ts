@@ -3,9 +3,11 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, join, resolve } from "node:path";
 import { BUNDLE_LIMIT, exportProject, importProject } from "./bundle";
-import { readJson } from "./web";
+import { PageError, readHtml, readJson } from "./web";
 import { CAMERA_EFFECTS, CHARACTER_VIEWS, COPY_LOOK_PROMPT, sourceUsed, speedOf, type Clip, chainMoves, moveMessages, readMoveSteps, readParts, type CharacterViewId, mergeAssetFields, mergeDirection, musicBriefMessages, readDirection, readLyrics, readMusicBrief } from "@super-media/core";
 import {
+  pageBlocks,
+  readPageInfo,
   MODES_BY_CATEGORY,
   PROJECT_STATUS,
   promptSourceDue,
@@ -1190,6 +1192,26 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
 
   // ---- 时间线 ----
 
+  on("POST", "/api/timelines/from-reference", async ({ body }) => {
+    const input = asObject(body);
+    const referenceId = text(input.referenceId);
+    if (referenceId) {
+      const ref = store.data.references.find((r) => r.id === referenceId);
+      if (!ref) throw new RequestError("找不到这次拆解。");
+      // 拆过的参考片已经量过切点（量完才算统计），直接用；还没量完的重新量。
+      return timelines.fromReference({ projectId: ref.projectId, src: ref.src, name: ref.name, cuts: ref.stats ? ref.cuts : undefined });
+    }
+    return timelines.fromReference({ projectId: text(input.projectId), src: text(input.src), name: typeof input.name === "string" ? input.name : "" });
+  });
+  on("POST", "/api/motion/from-page", async ({ body }) => {
+    const url = text(asObject(body).url).trim();
+    if (!/^https?:\/\//i.test(url)) throw new RequestError("贴一个 http:// 或 https:// 开头的网址。");
+    const page = await readHtml(url, { allowPrivate: options.allowLocalPages === true }).catch((error: unknown) => {
+      throw error instanceof PageError ? new RequestError(`没取到这一页：${error.message}`) : error;
+    });
+    const info = readPageInfo(page.html, page.url);
+    return { info, blocks: pageBlocks(info) };
+  });
   on("POST", "/api/timelines", ({ body }) => timelines.create(text(asObject(body).projectId), text(asObject(body).title), text(asObject(body).ratio) || "16:9"));
   on("PATCH", "/api/timelines/:id", ({ params, body }) => {
     const input = asObject(body);
@@ -1516,7 +1538,8 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     if (path === "/api/motion/render" && req.method === "POST") {
       // 请求体是一串 PNG 帧，可能很大，直接流给 ffmpeg，不走普通接口那条“先读完再解析”的路。
       try {
-        return json(res, 200, await timelines.renderMotion(req, Number(new URL(req.url ?? "", "http://x").searchParams.get("fps"))));
+        const query = new URL(req.url ?? "", "http://x").searchParams;
+        return json(res, 200, await timelines.renderMotion(req, Number(query.get("fps")), query.get("format") === "gif" ? "gif" : "webm"));
       } catch (error) {
         return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
       }

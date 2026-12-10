@@ -87,6 +87,13 @@ export async function readPage(address: string, options: { allowPrivate?: boolea
   return { ...read, url: page.url };
 }
 
+/** 读一个网页的原始 HTML，只当文字用、不执行。做产品介绍时要从里面挑标题、简介、小标题。 */
+export async function readHtml(address: string, options: { allowPrivate?: boolean } = {}): Promise<{ html: string; url: string }> {
+  const page = await get(address, { allowPrivate: options.allowPrivate === true, timeoutMs: 12_000, maxBytes: 2_000_000, accept: "text/html,application/xhtml+xml" });
+  if (!/text\/html|xhtml/.test(page.type)) throw new PageError("这个网址给的不是网页（可能是图片、视频或者文件）。");
+  return { html: page.body, url: page.url };
+}
+
 /**
  * 读一个返回 JSON 的地址（提示词库的来源）。地址是用户自己填的，可以在本机或局域网里，所以不拦内网。
  * 最多 2MB、12 秒。

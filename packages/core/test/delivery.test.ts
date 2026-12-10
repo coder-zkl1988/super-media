@@ -51,7 +51,7 @@ test("导出后核对：一项一项列出来，不对的说清楚要的是什�
 function recorder(): Pen & { log: string[] } {
   const log: string[] = [];
   const pen = { log, fillStyle: "", strokeStyle: "", lineWidth: 1, font: "", textAlign: "", textBaseline: "", globalAlpha: 1 } as Pen & { log: string[] };
-  for (const name of ["save", "restore", "beginPath", "rect", "arc", "clip", "fill", "stroke", "fillRect", "fillText", "moveTo", "lineTo"] as const) {
+  for (const name of ["save", "restore", "beginPath", "rect", "arc", "clip", "fill", "stroke", "fillRect", "fillText", "moveTo", "lineTo", "closePath", "translate", "rotate", "scale"] as const) {
     (pen as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => void log.push(`${name}(${args.map((a) => (typeof a === "number" ? Math.round(a * 100) / 100 : a)).join(",")}) a=${Math.round(pen.globalAlpha * 100) / 100} ${name.startsWith("fill") ? String(pen.fillStyle) : ""}`);
   }
   pen.measureText = (text: string) => ({ width: text.length * 20 });
@@ -86,7 +86,7 @@ test("动效的参数和品牌套件：只留认识的字段，长度有上限�
 
   // 动效片段记着它是怎么来的；导出时点名用能读透明通道的解码器。
   const t = run(emptyTimeline("t", "p", "片子", NOW, { width: 1920, height: 1080 }), [{ type: "add_clip", kind: "video", id: "m", src: "/media/m.webm", sourceDuration: 4, hasAudio: false, motion: { block: "title", params: { title: "你好" }, brand: { accent: "#ff0000" } } }]);
-  assert.deepEqual(t.clips[0]!.motion, { block: "title", params: { title: "你好", subtitle: "零下十度也睡得暖" }, brand: { ...DEFAULT_BRAND, accent: "#ff0000" } });
+  assert.deepEqual(t.clips[0]!.motion, { block: "title", params: { title: "你好", subtitle: "零下十度也睡得暖", style: "rise" }, brand: { ...DEFAULT_BRAND, accent: "#ff0000" } });
   assert.ok(renderPlan(t, (s) => s, "o.mp4", { width: 640, height: 360, fps: 24 }).args.join(" ").includes("-t 4 -c:v libvpx-vp9 -i /media/m.webm"));
   assert.equal(run(t, [{ type: "add_clip", kind: "video", src: "/media/x.mp4", sourceDuration: 2, motion: { block: "nope" } }]).clips[1]!.motion, undefined);
 });

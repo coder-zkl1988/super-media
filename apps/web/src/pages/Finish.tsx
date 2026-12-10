@@ -165,7 +165,7 @@ async function styledCaptionOps(style: Exclude<CaptionStyle, "plain">, words: Ar
 }
 
 /** 字幕行变成时间线操作：一条新的“字幕”轨，每行在浏览器里画成一张透明图再传上去。 */
-async function subtitleOps(lines: Array<{ text: string; start: number; end: number }>, width: number, height: number): Promise<unknown[]> {
+export async function subtitleOps(lines: Array<{ text: string; start: number; end: number }>, width: number, height: number): Promise<unknown[]> {
   if (lines.length > 200) throw new Error("字幕超过 200 行了。先把片子切短一点再加。");
   const trackId = `v-sub-${Math.random().toString(36).slice(2, 8)}`;
   const ops: unknown[] = [{ type: "add_track", kind: "video", id: trackId, name: "字幕" }];
