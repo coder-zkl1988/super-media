@@ -238,8 +238,10 @@ export function VideoGen() {
 
 /** 改已有的视频：选一段视频，选一个工具，交给支持它的模型。 */
 function VideoEdit({ state, project }: { state: AppState; project: Project }) {
-  const [toolId, setToolId] = useState("upgrade");
-  const [source, setSource] = useState<{ url: string; seconds: number }>();
+  // 可以从别的页面带一段视频过来（3D 导演台录的运镜）：?video=本机地址&seconds=时长&tool=工具。
+  const [handed] = useState(() => new URLSearchParams(window.location.search));
+  const [toolId, setToolId] = useState(() => (VIDEO_TOOLS.some((t) => t.id === handed.get("tool")) ? handed.get("tool")! : "upgrade"));
+  const [source, setSource] = useState<{ url: string; seconds: number } | undefined>(() => (handed.get("video")?.startsWith("/media/") ? { url: handed.get("video")!, seconds: Number(handed.get("seconds")) || 5 } : undefined));
   const [prompt, setPrompt] = useState("");
   const [image, setImage] = useState<string>();
   const [ranged, setRanged] = useState(false);

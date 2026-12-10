@@ -26,3 +26,4 @@ export * from "./stock";
 export * from "./nle";
 export * from "./beats";
 export * from "./videotools";
+export * from "./stage";
