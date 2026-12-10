@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { ASSIST_ASKS, type AssistPurpose } from "@super-media/core";
+import { ASSIST_ASKS, type Asset, type AssistPurpose } from "@super-media/core";
 import { call, upload, useAction, useApp, type Uploaded } from "./api";
 import { ErrorNote } from "./ui";
 
@@ -192,6 +192,37 @@ export function Helper({ text, purpose, onUse }: { text: string; purpose: Assist
         </div>
       )}
       <ErrorNote error={action.error} />
+    </div>
+  );
+}
+
+/** 引用了的角色有几套造型的，各给一个下拉选这次穿哪套。不选就是主图那一身。 */
+export function LookPicks({ assets, chosen, looks, onChange }: { assets: Asset[]; chosen: string[]; looks: Record<string, string>; onChange: (next: Record<string, string>) => void }) {
+  const dressed = assets.filter((a) => chosen.includes(a.id) && a.looks?.length);
+  if (!dressed.length) return null;
+  return (
+    <div className="row" style={{ gap: 6 }}>
+      {dressed.map((a) => (
+        <label key={a.id} className="pill">
+          {a.name}穿
+          <select
+            value={looks[a.id] ?? ""}
+            onChange={(e) => {
+              const next = { ...looks };
+              if (e.target.value) next[a.id] = e.target.value;
+              else delete next[a.id];
+              onChange(next);
+            }}
+          >
+            <option value="">主图那一身</option>
+            {a.looks!.map((l) => (
+              <option key={l.id} value={l.id}>
+                {l.name}
+              </option>
+            ))}
+          </select>
+        </label>
+      ))}
     </div>
   );
 }

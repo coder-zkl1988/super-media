@@ -18,6 +18,8 @@ import {
   selectModel,
   shotPrompt,
   shotsMessages,
+  speakerOf,
+  readLooks,
   splitScene,
   SHOT_SIZES,
   CAMERA_MOVES,
@@ -321,6 +323,11 @@ export class StoryManager {
     if (typeof input.seconds === "number" && Number.isFinite(input.seconds)) shot.seconds = Math.min(120, Math.max(1, Math.round(input.seconds)));
     if (Array.isArray(input.acceptance)) shot.acceptance = input.acceptance.filter((a): a is string => typeof a === "string").map((a) => a.trim().slice(0, 200)).filter(Boolean).slice(0, 8);
     if (Array.isArray(input.objectIds)) shot.objectIds = input.objectIds.filter((o): o is string => typeof o === "string" && script.objects.some((x) => x.id === o));
+    if (input.looks !== undefined) {
+      const assets = this.store.data.assets.filter((a) => shot.objectIds.some((o) => script.objects.find((x) => x.id === o)?.assetId === a.id));
+      shot.looks = readLooks(input.looks, assets);
+      shot.review = undefined;
+    }
     this.syncCards(script, shot);
     if (input.move === "up" || input.move === "down") {
       const i = script.shots.indexOf(shot);
@@ -352,7 +359,7 @@ export class StoryManager {
     const shot = this.shot(script, shotId);
     if (!shot.description.trim()) throw new RequestError("这个镜头还没写画面。");
     const assetIds = shot.objectIds.flatMap((o) => script.objects.find((x) => x.id === o)?.assetId ?? []);
-    const task = this.tasks.createImage({ prompt: shotPrompt(shot), ratio: script.ratio, count, modelId: "auto", rewrite: true, assetIds }, { projectId: script.projectId });
+    const task = this.tasks.createImage({ prompt: shotPrompt(shot), ratio: script.ratio, count, modelId: "auto", rewrite: true, assetIds, ...(shot.looks ? { looks: shot.looks } : {}) }, { projectId: script.projectId });
     shot.keyframeTaskId = task.id;
     shot.review = undefined;
     this.changed(script);
@@ -377,6 +384,57 @@ export class StoryManager {
     return { started, skipped };
   }
 
+  /**
+   * 一句台词该用谁的声音：开头写了“名字：”、名字是这份剧本里认出来并采用了的角色、那个角色绑了音色，就用它的。
+   * 音色资产带着自己的配音模型；模型自带的音色名字交给自动挑的配音模型。认不出来返回 null。
+   */
+  voiceFor(script: Script, line: string): { name: string; words: string; voice: string; modelId: string } | null {
+    const cast = script.objects.filter((o) => o.kind === "character" && o.assetId);
+    const said = speakerOf(line, cast.map((o) => o.name));
+    if (!said) return null;
+    const asset = this.store.data.assets.find((a) => a.id === cast.find((o) => o.name === said.name)!.assetId && !a.deletedAt);
+    if (!asset?.voiceRef) return null;
+    const voiceAsset = this.store.data.assets.find((a) => a.id === asset.voiceRef && a.voice && !a.deletedAt);
+    return voiceAsset ? { ...said, voice: voiceAsset.voice!.voiceId, modelId: voiceAsset.voice!.modelId } : { ...said, voice: asset.voiceRef, modelId: "auto" };
+  }
+
+  /**
+   * 给镜头的台词配音：按说话的人选音色（见 voiceFor）。认不出是谁说的、或者那个角色没绑音色时，
+   * 给了 fallback 就用它，没给就跳过并说明原因。
+   */
+  voiceLines(scriptId: string, shotIds: string[], fallback = ""): { started: number; skipped: Array<{ shotId: string; reason: string }> } {
+    const script = this.find(scriptId);
+    const skipped: Array<{ shotId: string; reason: string }> = [];
+    let started = 0;
+    // 默认音色可以是模型自带音色的名字，也可以是一个音色资产（那就用它所在的模型和编号）。
+    const saved = this.store.data.assets.find((a) => a.id === fallback && a.voice && !a.deletedAt);
+    const base = saved ? { voice: saved.voice!.voiceId, modelId: saved.voice!.modelId } : fallback ? { voice: fallback, modelId: "auto" } : null;
+    for (const shot of script.shots.filter((s) => shotIds.length === 0 || shotIds.includes(s.id))) {
+      const line = shot.line.trim();
+      if (!line) continue;
+      const who = this.voiceFor(script, line);
+      // 认得出是谁说的（哪怕他没绑音色），念的时候也去掉开头的“名字：”。
+      const named = speakerOf(line, script.objects.filter((o) => o.kind === "character").map((o) => o.name));
+      const words = who?.words ?? named?.words ?? line.replace(/^\s*(旁白|画外音|解说)\s*[:：]\s*/, "").trim();
+      if (!who && !base) {
+        skipped.push({ shotId: shot.id, reason: named ? `“${named.name}”还没有绑音色（在“角色造型”里给他选一个），也没有选默认音色` : "看不出是谁说的（台词开头写“名字：”才认得出），也没有选默认音色" });
+        continue;
+      }
+      try {
+        const use = who ?? base!;
+        const task = this.tasks.createSpeech({ prompt: words, ratio: "1:1", count: 1, modelId: use.modelId, rewrite: false, speech: { voice: use.voice, speed: 1 } }, { projectId: script.projectId });
+        shot.lineTaskId = task.id;
+        started += 1;
+      } catch (error) {
+        if (!(error instanceof RequestError)) throw error;
+        if (started === 0 && skipped.length === 0 && /模型/.test(error.message)) throw error;
+        skipped.push({ shotId: shot.id, reason: error.message });
+      }
+    }
+    this.changed(script);
+    return { started, skipped };
+  }
+
   /** 用关键帧当首帧出这个镜头的视频。 */
   video(scriptId: string, shotId: string): Task {
     const script = this.find(scriptId);
@@ -386,7 +444,7 @@ export class StoryManager {
     if (!first) throw new RequestError("先出这个镜头的关键帧，视频要拿它当首帧。");
     const assetIds = shot.objectIds.flatMap((o) => script.objects.find((x) => x.id === o)?.assetId ?? []);
     const task = this.tasks.createVideo(
-      { prompt: shot.description, ratio: script.ratio, count: 1, modelId: "auto", rewrite: true, assetIds, video: { mode: "image", seconds: shot.seconds, resolution: "720p", withAudio: false, camera: shot.camera, first } },
+      { prompt: shot.description, ratio: script.ratio, count: 1, modelId: "auto", rewrite: true, assetIds, ...(shot.looks ? { looks: shot.looks } : {}), video: { mode: "image", seconds: shot.seconds, resolution: "720p", withAudio: false, camera: shot.camera, first } },
       { projectId: script.projectId },
     );
     shot.videoTaskId = task.id;

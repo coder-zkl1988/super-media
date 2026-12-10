@@ -492,6 +492,9 @@ export class ChatManager {
     const output = task?.outputs[index - 1];
     if (!task || !output) throw new RequestError("找不到这张图。");
     if (!(kind in ASSET_KIND_LABEL)) throw new RequestError("资产类别不认识。");
+    // 视频的结果存成视频资产，不管说的是哪一类。
+    if (output.kind === "video") kind = "video";
+    if (kind === "video" && output.kind !== "video") throw new RequestError("这个结果是图片，不能存成视频资产。");
     const asset: Asset = {
       id: randomUUID().slice(0, 8),
       code: this.store.nextAssetCode(),
@@ -500,8 +503,9 @@ export class ChatManager {
       name: name || task.request.prompt.slice(0, 16),
       description,
       tags: [],
-      images: [output.url],
+      images: output.kind === "video" ? [] : [output.url],
       rating: 0,
+      ...(output.kind === "video" ? { video: { url: output.url, seconds: output.seconds ?? null } } : {}),
       source: { taskId, index },
       createdAt: new Date().toISOString(),
     };

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ASSET_KIND_LABEL, type Asset, type AssetKind } from "@super-media/core";
+import { ASSET_KIND_LABEL, folderTree, inFolder, type Asset, type AssetKind } from "@super-media/core";
 import { call, useAction, useApp } from "../api";
 import { Empty, ErrorNote, Icon, Num, Switch } from "../ui";
 
@@ -19,7 +19,9 @@ export function Assets() {
   const trash = mine.filter((a) => a.deletedAt);
   const q = query.trim().toLowerCase();
   const folders = [...new Set(live.flatMap((a) => a.folder ?? []))].sort((x, y) => x.localeCompare(y, "zh"));
-  const inFilter = (a: Asset) => filter === "all" || (filter === "starred" ? !!a.starred : filter.startsWith("folder:") ? a.folder === filter.slice(7) : a.kind === filter);
+  const tree = folderTree(folders);
+  // 点一个文件夹：它和它下面的子文件夹里的都列出来。
+  const inFilter = (a: Asset) => filter === "all" || (filter === "starred" ? !!a.starred : filter.startsWith("folder:") ? inFolder(a, filter.slice(7)) : a.kind === filter);
   const shown = (filter === "trash" ? trash : live.filter(inFilter)).filter(
     (a) => !q || `${a.name} ${a.description} ${a.tags.join(" ")} ${a.code}`.toLowerCase().includes(q),
   );
@@ -44,13 +46,14 @@ export function Assets() {
           <button type="button" aria-pressed={filter === "starred"} onClick={() => setFilter("starred")}>
             收藏 <Num>{live.filter((a) => a.starred).length}</Num>
           </button>
-          {folders.map((f) => (
-            <button key={f} type="button" aria-pressed={filter === `folder:${f}`} onClick={() => setFilter(`folder:${f}`)}>
-              文件夹 · {f} <Num>{live.filter((a) => a.folder === f).length}</Num>
+          {tree.map((f) => (
+            <button key={f.path} type="button" aria-pressed={filter === `folder:${f.path}`} style={{ paddingLeft: 12 + f.depth * 14 }} title={f.path} onClick={() => setFilter(`folder:${f.path}`)}>
+              {f.depth ? "└ " : "文件夹 · "}
+              {f.name} <Num>{live.filter((a) => inFolder(a, f.path)).length}</Num>
             </button>
           ))}
         </div>
-        {folders.length === 0 && <span className="meta">还没有文件夹。点开一个资产，在详情里填“文件夹”就有了。</span>}
+        {folders.length === 0 && <span className="meta">还没有文件夹。点开一个资产，在详情里填“文件夹”就有了；用“/”分层，比如“角色/主角”。</span>}
         <div className="hr" />
         <div className="navlist">
           <button type="button" aria-pressed={filter === "trash"} onClick={() => setFilter("trash")}>
@@ -84,7 +87,7 @@ export function Assets() {
           <div className="assets-grid">
             {shown.map((a) => (
               <button key={a.id} type="button" className="asset" aria-pressed={a === selected} onClick={() => setPicked(a.id)}>
-                {a.images[0] ? <img className="thumb" src={a.images[0]} alt="" loading="lazy" /> : <span className="thumb">只有文字设定</span>}
+                {a.video ? <video className="thumb" src={a.video.url} muted preload="metadata" /> : a.images[0] ? <img className="thumb" src={a.images[0]} alt="" loading="lazy" /> : <span className="thumb">只有文字设定</span>}
                 <span className="row between" style={{ gap: 6 }}>
                   <span className="name">
                     {a.starred ? "★ " : ""}
@@ -133,7 +136,8 @@ function Create({ projectId, onDone }: { projectId: string; onDone: () => void }
         <div className="field">
           <label htmlFor="nk">类别</label>
           <select id="nk" className="input" style={{ width: "auto" }} value={kind} onChange={(e) => setKind(e.target.value as AssetKind)}>
-            {KINDS.filter((k) => k !== "voice").map((k) => (
+            {/* 音色从克隆或设计里来，视频从 3D 导演台或生成结果里来，这里不能凭空建。 */}
+            {KINDS.filter((k) => k !== "voice" && k !== "video").map((k) => (
               <option key={k} value={k}>
                 {ASSET_KIND_LABEL[k]}
               </option>
@@ -218,8 +222,8 @@ function Editor({ asset, projectId, folders }: { asset: Asset; projectId: string
         </h2>
         <label className="pill" style={{ height: 28 }}>
           <span className="sr">类别</span>
-          <select value={asset.kind} onChange={(e) => void patch({ kind: e.target.value })}>
-            {KINDS.map((k) => (
+          <select value={asset.kind} disabled={!!asset.video} title={asset.video ? "视频资产不能改成别的类别" : undefined} onChange={(e) => void patch({ kind: e.target.value })}>
+            {KINDS.filter((k) => k !== "video" || asset.video).map((k) => (
               <option key={k} value={k}>
                 {ASSET_KIND_LABEL[k]}
               </option>
@@ -227,10 +231,14 @@ function Editor({ asset, projectId, folders }: { asset: Asset; projectId: string
           </select>
         </label>
       </div>
-      {asset.images[0] && (
-        <a href={asset.images[0]} target="_blank" rel="noreferrer">
-          <img className="shot" src={asset.images[0]} alt={asset.name} />
-        </a>
+      {asset.video ? (
+        <video className="shot" src={asset.video.url} controls preload="metadata" aria-label={asset.name} />
+      ) : (
+        asset.images[0] && (
+          <a href={asset.images[0]} target="_blank" rel="noreferrer">
+            <img className="shot" src={asset.images[0]} alt={asset.name} />
+          </a>
+        )
       )}
       <div className="field">
         <label htmlFor="en">名字</label>
@@ -250,7 +258,7 @@ function Editor({ asset, projectId, folders }: { asset: Asset; projectId: string
           文件夹
         </label>
         <span className="row" style={{ gap: 6 }}>
-          <input id="ef" className="input sm" style={{ width: 150 }} list="asset-folders" placeholder="没归类" value={folder} onChange={(e) => setFolder(e.target.value)} onBlur={() => folder.trim() !== (asset.folder ?? "") && void patch({ folder })} />
+          <input id="ef" className="input sm" style={{ width: 150 }} list="asset-folders" placeholder="没归类；用 / 分层" value={folder} onChange={(e) => setFolder(e.target.value)} onBlur={() => folder.trim() !== (asset.folder ?? "") && void patch({ folder })} />
           <datalist id="asset-folders">
             {folders.map((f) => (
               <option key={f} value={f} />

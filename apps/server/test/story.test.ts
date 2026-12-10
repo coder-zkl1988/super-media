@@ -8,12 +8,13 @@ import type { AddressInfo } from "node:net";
 import type { Script, Task } from "@super-media/core";
 import { createApp } from "../src/app";
 import { solidPng } from "../src/png";
-import { stubMp4 } from "../src/sample";
+import { stubMp4, toneWav } from "../src/sample";
 
 const TEXT = ["清晨，雪山顶。云海在脚下翻涌。", "小满从雪坡后探出头，抖了抖耳朵上的雪。", "山脊上，阿岳回头招手，红色围巾被风吹起。", "小满奔向他。"].join("\n\n");
 
 /** 假的对话模型：看问题里的关键词回固定的 JSON。badDivision 打开时故意划错。 */
 const asked: Array<{ text: string; images: number }> = [];
+const spoken: Array<{ input: string; voice: string }> = [];
 let badDivision = false;
 let fake: Server;
 let fakeUrl: string;
@@ -56,7 +57,11 @@ before(async () => {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(payload));
     };
-    if (req.url === "/v1/models") return send({ data: [{ id: "chat-eyes" }, { id: "image-pro" }, { id: "any-video-model" }] });
+    if (req.url === "/v1/models") return send({ data: [{ id: "chat-eyes" }, { id: "image-pro" }, { id: "any-video-model" }, { id: "tts-1" }] });
+    if (req.url === "/v1/audio/speech") {
+      spoken.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      return void res.writeHead(200, { "Content-Type": "audio/wav" }).end(toneWav(0.6));
+    }
     if (req.url === "/v1/images/generations") return send({ data: [{ b64_json: Buffer.from(solidPng(1536, 1024, [9, 9, 9])).toString("base64") }] });
     if (req.url === "/v1/videos") return send({ id: "v1" });
     if (req.url === "/v1/videos/v1") return send({ status: "completed" });
@@ -342,6 +347,85 @@ test("镜头表带到画布：镜头卡连着参考图、关键帧和视频；�
     // 只挪顺序，不改内容：卡不动。
     await t.api("PATCH", `/api/scripts/${t.script.id}/shots/${s.shots[1]!.id}`, { move: "up" });
     assert.equal((await t.state()).canvases.find((c: any) => c.id === canvas.id).revision, now.revision);
+  } finally {
+    t.close();
+  }
+});
+
+test("镜头选造型；台词按说话的角色选音色、认不出的用默认音色；排时间线时台词放在配音轨对齐镜头开头", async () => {
+  const t = await boot();
+  try {
+    await t.api("POST", `/api/scripts/${t.script.id}/divide`);
+    await t.idle();
+    await t.api("POST", `/api/scripts/${t.script.id}/extract`);
+    let s = await t.idle();
+    for (const o of s.objects.filter((x) => x.kind === "character")) await t.api("POST", `/api/scripts/${t.script.id}/objects/${o.id}`, { action: "adopt" });
+    await t.api("POST", `/api/scripts/${t.script.id}/scenes/${s.scenes[1]!.id}/shots`, {});
+    s = await t.idle();
+    const hero = s.objects.find((o) => o.name === "阿岳")!;
+    const pup = s.objects.find((o) => o.name === "小满")!;
+    const [one, two] = s.shots as [any, any];
+    const shot = (id: string, body: unknown) => t.api("PATCH", `/api/scripts/${t.script.id}/shots/${id}`, body);
+
+    // 造型：阿岳加一套冬装，第一个镜头选它；不存在的造型、没出场的角色都不留。
+    const coat = (await (await fetch(`${t.base}/api/uploads`, { method: "POST", body: solidPng(64, 64, [30, 60, 200]) })).json()) as { url: string };
+    const look = (await t.api("PATCH", `/api/assets/${hero.assetId}`, { look: { name: "冬装", image: coat.url, note: "thick grey down jacket" } })).data.looks[0];
+    let now = (await shot(one.id, { looks: { [hero.assetId!]: look.id, [pup.assetId!]: look.id } })).data.shots.find((x: any) => x.id === one.id);
+    assert.deepEqual(now.looks, { [hero.assetId!]: look.id });
+    now = (await shot(one.id, { looks: { [hero.assetId!]: "nope" } })).data.shots.find((x: any) => x.id === one.id);
+    assert.equal(now.looks, undefined);
+    await shot(one.id, { looks: { [hero.assetId!]: look.id } });
+    const key = (await t.api("POST", `/api/scripts/${t.script.id}/shots/${one.id}/keyframe`, {})).data as Task;
+    assert.deepEqual(key.request.looks, { [hero.assetId!]: look.id });
+    const keyDone = await t.until(async () => ((await t.state()).tasks as Task[]).find((x) => x.id === key.id && x.status === "succeeded"));
+    assert.match(keyDone.finalPrompt!, /this time wearing the "冬装" outfit: thick grey down jacket/);
+
+    // 台词：阿岳绑了模型自带的音色，小满没绑；第三个镜头是旁白。
+    await shot(one.id, { line: "阿岳：走吧" });
+    await shot(two.id, { line: "小满：等等我！" });
+    const third = (await t.api("POST", `/api/scripts/${t.script.id}/scenes/${s.scenes[1]!.id}/shots`, { blank: true })).data.shots.at(-1);
+    await shot(third.id, { line: "旁白：那年冬天很冷", description: "雪地远景" });
+    await t.api("PATCH", `/api/assets/${hero.assetId}`, { voiceRef: "onyx" });
+    const first = await t.api("POST", `/api/scripts/${t.script.id}/lines`, { shotIds: [] });
+    assert.equal(first.data.started, 1);
+    assert.deepEqual(first.data.skipped.map((x: any) => x.shotId), [two.id, third.id]);
+    assert.match(first.data.skipped[0].reason, /“小满”还没有绑音色/);
+    assert.match(first.data.skipped[1].reason, /看不出是谁说的/);
+    const heroLineId = (await t.get()).shots.find((y) => y.id === one.id)!.lineTaskId;
+    const heroLine = ((await t.state()).tasks as Task[]).find((x) => x.id === heroLineId)!;
+    assert.deepEqual([heroLine.kind, heroLine.request.prompt, heroLine.request.speech!.voice], ["speech", "走吧", "onyx"], "念的是冒号后面的话，用阿岳的音色");
+
+    // 给了默认音色：认不出的和没绑的都用它；旁白去掉“旁白：”。
+    spoken.length = 0;
+    const second = await t.api("POST", `/api/scripts/${t.script.id}/lines`, { shotIds: [two.id, third.id], voice: "nova" });
+    assert.deepEqual([second.data.started, second.data.skipped], [2, []]);
+    s = await t.until(async () => {
+      const latest = await t.get();
+      const all = (await t.state()).tasks as Task[];
+      return latest.shots.every((x) => all.find((y) => y.id === x.lineTaskId)?.status === "succeeded") && latest;
+    });
+    assert.deepEqual(spoken.map((x) => [x.input, x.voice]).sort(), [["等等我！", "nova"], ["那年冬天很冷", "nova"]]);
+
+    // 排时间线：只有关键帧做成了的镜头进时间线，它的台词跟着放到配音轨上，从镜头开头后 0.2 秒开始。
+    await t.api("POST", `/api/scripts/${t.script.id}/keyframes`, { shotIds: [third.id] });
+    const thirdKey = (await t.get()).shots.find((x) => x.id === third.id)!.keyframeTaskId;
+    await t.until(async () => ((await t.state()).tasks as Task[]).find((y) => y.id === thirdKey)?.status === "succeeded");
+    const made = (await t.api("POST", `/api/scripts/${t.script.id}/timeline`)).data;
+    const timeline = ((await t.state()).timelines as any[]).find((x) => x.id === made.timeline.id);
+    const clips = (kind: string) => timeline.clips.filter((c: any) => c.trackId === (kind === "v" ? "v1" : "a1"));
+    s = await t.get();
+    assert.equal(clips("v").length, 2, "第二个镜头没出关键帧，跳过");
+    const lines = clips("a");
+    assert.equal(lines.length, 2, "第二个镜头的台词配好了，但镜头没进时间线，台词也不放");
+    const startOf = (id: string) => {
+      let at = 0;
+      for (const x of s.shots) {
+        if (x.id === id) return at;
+        if (x.id !== two.id) at += x.seconds;
+      }
+      throw new Error("找不到镜头");
+    };
+    assert.deepEqual(lines.map((c: any) => c.start).sort((a: number, b: number) => a - b), [startOf(one.id) + 0.2, startOf(third.id) + 0.2].sort((a, b) => a - b));
   } finally {
     t.close();
   }

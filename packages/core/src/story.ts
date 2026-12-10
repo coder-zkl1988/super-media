@@ -86,6 +86,10 @@ export interface Shot {
   acceptance: string[];
   keyframeTaskId?: string;
   videoTaskId?: string;
+  /** 台词的配音是哪个任务出的。 */
+  lineTaskId?: string;
+  /** 这个镜头里出场的角色各穿哪套造型：资产编号 → 造型编号。 */
+  looks?: Record<string, string>;
   review?: ShotReview;
 }
 
@@ -388,4 +392,20 @@ export function shotState(shot: Shot, statusOf: (taskId: string) => string | und
   if (status !== "succeeded") return "没成功";
   if (!shot.review || shot.review.taskId !== shot.keyframeTaskId) return "待审";
   return shot.review.verdict === "fail" ? "没过" : shot.review.verdict === "pass" ? "已就绪" : "待审";
+}
+
+/**
+ * 一句台词是谁说的：开头是“名字：”或者“名字:”，名字是 names 里的一个（最长的先认）。
+ * 认出来就返回说话的人和他说的话；“旁白：”这类返回 null，交给旁白的音色。
+ */
+export function speakerOf(line: string, names: string[]): { name: string; words: string } | null {
+  const text = line.trim();
+  for (const name of [...names].filter(Boolean).sort((a, b) => b.length - a.length)) {
+    const m = new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*[:：]\\s*`).exec(text);
+    if (m) {
+      const words = text.slice(m[0].length).trim();
+      return words ? { name, words } : null;
+    }
+  }
+  return null;
 }

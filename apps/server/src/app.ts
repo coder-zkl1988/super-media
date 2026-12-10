@@ -23,6 +23,10 @@ import {
   readAction,
   readAssist,
   readTraits,
+  readGlb,
+  readFolder,
+  readLooks,
+  readSteps,
   selectModel,
   type AssistPurpose,
   type CustomAction,
@@ -272,8 +276,10 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     const input = asObject(body);
     const projectId = text(input.projectId) || undefined;
     const assetIds = Array.isArray(input.assetIds) ? input.assetIds.filter((id): id is string => typeof id === "string" && store.data.assets.some((a) => a.id === id && !a.deletedAt)) : [];
+    const looks = readLooks(input.looks, store.data.assets.filter((a) => assetIds.includes(a.id)));
     return tasks.createImage({
       assetIds,
+      ...(looks ? { looks } : {}),
       prompt: text(input.prompt),
       ratio: text(input.ratio) || "1:1",
       count: typeof input.count === "number" ? input.count : 1,
@@ -292,6 +298,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     modelId: text(input.modelId) || "auto",
     rewrite: input.rewrite !== false,
     assetIds: Array.isArray(input.assetIds) ? input.assetIds.filter((id): id is string => typeof id === "string" && store.data.assets.some((a) => a.id === id && !a.deletedAt)) : [],
+    ...((looks) => (looks ? { looks } : {}))(readLooks(input.looks, store.data.assets)),
   });
   const where = (input: Record<string, unknown>) => ({ projectId: text(input.projectId) || undefined });
   const num = (value: unknown, fallback: number) => (typeof value === "number" && Number.isFinite(value) ? value : fallback);
@@ -481,6 +488,20 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     saved();
     return made;
   });
+  /** 给流程后面接几步：拿第一步的结果接着改图、用图片工具处理、做成视频。只有出图的流程能接。 */
+  on("PATCH", "/api/recipes/:id", ({ params, body }) => {
+    const input = asObject(body);
+    const recipe = store.data.recipes.find((r) => r.id === params.id);
+    if (!recipe) throw new RequestError("找不到这个流程。");
+    if (typeof input.name === "string" && input.name.trim()) recipe.name = input.name.trim().slice(0, 30);
+    if (input.then !== undefined) {
+      if (recipe.kind !== "image") throw new RequestError("只有出图的流程能在后面接步骤。");
+      const steps = read(() => readSteps(input.then, store.data.actions.filter((a) => a.target === "image").map((a) => a.id)));
+      recipe.then = steps.length ? steps : undefined;
+    }
+    saved();
+    return recipe;
+  });
   on("DELETE", "/api/recipes/:id", ({ params }) => {
     store.data.recipes = store.data.recipes.filter((r) => r.id !== params.id);
     saved();
@@ -497,11 +518,58 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     if (!store.data.models.some((m) => m.id === request.modelId && m.enabled)) request.modelId = "auto";
     const gone = (request.assetIds ?? []).filter((id) => !store.data.assets.some((a) => a.id === id && !a.deletedAt));
     if (gone.length) throw new RequestError(`这个流程引用的资产有 ${gone.length} 个已经不在了，照着做不出原来的效果。删掉这个流程，或者把资产从回收站恢复。`);
-    const task = tasks.again(recipe.kind, request, { projectId: text(input.projectId) || undefined });
+    const projectId = text(input.projectId) || undefined;
+    if (recipe.then?.length && recipe.lastRun?.status === "running") throw new RequestError("这个流程上一次还没走完，等它做完或者停下来再照着做。");
+    const task = tasks.again(recipe.kind, request, { projectId });
     recipe.uses += 1;
+    if (recipe.then?.length) void runChain(recipe, task, projectId);
+    else recipe.lastRun = undefined;
     saved();
     return task;
   });
+
+  /**
+   * 流程后面接的几步：上一步做成了，拿它选定的那个结果接着做下一步；哪一步没做成就停在那里，说清楚是第几步、为什么。
+   * 每一步都是一个普通的任务，在任务中心里看得到；超过单次花费上限的照样停下来等确认。
+   */
+  const chains = new AbortController();
+  tasks.once("dispose", () => chains.abort());
+  // 上次程序关掉时正在跑的那一串不会接着跑，标成停了，不然这个流程永远“还没走完”。
+  for (const r of store.data.recipes) {
+    if (r.lastRun?.status === "running") Object.assign(r.lastRun, { status: "failed", error: "程序关掉了，后面的步骤没有接着做。" });
+  }
+  async function runChain(recipe: Recipe, first: Task, projectId: string | undefined): Promise<void> {
+    const run: NonNullable<Recipe["lastRun"]> = { taskIds: [first.id], status: "running", at: new Date().toISOString() };
+    recipe.lastRun = run;
+    let current = first;
+    try {
+      for (const [i, step] of (recipe.then ?? []).entries()) {
+        const done = await tasks.wait(current.id, chains.signal, 60 * 60_000);
+        if (done.status !== "succeeded") throw new RequestError(`第 ${i + 1} 步${done.status === "cancelled" ? "被取消了" : `没做成${done.error ? `（${done.error.message}）` : ""}`}，后面的没有接着做。`);
+        const out = done.outputs[(done.pick ?? 1) - 1] ?? done.outputs[0];
+        if (!out || out.kind === "video") throw new RequestError(`第 ${i + 1} 步没有能接着用的图。`);
+        if (step.kind === "action") {
+          const action = store.data.actions.find((a) => a.id === step.actionId);
+          if (!action) throw new RequestError(`第 ${i + 2} 步用的动作已经删了。`);
+          current = tasks.createImage({ prompt: action.instruction, ratio: done.request.ratio, count: 1, modelId: "auto", rewrite: false, edit: { tool: "reference", source: out.url } }, { projectId });
+        } else if (step.kind === "tool") {
+          current = imageToolTask({ tool: step.tool, source: out.url, prompt: step.prompt ?? "", projectId: projectId ?? "" });
+        } else {
+          current = tasks.createVideo({ prompt: step.prompt ?? first.request.prompt, ratio: done.request.ratio, count: 1, modelId: "auto", rewrite: true, assetIds: first.request.assetIds, ...(first.request.looks ? { looks: first.request.looks } : {}), video: { mode: "image", seconds: step.seconds, resolution: "720p", withAudio: false, first: out.url } }, { projectId });
+        }
+        run.taskIds.push(current.id);
+        saved();
+      }
+      const last = await tasks.wait(current.id, chains.signal, 60 * 60_000);
+      if (last.status !== "succeeded") throw new RequestError(`最后一步${last.status === "cancelled" ? "被取消了" : "没做成"}。`);
+      run.status = "done";
+    } catch (error) {
+      if (chains.signal.aborted) return;
+      run.status = "failed";
+      run.error = error instanceof Error ? error.message : String(error);
+    }
+    saved();
+  }
   on("PATCH", "/api/projects/:id", ({ params, body }) => {
     const p = project(params.id!);
     const input = asObject(body);
@@ -521,7 +589,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     if (!found) throw new RequestError("找不到这个资产。");
     return found;
   };
-  on("POST", "/api/assets", ({ body }) => {
+  on("POST", "/api/assets", async ({ body }) => {
     const input = asObject(body);
     const kind = text(input.kind) as AssetKind;
     if (!(kind in ASSET_KIND_LABEL)) throw new RequestError("选一个资产类别。");
@@ -556,6 +624,18 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     // 可以带一张已经在本机的图（导入的文件、3D 导演台拍的参考帧）。只认媒体目录里的图片。
     const picture = typeof input.image === "string" && input.image ? input.image : null;
     if (picture && !readImageInfo(readFileSync(tasks.mediaFile(picture)))) throw new RequestError("带的那个文件不是图片。");
+    // 视频资产：带一个已经在本机的视频文件（比如 3D 导演台录的运镜）。
+    let clip: Asset["video"];
+    if (kind === "video") {
+      const url = text(input.video);
+      if (!url) throw new RequestError("视频资产要带一个视频文件。");
+      const file = tasks.mediaFile(url);
+      const info = readMediaInfo(readFileSync(file));
+      if (info?.kind !== "video") throw new RequestError("带的那个文件不是视频。");
+      // 浏览器录的 WebM 文件头里常常没有时长，ffprobe 也读不出；那就用页面上量的时长。
+      const said = typeof input.seconds === "number" && Number.isFinite(input.seconds) && input.seconds > 0 ? Math.min(3600, input.seconds) : null;
+      clip = { url: `/media/${basename(file)}`, seconds: info.seconds ?? (await timelines.probe(url).catch(() => null))?.seconds ?? said };
+    }
     const created: Asset = {
       id: randomUUID().slice(0, 8),
       code: store.nextAssetCode(),
@@ -566,6 +646,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
       tags: [],
       images: picture ? [picture] : [],
       rating: 0,
+      ...(clip ? { video: clip } : {}),
       ...(kind === "character" && Object.keys(readTraits(input.traits)).length ? { traits: readTraits(input.traits) } : {}),
       createdAt: new Date().toISOString(),
     };
@@ -576,9 +657,12 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
   on("PATCH", "/api/assets/:id", ({ params, body }) => {
     const a = asset(params.id!);
     const input = asObject(body);
+    // 视频资产带着视频文件，别的资产没有：两边不能互相改。先查，免得改了一半才报错。
+    if (typeof input.kind === "string" && input.kind !== a.kind && (a.video || input.kind === "video")) throw new RequestError("视频资产和别的资产不能互相改类别。");
+    const folder = typeof input.folder === "string" ? read(() => readFolder(input.folder as string)) : undefined;
     if (typeof input.name === "string" && input.name.trim()) a.name = input.name.trim();
     if (typeof input.description === "string") a.description = input.description.trim();
-    if (typeof input.kind === "string" && input.kind in ASSET_KIND_LABEL) a.kind = input.kind as AssetKind;
+    if (typeof input.kind === "string" && input.kind in ASSET_KIND_LABEL && input.kind !== a.kind) a.kind = input.kind as AssetKind;
     if (Array.isArray(input.tags)) a.tags = [...new Set(input.tags.filter((t): t is string => typeof t === "string").map((t) => t.trim()).filter(Boolean))].slice(0, 12);
     if (typeof input.rating === "number") a.rating = Math.min(5, Math.max(0, Math.round(input.rating)));
     if (typeof input.shared === "boolean") a.projectId = input.shared ? null : (a.projectId ?? project(text(input.projectId)).id);
@@ -586,7 +670,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     if (typeof input.image === "string") a.images = input.image ? [`/media/${basename(tasks.mediaFile(input.image))}`, ...a.images.filter((u) => u !== input.image)].slice(0, 12) : a.images;
     if (typeof input.sheet === "string") a.sheet = input.sheet ? `/media/${basename(tasks.mediaFile(input.sheet))}` : undefined;
     if (typeof input.voiceRef === "string") a.voiceRef = input.voiceRef || undefined;
-    if (typeof input.folder === "string") a.folder = input.folder.trim().replace(/[\\/]+/g, " ").slice(0, 30) || undefined;
+    if (typeof input.folder === "string") a.folder = folder;
     if (typeof input.starred === "boolean") a.starred = input.starred || undefined;
     if (input.traits !== undefined) a.traits = readTraits(input.traits);
     // 造型：加一套（名字加一张已经在本机的图），改一套的名字和说明，或者删一套。
@@ -677,6 +761,10 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
   on("PATCH", "/api/scripts/:id/shots/:shot", ({ params, body }) => story.patchShot(params.id!, params.shot!, asObject(body)));
   on("DELETE", "/api/scripts/:id/shots/:shot", ({ params }) => story.removeShot(params.id!, params.shot!));
   on("POST", "/api/scripts/:id/shots/:shot/keyframe", ({ params, body }) => story.keyframe(params.id!, params.shot!, typeof asObject(body).count === "number" ? (asObject(body).count as number) : 1));
+  on("POST", "/api/scripts/:id/lines", ({ params, body }) => {
+    const input = asObject(body);
+    return story.voiceLines(params.id!, Array.isArray(input.shotIds) ? input.shotIds.filter((s): s is string => typeof s === "string") : [], text(input.voice));
+  });
   on("POST", "/api/scripts/:id/shots/:shot/video", ({ params }) => story.video(params.id!, params.shot!));
   on("POST", "/api/scripts/:id/shots/:shot/review", ({ params }) => story.review(params.id!, params.shot!));
   on("POST", "/api/scripts/:id/keyframes", ({ params, body }) => {
@@ -787,8 +875,8 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
 
   // ---- 图片工具 ----
 
-  on("POST", "/api/image-tools", ({ body }) => {
-    const input = asObject(body);
+  /** 用一个图片工具处理一张图。图片工具页和流程里接的那一步都走这里。 */
+  function imageToolTask(input: Record<string, unknown>) {
     const tool = imageTool(text(input.tool));
     if (!tool) throw new RequestError("没有这个图片工具。");
     if (tool.how === "local") throw new RequestError(`“${tool.label}”在浏览器里直接完成，不需要调模型。`);
@@ -817,7 +905,8 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
       { prompt, ratio, count: typeof input.count === "number" ? input.count : 1, modelId: text(input.modelId) || "auto", rewrite: false, edit: { tool: tool.id, source, mask } },
       { projectId: text(input.projectId) || undefined, canvasId, nodeId: canvasId ? text(input.nodeId) || undefined : undefined },
     );
-  });
+  }
+  on("POST", "/api/image-tools", ({ body }) => imageToolTask(asObject(body)));
   on("POST", "/api/chats/:id/stop", ({ params }) => (chats.stop(params.id!), { ok: true }));
   on("DELETE", "/api/chats/:id", ({ params }) => (chats.remove(params.id!), { ok: true }));
 
@@ -919,7 +1008,14 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     // 不信请求头说的类型，看文件本身是什么。
     const info = readImageInfo(bytes);
     const media = info ? null : readMediaInfo(bytes);
-    if (!info && !media) return json(res, 400, { error: "这个文件认不出来。图片支持 PNG、JPEG、WebP；声音支持 MP3、WAV、M4A、OGG、FLAC；视频支持 MP4、MOV、WebM。" });
+    // 3D 模型（.glb）：给 3D 导演台用，最多 50MB。
+    if (!info && !media && readGlb(bytes)) {
+      if (bytes.length > 50_000_000) return json(res, 400, { error: "3D 模型太大了，最多 50MB。" });
+      const name = `up-${randomUUID()}.glb`;
+      writeFileSync(join(store.mediaDir, name), bytes);
+      return json(res, 200, { url: `/media/${name}`, kind: "model", width: null, height: null, seconds: null, bytes: bytes.length });
+    }
+    if (!info && !media) return json(res, 400, { error: "这个文件认不出来。图片支持 PNG、JPEG、WebP；声音支持 MP3、WAV、M4A、OGG、FLAC；视频支持 MP4、MOV、WebM；3D 模型支持 .glb。" });
     const name = `up-${randomUUID()}.${info ? (info.format === "jpeg" ? "jpg" : info.format) : media!.ext}`;
     writeFileSync(join(store.mediaDir, name), bytes);
     // 非 MP4 的时长文件头里读不出来，有 ffprobe 就让它读。
@@ -968,6 +1064,7 @@ const TYPES: Record<string, string> = {
   ".mp4": "video/mp4",
   ".mov": "video/quicktime",
   ".webm": "video/webm",
+  ".glb": "model/gltf-binary",
   ".mp3": "audio/mpeg",
   ".wav": "audio/wav",
   ".m4a": "audio/mp4",

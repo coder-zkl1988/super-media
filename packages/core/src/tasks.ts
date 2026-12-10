@@ -19,6 +19,8 @@ export interface ImageRequest {
   skillId?: string;
   /** 引用的资产。它们的设定会附在提示词后面。 */
   assetIds?: string[];
+  /** 引用的角色这次穿哪套造型：资产编号 → 造型编号。没写的用主图。 */
+  looks?: Record<string, string>;
   /** 有这一项就是改一张已有的图，而不是从头生成。 */
   edit?: ImageEdit;
   /** 视频任务的参数。prompt 是画面里发生什么，count 是候选数。 */

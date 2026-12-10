@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { ASSET_KIND_LABEL, estimateCost, gate, selectModel, type AssetKind, type ModelRecord, type Task } from "@super-media/core";
 import { call, useAction, useApp, type AppState } from "../api";
-import { Helper as Assist } from "../pickers";
+import { Helper as Assist, LookPicks } from "../pickers";
 import { Empty, ErrorNote, Media, Money, Num, Seg, StatusTag, Switch, taskAmount } from "../ui";
 
 const RATIOS = ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"];
@@ -41,10 +41,11 @@ function Composer({ state }: { state: AppState }) {
   const [skillId, setSkillId] = useState("");
   const [rewrite, setRewrite] = useState(true);
   const [assetIds, setAssetIds] = useState<string[]>([]);
+  const [looks, setLooks] = useState<Record<string, string>>({});
   const action = useAction();
   const navigate = useNavigate();
   const { project } = useApp();
-  const assets = state.assets.filter((a) => !a.deletedAt && a.description.trim() && (a.projectId === null || a.projectId === project?.id));
+  const assets = state.assets.filter((a) => !a.deletedAt && a.description.trim() && a.kind !== "video" && a.kind !== "voice" && (a.projectId === null || a.projectId === project?.id));
 
   const imageModels = state.models.filter((m) => m.category === "image" && m.enabled);
   const hasChat = state.models.some((m) => m.category === "chat" && m.enabled && m.verify.state !== "failed");
@@ -62,7 +63,7 @@ function Composer({ state }: { state: AppState }) {
 
   const submit = () =>
     action.run(async () => {
-      await call("POST", "/api/generate/image", { prompt, ratio, count, modelId, style, skillId, rewrite, projectId: project?.id, assetIds });
+      await call("POST", "/api/generate/image", { prompt, ratio, count, modelId, style, skillId, rewrite, projectId: project?.id, assetIds, looks });
       setPrompt("");
     });
 
@@ -116,7 +117,8 @@ function Composer({ state }: { state: AppState }) {
                   </span>
                 </label>
               ))}
-              <p className="meta">勾上的资产，它的设定会原样附在提示词后面，用来保持一致。</p>
+              <LookPicks assets={assets} chosen={assetIds} looks={looks} onChange={setLooks} />
+              <p className="meta">勾上的资产，它的设定会原样附在提示词后面，用来保持一致。角色有几套造型的，可以选这次穿哪套：发给模型的是那套造型的图，并说明穿的是什么。</p>
             </div>
           </details>
         )}

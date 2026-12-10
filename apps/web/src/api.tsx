@@ -46,7 +46,7 @@ export interface AppState {
 
 export interface Uploaded {
   url: string;
-  kind?: "image" | "video" | "audio";
+  kind?: "image" | "video" | "audio" | "model";
   width: number;
   height: number;
   seconds?: number | null;
