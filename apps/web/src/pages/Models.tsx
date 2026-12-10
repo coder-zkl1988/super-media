@@ -297,7 +297,7 @@ function Preferences({ settings }: { settings: Settings }) {
       <h2>自动选模型时看重什么</h2>
       {(["image", "chat"] as const).map((key) => (
         <div key={key} className="row between">
-          <span style={{ fontWeight: 600 }}>{CATEGORY_LABEL[key]}</span>
+          <span style={{ fontWeight: 500 }}>{CATEGORY_LABEL[key]}</span>
           <Seg small label={`${CATEGORY_LABEL[key]}偏好`} value={settings.preference[key]} options={options} onChange={(value) => void put({ preference: { ...settings.preference, [key]: value } })} />
         </div>
       ))}
@@ -306,7 +306,7 @@ function Preferences({ settings }: { settings: Settings }) {
       <LimitRow id="single" label="单次超过这个数先问我" value={settings.singleLimit} onSave={(singleLimit) => void put({ singleLimit })} />
       <LimitRow id="month" label="每月预算" value={settings.monthlyBudget} onSave={(monthlyBudget) => void put({ monthlyBudget })} />
       <div className="row between">
-        <span id="rw" style={{ fontWeight: 600 }}>生成前先把提示词写细</span>
+        <span id="rw" style={{ fontWeight: 500 }}>生成前先把提示词写细</span>
         <Switch on={settings.rewritePrompts} onChange={(rewritePrompts) => void put({ rewritePrompts })} labelledBy="rw" />
       </div>
       <p className="meta">上限只对填了单价的模型起作用。留空表示不限。</p>
@@ -326,7 +326,7 @@ function LimitRow({ id, label, value, onSave }: { id: string; label: string; val
   };
   return (
     <div className="row between">
-      <label htmlFor={id} style={{ fontWeight: 600 }}>
+      <label htmlFor={id} style={{ fontWeight: 500 }}>
         {label}
       </label>
       <span className="row" style={{ gap: 4 }}>
