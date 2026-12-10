@@ -321,6 +321,7 @@ export class StoryManager {
     if (typeof input.seconds === "number" && Number.isFinite(input.seconds)) shot.seconds = Math.min(120, Math.max(1, Math.round(input.seconds)));
     if (Array.isArray(input.acceptance)) shot.acceptance = input.acceptance.filter((a): a is string => typeof a === "string").map((a) => a.trim().slice(0, 200)).filter(Boolean).slice(0, 8);
     if (Array.isArray(input.objectIds)) shot.objectIds = input.objectIds.filter((o): o is string => typeof o === "string" && script.objects.some((x) => x.id === o));
+    this.syncCards(script, shot);
     if (input.move === "up" || input.move === "down") {
       const i = script.shots.indexOf(shot);
       const j = input.move === "up" ? i - 1 : i + 1;
@@ -521,6 +522,23 @@ export class StoryManager {
     });
     ops.push({ type: "group", ids: grouped, title: `分镜 · ${script.title}`, storyboard: true });
     return this.canvases.apply(canvasId, ops);
+  }
+
+  /**
+   * 镜头表里改了一个镜头，画布上从它带过去的镜头卡跟着改：画面、景别、运镜、台词、时长。
+   * 镜头表为准：卡上之前改过、还没写回镜头表的地方，会被这边的内容盖掉。
+   */
+  private syncCards(script: Script, shot: Shot): void {
+    for (const doc of this.store.data.canvases.filter((c) => c.projectId === script.projectId)) {
+      const patches = doc.nodes
+        .filter((n) => n.type === "shot" && n.scriptId === script.id && n.shotId === shot.id)
+        .flatMap((n) => {
+          const want = { text: shot.description, shotSize: shot.size, camera: shot.camera, line: shot.line, seconds: shot.seconds };
+          const changed = Object.fromEntries(Object.entries(want).filter(([k, v]) => (n as unknown as Record<string, unknown>)[k] !== v));
+          return Object.keys(changed).length ? [{ type: "update_node", id: n.id, ...changed }] : [];
+        });
+      if (patches.length) this.canvases.apply(doc.id, patches);
+    }
   }
 
   /**

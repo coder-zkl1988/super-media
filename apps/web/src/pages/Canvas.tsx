@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { Link } from "react-router";
-import { CAMERA_MOVES, CANVAS_BACKGROUNDS, NODE_TYPE_LABEL, SHOT_SIZES, composeNode, copyNodes, parentsOf, type CanvasClip, storyboardMembers, linkProblem, type CanvasDoc, type CanvasNode, type CanvasNodeType, type ChatSession, type Task } from "@super-media/core";
+import { CAMERA_MOVES, CANVAS_BACKGROUNDS, NODE_TYPE_LABEL, SHOT_SIZES, composeNode, insertMention, mentionAt, mentionChoices, copyNodes, parentsOf, type CanvasClip, storyboardMembers, linkProblem, type CanvasDoc, type CanvasNode, type CanvasNodeType, type ChatSession, type Task } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState } from "../api";
+import { Helper } from "../pickers";
 import { ErrorNote, Icon, Media, Num, Seg, StatusTag, Sticker } from "../ui";
 import { voicesOf } from "./Audio";
 import { Thread } from "./Lab";
@@ -743,9 +744,10 @@ function Inspector({ node, doc, state, ops }: { node: CanvasNode; doc: CanvasDoc
         <>
           <div className="field">
             <label htmlFor="n-prompt2">{node.type === "video" ? "画面里发生什么" : "风格、乐器、情绪"}</label>
-            <textarea id="n-prompt2" className="input" style={{ height: 96, padding: "8px 12px" }} value={prompt} onChange={(e) => setPrompt(e.target.value)} onBlur={() => prompt !== (node.prompt ?? "") && patch({ prompt })} />
+            <MentionField id="n-prompt2" doc={doc} node={node} value={prompt} onChange={setPrompt} onSave={(v) => v !== (node.prompt ?? "") && patch({ prompt: v })} />
           </div>
-          <Mentions parents={parents} prompt={prompt} onInsert={(next) => (setPrompt(next), patch({ prompt: next }))} />
+          <Helper text={prompt} purpose={node.type === "video" ? "video" : "text"} onUse={(next) => (setPrompt(next), patch({ prompt: next }))} />
+          <Mentions doc={doc} node={node} prompt={prompt} onInsert={(next) => (setPrompt(next), patch({ prompt: next }))} />
           <div className="row">
             {node.type === "video" && (
               <label className="pill">
@@ -816,6 +818,7 @@ function Inspector({ node, doc, state, ops }: { node: CanvasNode; doc: CanvasDoc
               </select>
             </label>
           </div>
+          <Helper text={node.text ?? ""} purpose="image" onUse={(next) => patch({ text: next })} />
           <LineField node={node} patch={patch} />
           <p className="meta">连到图片节点：按“景别 + 画面”出图。连到视频节点：按画面出视频，运镜和时长用这张卡的。连到配音节点：念台词。连到这张卡上的参考图、文本和模型卡，下游的节点都用得上。{node.shotId ? "这张卡是从镜头表带过来的，左边可以把结果写回去。" : ""}</p>
         </>
@@ -827,9 +830,10 @@ function Inspector({ node, doc, state, ops }: { node: CanvasNode; doc: CanvasDoc
         <>
           <div className="field">
             <label htmlFor="n-prompt">提示词</label>
-            <textarea id="n-prompt" className="input" style={{ height: 96, padding: "8px 12px" }} value={prompt} onChange={(e) => setPrompt(e.target.value)} onBlur={() => prompt !== (node.prompt ?? "") && patch({ prompt })} />
+            <MentionField id="n-prompt" doc={doc} node={node} value={prompt} onChange={setPrompt} onSave={(v) => v !== (node.prompt ?? "") && patch({ prompt: v })} />
           </div>
-          <Mentions parents={parents} prompt={prompt} onInsert={(next) => (setPrompt(next), patch({ prompt: next }))} />
+          <Helper text={prompt} purpose="image" onUse={(next) => (setPrompt(next), patch({ prompt: next }))} />
+          <Mentions doc={doc} node={node} prompt={prompt} onInsert={(next) => (setPrompt(next), patch({ prompt: next }))} />
           <div className="row">
             <label className="pill">
               比例
@@ -972,6 +976,7 @@ function SpeechFields({ node, state, patch }: { node: CanvasNode; state: AppStat
         <label htmlFor="n-say">要念的稿子</label>
         <textarea id="n-say" className="input" style={{ height: 96, padding: "8px 12px" }} value={text} onChange={(e) => setText(e.target.value)} onBlur={() => text !== (node.text ?? "") && patch({ text })} />
       </div>
+      <Helper text={text} purpose="speech" onUse={(next) => (setText(next), patch({ text: next }))} />
       <label className="pill" style={{ alignSelf: "flex-start" }}>
         音色
         <select value={node.voice ?? ""} onChange={(e) => patch({ voice: e.target.value })}>
@@ -1023,14 +1028,14 @@ function Assistant({ doc, state, selected }: { doc: CanvasDoc; state: AppState; 
 }
 
 /** 提示词下面的一排小按钮：点一下把“@上游节点的标题”加到提示词末尾。 */
-function Mentions({ parents, prompt, onInsert }: { parents: CanvasNode[]; prompt: string; onInsert: (next: string) => void }) {
-  const usable = parents.filter((p) => (p.type === "text" && p.text?.trim()) || p.type === "image");
+function Mentions({ doc, node, prompt, onInsert }: { doc: CanvasDoc; node: CanvasNode; prompt: string; onInsert: (next: string) => void }) {
+  const usable = mentionChoices(doc, node.id);
   if (!usable.length) return null;
   return (
     <div className="row" style={{ gap: 4 }}>
-      <span className="meta">点名用上游：</span>
+      <span className="meta">点名用上游（也可以在上面直接打 @）：</span>
       {usable.map((p) => (
-        <button key={p.id} type="button" className={`pill${prompt.includes(`@${p.title}`) ? " on" : ""}`} title={p.type === "text" ? "在提示词里写 @标题，那段文字就在那个位置展开，不再接到最后" : "在提示词里写 @标题，会换成“图 几”，可以说清楚哪张图干什么"} disabled={prompt.includes(`@${p.title}`)} onClick={() => onInsert(`${prompt}${prompt && !prompt.endsWith(" ") ? " " : ""}@${p.title} `)}>
+        <button key={p.id} type="button" className={`pill${prompt.includes(`@${p.title}`) ? " on" : ""}`} title={p.type === "image" ? "在提示词里写 @标题，会换成“图 几”，可以说“把图 1 的人放进图 2 的场景”" : "在提示词里写 @标题，那段文字就在那个位置展开，不再接到最后"} onClick={() => onInsert(prompt.includes(`@${p.title}`) ? prompt : `${prompt}${prompt && !prompt.endsWith(" ") ? " " : ""}@${p.title}`)}>
           @{p.title}
         </button>
       ))}
@@ -1038,28 +1043,131 @@ function Mentions({ parents, prompt, onInsert }: { parents: CanvasNode[]; prompt
   );
 }
 
-/** 小地图：整张画布缩在一个角上，方框是现在看到的范围。点哪里就把那里挪到画面中间。 */
+/**
+ * 写提示词的框：打 @ 的时候在下面列出能点名的上游，上下键挑、回车或 Tab 选、Esc 关。离开输入框时保存。
+ */
+function MentionField({ id, doc, node, value, onChange, onSave }: { id: string; doc: CanvasDoc; node: CanvasNode; value: string; onChange: (v: string) => void; onSave: (v: string) => void }) {
+  const ref = useRef<HTMLTextAreaElement>(null);
+  const [open, setOpen] = useState<{ start: number; query: string } | null>(null);
+  const [pick, setPick] = useState(0);
+  const choices = open ? mentionChoices(doc, node.id, open.query).slice(0, 8) : [];
+  const look = (el: HTMLTextAreaElement) => {
+    const m = mentionAt(el.value, el.selectionStart);
+    setOpen(m);
+    setPick(0);
+  };
+  const choose = (title: string) => {
+    const el = ref.current;
+    if (!el || !open) return;
+    const next = insertMention(el.value, open.start, el.selectionStart, title);
+    onChange(next.text);
+    setOpen(null);
+    requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(next.caret, next.caret);
+    });
+  };
+  return (
+    <div style={{ position: "relative" }}>
+      <textarea
+        ref={ref}
+        id={id}
+        className="input"
+        style={{ height: 96, padding: "8px 12px" }}
+        value={value}
+        aria-autocomplete="list"
+        aria-expanded={choices.length > 0}
+        aria-controls={`${id}-mentions`}
+        onChange={(e) => (onChange(e.target.value), look(e.target))}
+        onKeyUp={(e) => !["ArrowUp", "ArrowDown", "Enter", "Tab", "Escape"].includes(e.key) && look(e.currentTarget)}
+        onClick={(e) => look(e.currentTarget)}
+        onKeyDown={(e) => {
+          if (!choices.length) return;
+          if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            setPick((p) => (p + (e.key === "ArrowDown" ? 1 : choices.length - 1)) % choices.length);
+          } else if (e.key === "Enter" || e.key === "Tab") {
+            e.preventDefault();
+            choose(choices[Math.min(pick, choices.length - 1)]!.title);
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            setOpen(null);
+          }
+        }}
+        onBlur={(e) => {
+          // 点列表里的一项时输入框会先失焦，晚一点再关，让点击先生效。
+          const v = e.target.value;
+          setTimeout(() => setOpen(null), 150);
+          onSave(v);
+        }}
+      />
+      {choices.length > 0 && (
+        <ul id={`${id}-mentions`} role="listbox" className="mention-list" aria-label="能点名的上游">
+          {choices.map((c, i) => (
+            <li key={c.id} role="option" aria-selected={i === pick} className={i === pick ? "on" : ""} onMouseDown={(e) => (e.preventDefault(), choose(c.title))}>
+              <span className="tag">{NODE_TYPE_LABEL[c.type]}</span> {c.title}
+            </li>
+          ))}
+        </ul>
+      )}
+      {open && choices.length === 0 && <span className="meta">没有叫“{open.query}”的上游。能点名的是连到这个节点（或者它的镜头卡）上的文本、镜头卡和图片。</span>}
+    </div>
+  );
+}
+
+/**
+ * 小地图：整张画布缩在一个角上，方框是现在看到的范围。点哪里就把那里挪到画面中间；按住方框拖，看到的范围跟着走。
+ * 拖的时候小地图的比例先定住不变，不然方框一动，小地图跟着重新算范围，会抖。
+ */
 function Minimap({ nodes, view, stage, selected, onJump, onHide }: { nodes: CanvasNode[]; view: View; stage: HTMLDivElement | null; selected: string[]; onJump: (x: number, y: number) => void; onHide: () => void }) {
   const W = 168;
   const H = 112;
   const box = stage?.getBoundingClientRect();
   const seen = box ? { x: -view.x / view.k, y: -view.y / view.k, w: box.width / view.k, h: box.height / view.k } : null;
-  const left = Math.min(...nodes.map((n) => n.x), seen?.x ?? Infinity);
-  const top = Math.min(...nodes.map((n) => n.y), seen?.y ?? Infinity);
-  const right = Math.max(...nodes.map((n) => n.x + n.w), seen ? seen.x + seen.w : -Infinity);
-  const bottom = Math.max(...nodes.map((n) => n.y + n.h), seen ? seen.y + seen.h : -Infinity);
-  const k = Math.min(W / Math.max(1, right - left), H / Math.max(1, bottom - top));
-  const jump = (e: ReactPointerEvent<SVGSVGElement>) => {
-    e.stopPropagation();
-    if (!box) return;
-    const at = e.currentTarget.getBoundingClientRect();
-    const wx = left + (e.clientX - at.left) / k;
-    const wy = top + (e.clientY - at.top) / k;
-    onJump(box.width / 2 - wx * view.k, box.height / 2 - wy * view.k);
-  };
+  const drag = useRef<{ left: number; top: number; k: number; dx: number; dy: number } | null>(null);
+  const live = (() => {
+    const left = Math.min(...nodes.map((n) => n.x), seen?.x ?? Infinity);
+    const top = Math.min(...nodes.map((n) => n.y), seen?.y ?? Infinity);
+    const right = Math.max(...nodes.map((n) => n.x + n.w), seen ? seen.x + seen.w : -Infinity);
+    const bottom = Math.max(...nodes.map((n) => n.y + n.h), seen ? seen.y + seen.h : -Infinity);
+    return { left, top, k: Math.min(W / Math.max(1, right - left), H / Math.max(1, bottom - top)) };
+  })();
+  const { left, top, k } = drag.current ?? live;
+  // 小地图上的一点对应画布上的哪里；把画布上的 (wx, wy) 挪到画面中间。
+  const world = (e: { clientX: number; clientY: number }, at: DOMRect, m: { left: number; top: number; k: number }) => ({ x: m.left + (e.clientX - at.left) / m.k, y: m.top + (e.clientY - at.top) / m.k });
+  const centre = (wx: number, wy: number) => box && onJump(box.width / 2 - wx * view.k, box.height / 2 - wy * view.k);
   return (
     <div className="minimap" onPointerDown={(e) => e.stopPropagation()}>
-      <svg width={W} height={H} role="img" aria-label="小地图，点一下跳到那里" onPointerDown={jump}>
+      <svg
+        width={W}
+        height={H}
+        role="img"
+        aria-label="小地图，点一下跳到那里，拖方框挪动看到的范围"
+        style={{ cursor: drag.current ? "grabbing" : "pointer", touchAction: "none" }}
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          if (!box || !seen) return;
+          const at = e.currentTarget.getBoundingClientRect();
+          const p = world(e, at, live);
+          const inside = p.x >= seen.x && p.x <= seen.x + seen.w && p.y >= seen.y && p.y <= seen.y + seen.h;
+          const middle = { x: seen.x + seen.w / 2, y: seen.y + seen.h / 2 };
+          // 按在方框里：记住按的地方离方框中心多远，拖的时候保持这个距离；按在外面：先跳过去，再接着拖。
+          drag.current = { ...live, dx: inside ? middle.x - p.x : 0, dy: inside ? middle.y - p.y : 0 };
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // 拿不到也能拖，只是拖出小地图以后就不跟了。
+          }
+          if (!inside) centre(p.x, p.y);
+        }}
+        onPointerMove={(e) => {
+          if (!drag.current) return;
+          const p = world(e, e.currentTarget.getBoundingClientRect(), drag.current);
+          centre(p.x + drag.current.dx, p.y + drag.current.dy);
+        }}
+        onPointerUp={() => (drag.current = null)}
+        onPointerCancel={() => (drag.current = null)}
+      >
         {nodes.map((n) => (
           <rect key={n.id} x={(n.x - left) * k} y={(n.y - top) * k} width={Math.max(2, n.w * k)} height={Math.max(2, n.h * k)} className={n.type === "group" ? "group" : selected.includes(n.id) ? "on" : ""} rx={1} />
         ))}

@@ -513,3 +513,6 @@ textarea.input.raw-edit { height: 180px; padding: 8px 10px; font-family: ui-mono
 .minimap-show { position: absolute; right: 10px; bottom: 10px; z-index: 4; }
 .joint-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 4px 16px; margin-top: 8px; }
 .joint-grid .slider { grid-template-columns: 64px 1fr 44px; }
+.mention-list { position: absolute; left: 8px; right: 8px; top: calc(100% - 4px); z-index: 6; margin: 0; padding: 4px; list-style: none; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--card); box-shadow: var(--shadow-md, 0 6px 20px rgba(0,0,0,0.12)); max-height: 220px; overflow: auto; }
+.mention-list li { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: var(--radius-sm); font-size: 13px; cursor: pointer; }
+.mention-list li.on, .mention-list li:hover { background: var(--muted); }
