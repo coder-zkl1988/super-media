@@ -29,6 +29,8 @@ export interface AppState {
   stock: Record<StockProvider, { hint: string }>;
   dubbing: Array<{ timelineId: string; done: number; total: number; running: boolean; notes: string[]; error?: string }>;
   timelineUndo: string[];
+  /** 轻量副本：原片的地址对应一份小的。 */
+  proxies: Array<{ src: string; status: "running" | "ready" | "failed"; url?: string; error?: string }>;
   /** 这台电脑上有没有 ffmpeg。没有就不能导出。 */
   ffmpeg: { available: boolean; version?: string };
   /** 正在整组执行的分镜组，形如 "画布编号:分组编号"。 */

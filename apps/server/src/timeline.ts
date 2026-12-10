@@ -2,11 +2,13 @@ import type { Readable } from "node:stream";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   TimelineError,
   applyTimelineOps,
   emptyTimeline,
+  findBeats,
   normalizeTimelineOps,
   readImageInfo,
   readMediaInfo,
@@ -30,7 +32,7 @@ import {
   type TimelineOp,
   type TimelineVersion,
 } from "@super-media/core";
-import type { Store } from "./store";
+import type { Proxy, Store } from "./store";
 import { RequestError, type TaskManager } from "./tasks";
 
 const id = () => randomUUID().slice(0, 8);
@@ -599,6 +601,128 @@ export class TimelineManager {
   }
 
   /** 新片段默认接在哪：这条轨的末尾。给界面和助手用。 */
+  /**
+   * 找节拍：把这个片段的素材转成一串单声道的采样，交给 findBeats 算，结果记在时间线上。
+   * 把握太低（没有明显的节奏）就不记，直接告诉用户。
+   */
+  async detectBeats(timelineId: string, clipId: string): Promise<Timeline> {
+    const timeline = this.find(timelineId);
+    const clip = timeline.clips.find((c) => c.id === clipId);
+    if (!clip || !clip.sourceDuration || (clip.kind !== "audio" && !clip.hasAudio)) throw new RequestError("要选一个有声音的片段。");
+    if (!this.ffmpeg.available) throw new RequestError("这台电脑上没有找到 ffmpeg，没法分析声音。装好 ffmpeg 后重启本程序。");
+    const raw = join(tmpdir(), `sm-beats-${id()}.raw`);
+    const rate = 8000;
+    try {
+      // 最多分析前 5 分钟，足够定出速度。
+      await this.run(["-hide_banner", "-loglevel", "error", "-y", "-t", "300", "-i", this.tasks.mediaFile(clip.src), "-vn", "-ac", "1", "-ar", String(rate), "-f", "s16le", raw]);
+      if (!existsSync(raw)) throw new RequestError("读不出这个文件里的声音。");
+      const bytes = readFileSync(raw);
+      const found = findBeats(new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2)), rate);
+      if (!found || found.confidence < 0.15) throw new RequestError("这段声音里没找到明显的节拍。鼓点清楚的音乐才找得准；说话声、氛围音乐找不出来。");
+      return this.apply(timelineId, [{ type: "set_beats", clipId, bpm: found.bpm, first: found.first }]);
+    } finally {
+      rmSync(raw, { force: true });
+    }
+  }
+
+  /**
+   * 轻量副本：给这条时间线里的视频各转一份 360 高的小文件，后台一个一个做。
+   * 预览用小的，拖动和播放不卡；导出永远用原片。动效片段（带透明通道）不做。
+   */
+  makeProxies(timelineId: string): Proxy[] {
+    const timeline = this.find(timelineId);
+    if (!this.ffmpeg.available) throw new RequestError("这台电脑上没有找到 ffmpeg，做不了轻量副本。装好 ffmpeg 后重启本程序。");
+    const wanted = [...new Set(timeline.clips.filter((c) => c.kind === "video" && !c.motion).map((c) => c.src))].filter((src) => !this.store.data.proxies.some((p) => p.src === src && p.status !== "failed"));
+    for (const src of wanted) {
+      this.store.data.proxies = this.store.data.proxies.filter((p) => p.src !== src);
+      this.store.data.proxies.push({ src, status: "running" });
+    }
+    if (wanted.length) {
+      this.changed();
+      this.proxyQueue = this.proxyQueue.then(async () => {
+        for (const src of wanted) await this.makeProxy(src);
+      });
+    }
+    return this.store.data.proxies;
+  }
+  /** 等后台的副本都做完。测试里用。 */
+  proxiesDone(): Promise<void> {
+    return this.proxyQueue;
+  }
+  private proxyQueue: Promise<void> = Promise.resolve();
+
+  private async makeProxy(src: string): Promise<void> {
+    const record = this.store.data.proxies.find((p) => p.src === src);
+    if (!record) return;
+    const name = `proxy-${id()}.mp4`;
+    const output = join(this.store.mediaDir, name);
+    try {
+      // 关键帧放密一点（每半秒一个），拖动时跳得快。
+      await this.run(["-hide_banner", "-loglevel", "error", "-y", "-i", this.tasks.mediaFile(src), "-vf", "scale=-2:360", "-c:v", "libx264", "-preset", "veryfast", "-crf", "30", "-g", "12", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", output]);
+      if (!existsSync(output)) throw new Error("ffmpeg 没有写出文件。");
+      record.status = "ready";
+      record.url = `/media/${name}`;
+    } catch (error) {
+      record.status = "failed";
+      record.error = error instanceof Error ? error.message : String(error);
+      rmSync(output, { force: true });
+    }
+    this.changed();
+  }
+
+  removeProxies(): void {
+    for (const p of this.store.data.proxies) if (p.url) rmSync(join(this.store.mediaDir, p.url.slice(7)), { force: true });
+    this.store.data.proxies = [];
+    this.changed();
+  }
+
+  /**
+   * 嵌套：把另一条时间线渲染成一个文件，当成一个视频片段放进这条时间线。
+   * 放进来的是那一刻的样子；那边之后再改，这边不会自己变，要点“更新”重新渲染。
+   */
+  async nest(timelineId: string, childId: string, input: { trackId?: string; start?: number } = {}): Promise<Timeline> {
+    if (timelineId === childId) throw new RequestError("不能把一条时间线嵌套进它自己。");
+    this.find(timelineId);
+    const rendered = await this.renderNest(childId);
+    return this.apply(timelineId, [{ type: "add_clip", kind: "video", src: rendered.url, name: `嵌套：${rendered.title}`, trackId: input.trackId, start: input.start, sourceDuration: rendered.seconds, hasAudio: true, nest: { timelineId: childId, revision: rendered.revision } }]);
+  }
+
+  /** 那条时间线改过以后，重新渲染一遍，换掉这个片段的内容。片段在这边的位置不动；新的比原来短的话，片段跟着缩短。 */
+  async refreshNest(timelineId: string, clipId: string): Promise<Timeline> {
+    const timeline = this.find(timelineId);
+    const clip = timeline.clips.find((c) => c.id === clipId);
+    if (!clip?.nest) throw new RequestError("这个片段不是嵌套进来的。");
+    if (clip.ramp) throw new RequestError("这个片段做了变速曲线，先把曲线去掉再更新。");
+    if (timeline.tracks.find((t) => t.id === clip.trackId)?.locked) throw new RequestError("这个片段所在的轨锁住了。");
+    const rendered = await this.renderNest(clip.nest.timelineId);
+    const past = this.history.get(timelineId) ?? [];
+    past.push({ tracks: timeline.tracks, clips: timeline.clips, range: timeline.range ?? null, markers: timeline.markers ?? [], buses: timeline.buses ?? [] });
+    this.history.set(timelineId, past.slice(-UNDO_DEPTH));
+    const speed = clip.speed && clip.speed > 0 ? clip.speed : 1;
+    const offset = Math.min(clip.offset, Math.max(0, rendered.seconds - 0.1));
+    timeline.clips = timeline.clips.map((c) => (c.id === clipId ? { ...c, src: rendered.url, sourceDuration: rendered.seconds, offset, duration: Math.round(Math.min(c.duration, (rendered.seconds - offset) / speed) * 1000) / 1000, nest: { timelineId: clip.nest!.timelineId, revision: rendered.revision } } : c));
+    timeline.revision += 1;
+    timeline.updatedAt = new Date().toISOString();
+    this.changed();
+    return timeline;
+  }
+
+  private async renderNest(childId: string): Promise<{ url: string; seconds: number; revision: number; title: string }> {
+    const child = structuredClone(this.ready(childId));
+    const size = renderSize(child, Math.min(1080, Math.min(child.width, child.height)));
+    this.check(child, size);
+    const name = `nest-${id()}.mp4`;
+    const output = join(this.store.mediaDir, name);
+    const plan = renderPlan(child, (src) => this.tasks.mediaFile(src), output, { ...size, fps: child.fps, crf: 16 });
+    await this.run(plan.args);
+    const probe = existsSync(output) ? await this.ffprobe(output) : null;
+    if (!probe?.seconds) {
+      rmSync(output, { force: true });
+      throw new RequestError(`“${child.title}”渲染不出来，嵌套不了。先去那条时间线试着导出一次，看它报什么错。`);
+    }
+    return { url: `/media/${name}`, seconds: probe.seconds, revision: child.revision, title: child.title };
+  }
+
   endOf(timelineId: string, trackId: string): number {
     return trackEnd(this.find(timelineId), trackId);
   }

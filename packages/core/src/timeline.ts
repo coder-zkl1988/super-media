@@ -156,6 +156,8 @@ export interface Clip {
   text?: { content: string; size: number; color: string; position: "top" | "middle" | "bottom" };
   /** 动效片段：这段视频是哪个动效块、用什么参数渲染出来的。 */
   motion?: MotionSpec;
+  /** 嵌套：这段视频是把另一条时间线渲染出来得到的。revision 是渲染时那条时间线的修订号，对不上就说明那边改过了。 */
+  nest?: { timelineId: string; revision: number };
 }
 
 export interface TimelineVersion {
@@ -206,6 +208,8 @@ export interface Timeline {
   range?: { in: number; out: number } | null;
   markers?: Marker[];
   buses?: Bus[];
+  /** 节拍：从哪个声音片段找出来的、每分钟多少拍、第一拍在素材的第几秒。时间线上的位置是现算的，片段挪了节拍跟着挪。 */
+  beats?: { clipId: string; bpm: number; first: number } | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -226,6 +230,7 @@ export type TimelineOp =
   | { type: "roll_edit"; id: string; to: number }
   | { type: "slide_clip"; id: string; start: number }
   | { type: "set_range"; range: { in: number; out: number } | null }
+  | { type: "set_beats"; beats: NonNullable<Timeline["beats"]> | null }
   | { type: "remove_range"; from: number; to: number; ripple: boolean; trackIds?: string[]; newIds: string[] }
   | { type: "add_marker"; marker: Marker }
   | { type: "update_marker"; id: string; t?: number; label?: string }
@@ -496,6 +501,7 @@ export function normalizeTimelineOps(timeline: Timeline, input: unknown, makeId:
             chroma: kind === "video" || kind === "image" ? readChroma(c.chroma) : undefined,
             text: kind === "text" ? (readText(c.text) ?? fail("文字片段要有 text.content。")) : undefined,
             motion: kind === "video" ? readMotion(c.motion) : undefined,
+            nest: kind === "video" && typeof (c.nest as { timelineId?: unknown } | undefined)?.timelineId === "string" ? { timelineId: String((c.nest as { timelineId: string }).timelineId).slice(0, 80), revision: finite((c.nest as { revision?: unknown }).revision) ? Math.round((c.nest as { revision: number }).revision) : 0 } : undefined,
           },
         };
       }
@@ -536,6 +542,12 @@ export function normalizeTimelineOps(timeline: Timeline, input: unknown, makeId:
         const b = round(Math.max(r.in as number, r.out as number));
         if (b - a < MIN) fail(`入点和出点至少隔 ${MIN} 秒。`);
         return { type: "set_range", range: { in: a, out: b } };
+      }
+      case "set_beats": {
+        const b = (op.beats === null ? null : ((op.beats as Record<string, unknown> | undefined) ?? op)) as Record<string, unknown> | null;
+        if (b === null) return { type: "set_beats", beats: null };
+        if (typeof b.clipId !== "string" || !finite(b.bpm) || b.bpm < 30 || b.bpm > 300) fail("要写 clipId 和 bpm（30 到 300），或者写 beats: null 去掉节拍。");
+        return { type: "set_beats", beats: { clipId: (b.clipId as string).slice(0, 80), bpm: Math.round((b.bpm as number) * 10) / 10, first: finite(b.first) ? Math.max(0, round(b.first)) : 0 } };
       }
       case "remove_range": {
         const from = finite(op.from) ? op.from : (timeline.range?.in ?? fail("要写 from 和 to，或者先设好入点和出点。"));
@@ -586,6 +598,7 @@ export function applyTimelineOps(timeline: Timeline, ops: TimelineOp[], now: str
   let range = timeline.range ?? null;
   let markers = timeline.markers ?? [];
   let buses = timeline.buses ?? [];
+  let beats = timeline.beats ?? null;
   /** 同一条轨上紧挨着的前一个和后一个片段（中间没有空隙才算）。 */
   const neighbours = (clip: Clip) => {
     const mine = clips.filter((c) => c.trackId === clip.trackId && c.id !== clip.id);
@@ -758,6 +771,10 @@ export function applyTimelineOps(timeline: Timeline, ops: TimelineOp[], now: str
       case "set_range":
         range = op.range;
         break;
+      case "set_beats":
+        if (op.beats && !clips.some((c) => c.id === op.beats!.clipId && c.sourceDuration)) fail("节拍要挂在一个有素材的片段上，没找到这个片段。");
+        beats = op.beats;
+        break;
       case "remove_range": {
         const ids = [...op.newIds];
         const span = op.to - op.from;
@@ -885,7 +902,9 @@ export function applyTimelineOps(timeline: Timeline, ops: TimelineOp[], now: str
   }
   if (new Set(tracks.map((t) => t.id)).size !== tracks.length) fail("有重复的轨道编号。");
 
-  return { ...timeline, ...master, tracks, clips, range, markers, buses, revision: timeline.revision + 1, updatedAt: now };
+  // 节拍挂着的片段被删了，节拍也就没有了。
+  if (beats && !clips.some((c) => c.id === beats!.clipId)) beats = null;
+  return { ...timeline, ...master, tracks, clips, range, markers, buses, beats, revision: timeline.revision + 1, updatedAt: now };
 }
 
 /** 片段被裁掉一截后，关键帧的时间跟着平移，落在外面的收到边上。 */
@@ -897,6 +916,23 @@ function clipKeys(keys: Clip["keys"], shift: number, duration: number): Clip["ke
     const moved = list.map((k) => ({ t: round(clamp(k.t - shift, 0, duration)), v: k.v }));
     // 收到同一个时间点上的只留最后一个。
     out[prop] = moved.filter((k, i) => i === moved.length - 1 || Math.abs(moved[i + 1]!.t - k.t) > 1e-3);
+  }
+  return out;
+}
+
+/** 节拍落在时间线上的哪些时刻。只算那个片段占着的这一段；片段挪了、剪了、变速了，这里跟着变。最多 2000 个。 */
+export function beatTimes(timeline: Pick<Timeline, "clips" | "beats">): number[] {
+  const beats = timeline.beats;
+  const clip = beats && timeline.clips.find((c) => c.id === beats.clipId);
+  if (!beats || !clip) return [];
+  const step = 60 / beats.bpm;
+  const from = clip.offset;
+  const to = clip.offset + sourceUsed(clip);
+  const out: number[] = [];
+  for (let k = Math.ceil((from - beats.first) / step - 1e-6); out.length < 2000; k += 1) {
+    const at = beats.first + k * step;
+    if (at > to + 1e-6) break;
+    if (at >= from - 1e-6) out.push(round(clip.start + localAt(clip, at - from)));
   }
   return out;
 }
@@ -931,6 +967,7 @@ export function describeTimeline(t: Timeline): string {
       lines.push(`  - ${c.id} | ${c.kind} | 「${clip(c.name, 30)}」 | ${c.start} 到 ${round(c.start + c.duration)} 秒${extra.length ? ` | ${extra.join("，")}` : ""}`);
     }
   }
+  if (t.beats) lines.push(`节拍：每分钟 ${t.beats.bpm} 拍（从片段 ${t.beats.clipId} 找出来的），时间线上前几拍在 ${beatTimes(t).slice(0, 8).join("、")} 秒。把剪辑点对在拍子上会更有节奏。`);
   if (t.range) lines.push(`入点 ${t.range.in} 秒，出点 ${t.range.out} 秒。`);
   if (t.markers?.length) lines.push(`标记：${t.markers.map((m) => `${m.id} 在 ${m.t} 秒「${clip(m.label, 20)}」`).join("；")}`);
   return lines.join("\n");
@@ -968,6 +1005,8 @@ export function describeTimelineOps(t: Timeline, ops: TimelineOp[]): string[] {
         return `把${name(op.id)}和它后面那个片段之间的剪辑点挪到第 ${op.to} 秒`;
       case "slide_clip":
         return `把${name(op.id)}滑到第 ${op.start} 秒，前后的片段跟着伸缩`;
+      case "set_beats":
+        return op.beats ? `记下节拍：每分钟 ${op.beats.bpm} 拍` : "去掉节拍";
       case "set_range":
         return op.range ? `入点设在第 ${op.range.in} 秒，出点设在第 ${op.range.out} 秒` : "取消入点和出点";
       case "remove_range":

@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react";
 import { Link } from "react-router";
-import { GRADE_KEYS, GRADE_LABEL, KEY_LABEL, KEY_PROPS, NO_GRADE, TONE_KEYS, TRANSITION_LABEL, toneCurve, adjustmentsAt, isGraded, maskSizeAt, sourceAt, speedAt, speedOf, timelineDuration, valueAt, visibleAt, type ChatSession, type Grade, type Clip, type KeyProp, type Marker, type Timeline, type Track } from "@super-media/core";
+import { GRADE_KEYS, GRADE_LABEL, KEY_LABEL, KEY_PROPS, NO_GRADE, TONE_KEYS, TRANSITION_LABEL, beatTimes, toneCurve, adjustmentsAt, isGraded, maskSizeAt, sourceAt, speedAt, speedOf, timelineDuration, valueAt, visibleAt, type ChatSession, type Grade, type Clip, type KeyProp, type Marker, type Timeline, type Track } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState, type ExportRecord } from "../api";
 import { ErrorNote, Icon, Num, Seg, Sticker } from "../ui";
 import { Thread } from "./Lab";
@@ -288,6 +288,7 @@ function Workspace({ timeline, timelines, state, onPick, onCreate }: { timeline:
         </div>
         <div className="hr" />
         <Bin timeline={timeline} state={state} time={time} />
+        {timelines.length > 1 && <NestPicker timeline={timeline} timelines={timelines} state={state} time={time} />}
       </aside>
 
       <div className="col" style={{ flex: "999 1 560px", gap: 10, minWidth: 0 }}>
@@ -305,6 +306,7 @@ function Workspace({ timeline, timelines, state, onPick, onCreate }: { timeline:
                 {fmt(time)} / {fmt(total)}
               </span>
             </div>
+            <ProxyBar timeline={timeline} state={state} />
             <span className="meta">
               {timeline.width}×{timeline.height} · {timeline.fps} 帧。预览里转场显示成硬切，声音是各放各的；以导出的文件为准。
             </span>
@@ -405,6 +407,37 @@ function Workspace({ timeline, timelines, state, onPick, onCreate }: { timeline:
 }
 
 /** 这个项目里能放上时间线的东西：生成的视频、图片、声音，加上传的文件。 */
+/** 把这个项目里的另一条时间线当成一个片段放进来。 */
+function NestPicker({ timeline, timelines, state, time }: { timeline: Timeline; timelines: Timeline[]; state: AppState; time: number }) {
+  const others = timelines.filter((t) => t.id !== timeline.id && timelineDuration(t) > 0);
+  const [pick, setPick] = useState("");
+  const action = useAction();
+  if (!others.length) return null;
+  const chosen = others.find((t) => t.id === pick) ?? others[0]!;
+  return (
+    <div className="stack" style={{ gap: 6 }}>
+      <div className="hr" />
+      <span className="meta">嵌套：把另一条时间线整个当成一个片段放进来（片头、一段做好的包装）。放进来的是它现在的样子。</span>
+      <div className="row">
+        <label className="pill">
+          <span className="sr">要嵌套的时间线</span>
+          <select value={chosen.id} onChange={(e) => setPick(e.target.value)}>
+            {others.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.title}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button type="button" className="btn sm" disabled={action.busy || !state.ffmpeg.available} title={state.ffmpeg.available ? "先把那条时间线渲染一遍，再放到主轨的末尾" : "这台电脑上没有 ffmpeg，嵌套不了"} onClick={() => void action.run(() => call("POST", `/api/timelines/${timeline.id}/nest`, { timelineId: chosen.id, start: undefined, at: time }))}>
+          {action.busy ? "正在渲染…" : "放进来"}
+        </button>
+      </div>
+      <ErrorNote error={action.error} />
+    </div>
+  );
+}
+
 function Bin({ timeline, state, time }: { timeline: Timeline; state: AppState; time: number }) {
   const [filter, setFilter] = useState<"video" | "image" | "audio">("video");
   const [uploaded, setUploaded] = useState<Array<{ url: string; kind: string; name: string }>>([]);
@@ -479,8 +512,37 @@ function Bin({ timeline, state, time }: { timeline: Timeline; state: AppState; t
 }
 
 /** 预览：把这一刻该看见的片段按上下顺序摆出来。视频和声音各自播放，所以只是个大概，以导出为准。 */
+/** “预览用不用轻量副本”这个开关。记在这台浏览器里，几个页面的预览共用。 */
+const proxyPref = {
+  listeners: new Set<() => void>(),
+  get: () => {
+    try {
+      return localStorage.getItem("sm-proxy") !== "off";
+    } catch {
+      return true;
+    }
+  },
+  set(on: boolean) {
+    try {
+      localStorage.setItem("sm-proxy", on ? "on" : "off");
+    } catch {
+      // 记不住就只在这一次生效。
+    }
+    proxyPref.listeners.forEach((l) => l());
+  },
+  subscribe(l: () => void) {
+    proxyPref.listeners.add(l);
+    return () => void proxyPref.listeners.delete(l);
+  },
+};
+export const useProxyPref = () => useSyncExternalStore(proxyPref.subscribe, proxyPref.get);
+
 export function Preview({ timeline, time, playing }: { timeline: Timeline; time: number; playing: boolean }) {
   const frame = useRef<HTMLDivElement>(null);
+  const { state } = useApp();
+  const useProxy = useProxyPref();
+  /** 有做好的轻量副本、开关又开着，预览就放小的那份。 */
+  const playable = (src: string) => (useProxy ? (state?.proxies.find((p) => p.src === src && p.status === "ready")?.url ?? src) : src);
   const visuals = visibleAt(timeline, time);
   const audioTracks = timeline.tracks.filter((t) => t.kind === "audio" && !t.off).map((t) => t.id);
   const sounds = timeline.clips.filter((c) => c.kind === "audio" && audioTracks.includes(c.trackId) && time >= c.start && time < c.start + c.duration);
@@ -523,12 +585,41 @@ export function Preview({ timeline, time, playing }: { timeline: Timeline; time:
           clipPath: inset,
           filter: filters.length ? filters.join(" ") : undefined,
         };
-        return clip.kind === "video" ? <video key={clip.id} data-clip={clip.id} src={clip.src} style={style} muted={!clip.hasAudio || clip.volume === 0} playsInline preload="auto" /> : <img key={clip.id} data-still={clip.id} src={clip.src} alt={clip.name} style={style} />;
+        return clip.kind === "video" ? <video key={clip.id} data-clip={clip.id} src={clip.motion ? clip.src : playable(clip.src)} style={style} muted={!clip.hasAudio || clip.volume === 0} playsInline preload="auto" /> : <img key={clip.id} data-still={clip.id} src={clip.src} alt={clip.name} style={style} />;
       })}
       {sounds.map((clip) => (
         <audio key={clip.id} data-clip={clip.id} src={clip.src} preload="auto" />
       ))}
       {visuals.length === 0 && <span className="preview-empty">{timeline.clips.length ? "这一刻没有画面" : "还没有内容"}</span>}
+    </div>
+  );
+}
+
+/** 轻量副本：给这条时间线的视频做小文件，预览用小的，导出用原片。 */
+function ProxyBar({ timeline, state }: { timeline: Timeline; state: AppState }) {
+  const on = useProxyPref();
+  const action = useAction();
+  const sources = [...new Set(timeline.clips.filter((c) => c.kind === "video" && !c.motion).map((c) => c.src))];
+  if (!sources.length) return null;
+  const mine = state.proxies.filter((p) => sources.includes(p.src));
+  const ready = mine.filter((p) => p.status === "ready").length;
+  const running = mine.filter((p) => p.status === "running").length;
+  const failed = mine.filter((p) => p.status === "failed").length;
+  const missing = sources.length - ready - running;
+  return (
+    <div className="row" style={{ gap: 6 }}>
+      {ready > 0 && (
+        <button type="button" className={`pill${on ? " on" : ""}`} aria-pressed={on} title="预览时放小的那份，拖动和播放更顺。导出永远用原片。" onClick={() => proxyPref.set(!on)}>
+          轻量副本 {on ? "开" : "关"}
+        </button>
+      )}
+      {running > 0 && <span className="meta">正在做轻量副本，还剩 {running} 个…</span>}
+      {running === 0 && missing > 0 && (
+        <button type="button" className="btn sm" disabled={action.busy || !state.ffmpeg.available} title={state.ffmpeg.available ? "给这条时间线里的视频各转一份 360 高的小文件，后台做" : "这台电脑上没有 ffmpeg，做不了"} onClick={() => void action.run(() => call("POST", `/api/timelines/${timeline.id}/proxies`))}>
+          {failed ? `重做轻量副本（${missing} 个）` : ready ? `再做 ${missing} 个` : "做轻量副本"}
+        </button>
+      )}
+      <ErrorNote error={action.error} />
     </div>
   );
 }
@@ -539,10 +630,11 @@ function Tracks({ timeline, time, pps, tool, selected, onSelect, onSeek, ops }: 
   const total = Math.max(10, timelineDuration(timeline) + 5);
   const width = total * pps;
   const step = pps >= 80 ? 1 : pps >= 30 ? 5 : 10;
+  const beats = useMemo(() => beatTimes(timeline), [timeline.clips, timeline.beats]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /** 吸附：靠近别的片段的头尾、播放头或者 0 的时候贴上去。 */
   const snap = (value: number, self: string) => {
-    const points = [0, time, ...(timeline.markers ?? []).map((m) => m.t), ...(timeline.range ? [timeline.range.in, timeline.range.out] : []), ...timeline.clips.filter((c) => c.id !== self).flatMap((c) => [c.start, c.start + c.duration])];
+    const points = [0, time, ...beats, ...(timeline.markers ?? []).map((m) => m.t), ...(timeline.range ? [timeline.range.in, timeline.range.out] : []), ...timeline.clips.filter((c) => c.id !== self).flatMap((c) => [c.start, c.start + c.duration])];
     const near = points.find((p) => Math.abs(p - value) * pps < 8);
     return Math.max(0, Math.round((near ?? value) * 100) / 100);
   };
@@ -620,6 +712,7 @@ function Tracks({ timeline, time, pps, tool, selected, onSelect, onSeek, ops }: 
               </span>
             ))}
           </div>
+          {pps >= 30 && beats.map((b) => <span key={b} className="tl-beat" style={{ left: b * pps }} aria-hidden="true" />)}
           {timeline.range && <div className="tl-range" style={{ left: timeline.range.in * pps, width: (timeline.range.out - timeline.range.in) * pps }} aria-hidden="true" />}
           {(timeline.markers ?? []).map((m) => (
             <button key={m.id} type="button" className="tl-marker" style={{ left: m.t * pps }} title={`${m.label} · ${fmt(m.t)}`} aria-label={`跳到标记 ${m.label}`} onPointerDown={(e) => e.stopPropagation()} onClick={() => onSeek(m.t)}>
@@ -639,6 +732,7 @@ function Tracks({ timeline, time, pps, tool, selected, onSelect, onSeek, ops }: 
                         {c.transition.type !== "none" && <b>{TRANSITION_LABEL[c.transition.type]} · </b>}
                         {c.kind === "text" ? c.text?.content : c.name}
                         {c.ramp && ` · ${speedOf(c)}→${c.ramp.to}×`}
+                        {c.nest && " ⧉"}
                         {Object.keys(c.keys).length > 0 && " ◆"}
                       </span>
                       <span className="grip r" onPointerDown={(e) => startMove(e, c, "end")} />
@@ -716,6 +810,7 @@ function Inspector({ clip, timeline, time, ops }: { clip: Clip; timeline: Timeli
         <label htmlFor="cl-name">片段的名字</label>
         <input id="cl-name" className="input" value={name} onChange={(e) => setName(e.target.value)} onBlur={() => name.trim() && name !== clip.name && update({ name })} />
       </div>
+      {clip.nest && <NestNote clip={clip} timeline={timeline} />}
       {clip.text && (
         <>
           <div className="field">
@@ -891,10 +986,47 @@ function Inspector({ clip, timeline, time, ops }: { clip: Clip; timeline: Timeli
           <Field label="淡入" value={clip.fadeIn} onCommit={(v) => update({ fadeIn: v })} />
           <Field label="淡出" value={clip.fadeOut} onCommit={(v) => update({ fadeOut: v })} />
           <KeyRow prop="volume" clip={clip} local={local} inside={inside} ops={ops} />
+          {clip.sourceDuration !== undefined && (
+            <div className="row">
+              {timeline.beats?.clipId === clip.id ? (
+                <>
+                  <span className="meta">
+                    节拍：每分钟 <Num>{timeline.beats.bpm}</Num> 拍。标尺上的细线就是拍子，拖片段时会吸上去。
+                  </span>
+                  <button type="button" className="btn quiet sm" onClick={() => void ops([{ type: "set_beats", beats: null }])}>
+                    去掉
+                  </button>
+                </>
+              ) : (
+                <button type="button" className="btn sm" disabled={action.busy} title="分析这段声音的节奏，在标尺上标出每一拍。鼓点清楚的音乐才找得准。" onClick={() => void action.run(() => call("POST", `/api/timelines/${timeline.id}/beats`, { clipId: clip.id }))}>
+                  {action.busy ? "正在找…" : "找节拍"}
+                </button>
+              )}
+            </div>
+          )}
           <span className="meta">音量线：在片段里的不同时刻打帧，音量在两帧之间直线变化，乘在上面的音量上。100% 是不变，0 是没声音。</span>
         </div>
       )}
       <p className="meta">调色和每轨效果链在“调色”“混音”两页。倒放还没做。</p>
+    </div>
+  );
+}
+
+/** 嵌套进来的片段：说明它是哪条时间线渲染出来的，那边改过了就提醒，能一键更新。 */
+function NestNote({ clip, timeline }: { clip: Clip; timeline: Timeline }) {
+  const { state } = useApp();
+  const action = useAction();
+  const child = state?.timelines.find((t) => t.id === clip.nest!.timelineId);
+  const stale = child && child.revision !== clip.nest!.revision;
+  return (
+    <div className={`notice${stale ? " warn" : ""}`}>
+      <div>{child ? `这是把时间线“${child.title}”渲染出来放进来的。${stale ? "那边之后改过了，这里还是旧的样子。" : "和那边现在的样子一致。"}` : "这是把另一条时间线渲染出来放进来的，那条时间线已经删了。这个片段还能照常用。"}</div>
+      {stale && (
+        <button type="button" className="btn sm" style={{ marginTop: 6 }} disabled={action.busy} onClick={() => void action.run(() => call("POST", `/api/timelines/${timeline.id}/nest/${clip.id}/refresh`))}>
+          {action.busy ? "正在重新渲染…" : "更新成那边现在的样子"}
+        </button>
+      )}
+      <ErrorNote error={action.error} />
     </div>
   );
 }

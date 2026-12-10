@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { LOOKS, TimelineError, applyTimelineOps, cutOps, findFillers, findPauses, gradeFilters, readTranscription, subtitleLines, toSrt, trackFilters, wordsInClip, describeTimeline, describeTimelineOps, toneCurve, adjustmentsAt, localAt, maskSizeAt, sourceAt, sourceUsed, speedAt, emptyTimeline, keyExpr, normalizeTimelineOps, renderPlan, renderSize, timelineDuration, valueAt, visibleAt, type Timeline } from "../src/index";
+import { LOOKS, TimelineError, applyTimelineOps, cutOps, findFillers, findPauses, gradeFilters, readTranscription, subtitleLines, toSrt, trackFilters, wordsInClip, describeTimeline, describeTimelineOps, beatTimes, findBeats, toneCurve, adjustmentsAt, localAt, maskSizeAt, sourceAt, sourceUsed, speedAt, emptyTimeline, keyExpr, normalizeTimelineOps, renderPlan, renderSize, timelineDuration, valueAt, visibleAt, type Timeline } from "../src/index";
 
 const NOW = "2026-01-01T00:00:00.000Z";
 let seq = 0;
@@ -358,4 +358,29 @@ test("调色的分区明暗、三段均衡、限幅、音量线、编组：都�
   // 删掉编组：送过去的轨改回直接输出。
   t = run(t, [{ type: "remove_bus", id: "talk" }]);
   assert.deepEqual([t.buses, t.tracks.some((x) => x.bus)], [[], false]);
+});
+
+test("节拍：从采样里找出每分钟多少拍；落在时间线上的位置跟着片段走", () => {
+  // 每 0.5 秒一下短促的响声，就是每分钟 120 拍；第一下在 0.2 秒。
+  const rate = 8000;
+  const samples = new Float32Array(rate * 10);
+  for (let beat = 0.2; beat < 10; beat += 0.5) for (let i = 0; i < 240; i += 1) samples[Math.round(beat * rate) + i] = Math.sin(i / 3) * (1 - i / 240);
+  const found = findBeats(samples, rate)!;
+  assert.ok(Math.abs(found.bpm - 120) < 1.5, `找到的是 ${found.bpm}`);
+  assert.ok(Math.abs((found.first % 0.5) - 0.2) < 0.03, `第一拍在 ${found.first}`);
+  assert.ok(found.confidence > 0.3);
+  assert.equal(findBeats(new Float32Array(rate * 10), rate), null, "全程没声音");
+  assert.equal(findBeats(samples.slice(0, rate), rate), null, "太短");
+
+  let t = run(blank(), [{ type: "add_clip", kind: "audio", id: "m", src: "/media/m.mp3", sourceDuration: 30, offset: 1, duration: 4, start: 2, trackId: "a2" }, { type: "set_beats", clipId: "m", bpm: 120, first: 0.2 }]);
+  // 片段用的是素材 1 到 5 秒，放在时间线 2 秒处：素材里 1.2、1.7… 的拍子落在 2.2、2.7…
+  assert.deepEqual(beatTimes(t), [2.2, 2.7, 3.2, 3.7, 4.2, 4.7, 5.2, 5.7]);
+  t = run(t, [{ type: "move_clip", id: "m", start: 10 }]);
+  assert.equal(beatTimes(t)[0], 10.2);
+  t = run(t, [{ type: "set_speed", id: "m", speed: 2 }]);
+  assert.deepEqual(beatTimes(t).slice(0, 3), [10.1, 10.35, 10.6], "两倍速，拍子挤到一半的间隔");
+  assert.match(describeTimeline(t), /节拍：每分钟 120 拍/);
+  t = run(t, [{ type: "delete_clips", ids: ["m"] }]);
+  assert.equal(t.beats, null, "片段删了，节拍跟着没了");
+  assert.throws(() => run(t, [{ type: "set_beats", clipId: "nope", bpm: 100 }]), /没找到这个片段/);
 });
