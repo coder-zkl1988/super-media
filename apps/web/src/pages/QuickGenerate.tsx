@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { ASSET_KIND_LABEL, estimateCost, gate, selectModel, type AssetKind, type ModelRecord, type Task } from "@super-media/core";
 import { call, useAction, useApp, type AppState } from "../api";
+import { Helper as Assist } from "../pickers";
 import { Empty, ErrorNote, Media, Money, Num, Seg, StatusTag, Switch, taskAmount } from "../ui";
 
 const RATIOS = ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"];
@@ -95,6 +96,7 @@ function Composer({ state }: { state: AppState }) {
           if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && prompt.trim() && plan && !action.busy) void submit();
         }}
       />
+      <Assist text={prompt} purpose="image" onUse={setPrompt} />
 
       <div className="row">
         <Pick label="比例" value={ratio} onChange={setRatio} options={RATIOS.map((r) => [r, r])} />
@@ -290,8 +292,60 @@ export function ResultCard({ task }: { task: Task }) {
       </div>
       {task.status === "succeeded" && task.kind === "image" && <SaveAsset task={task} />}
       {task.status === "succeeded" && task.kind === "image" && !task.nodeId && <FollowVideo task={task} />}
+      {task.status === "succeeded" && task.kind !== "voice" && <More task={task} />}
       <ErrorNote error={action.error} />
     </article>
+  );
+}
+
+/** 一次做成了的生成还能干什么：对图用自己存的动作；把这次的做法存成流程。 */
+function More({ task }: { task: Task }) {
+  const { state } = useApp();
+  const [saved, setSaved] = useState("");
+  const [ran, setRan] = useState("");
+  const action = useAction();
+  const mine = (state?.actions ?? []).filter((a) => a.target === "image");
+  const source = (task.outputs[(task.pick ?? 1) - 1] ?? task.outputs[0])?.url;
+  return (
+    <div className="stack" style={{ gap: 4 }}>
+      <div className="row" style={{ gap: 6 }}>
+        {task.kind === "image" && mine.length > 0 && source && (
+          <label className="pill">
+            对这张图用动作
+            <select
+              value=""
+              disabled={action.busy}
+              onChange={(e) => {
+                const picked = mine.find((a) => a.id === e.target.value);
+                if (picked) void action.run(async () => (await call("POST", `/api/actions/${picked.id}/run`, { source, projectId: task.projectId, ratio: task.request.ratio }), setRan(picked.name)));
+              }}
+            >
+              <option value="">选一个</option>
+              {mine.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        <button
+          type="button"
+          className="btn quiet sm"
+          disabled={action.busy || !!saved}
+          title="把这次的参数（比例、数量、模型、引用的资产、带的图）存下来，以后换一句话再做一遍"
+          onClick={() => {
+            const name = window.prompt("给这个流程起个名字", task.request.prompt.slice(0, 20));
+            if (name !== null) void action.run(async () => setSaved((await call<{ name: string }>("POST", "/api/recipes", { taskId: task.id, name })).name));
+          }}
+        >
+          {saved ? "已经存成流程" : "存成流程"}
+        </button>
+      </div>
+      {ran && <span className="meta">“{ran}”已经开始了，结果在“任务”里看。</span>}
+      {saved && <span className="meta">存成了“{saved}”。在“设置 · 智能体与技能”下面的“做过的流程”里能再做一遍。</span>}
+      <ErrorNote error={action.error} />
+    </div>
   );
 }
 

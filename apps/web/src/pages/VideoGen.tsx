@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { Link } from "react-router";
 import { CAMERA_MOVES, VIDEO_MODES, VIDEO_TOOLS, estimateCost, gate, selectModel, videoModeBlocked, videoToolBlocked, type Project, type VideoModeId } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState, type Uploaded } from "../api";
-import { AudioSlot, ImageList, ImageSlot } from "../pickers";
+import { AudioSlot, Helper, ImageList, ImageSlot } from "../pickers";
 import { ErrorNote, Money, Num, Seg, Switch } from "../ui";
 import { ResultCard } from "./QuickGenerate";
 
@@ -134,6 +134,7 @@ export function VideoGen() {
           <div className="field">
             <label htmlFor="v-prompt">{mode.id === "multi-shot" ? "每个镜头写一行" : "画面里发生什么"}</label>
             <textarea id="v-prompt" className="input" style={{ height: 96, padding: "10px 12px", fontSize: 14 }} placeholder="比如：阿岳在山脊回头招手，红色围巾被风吹起，雪粒横着飞。" value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+            <Helper text={prompt} purpose="video" onUse={setPrompt} />
           </div>
           <div className="row">
             <label className="pill">

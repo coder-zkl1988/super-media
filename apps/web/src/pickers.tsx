@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
-import { upload, useAction, useApp, type Uploaded } from "./api";
+import { ASSIST_ASKS, type AssistPurpose } from "@super-media/core";
+import { call, upload, useAction, useApp, type Uploaded } from "./api";
 import { ErrorNote } from "./ui";
 
 /** 这个项目里能拿来用的图：最近生成的，加上资产里的。 */
@@ -116,6 +117,80 @@ export function AudioSlot({ label, value, onChange }: { label: string; value: Up
           });
         }}
       />
+      <ErrorNote error={action.error} />
+    </div>
+  );
+}
+
+/**
+ * 小助手：在写提示词的地方帮着改这一段字。选一种改法（自带的几种、自己存的“对文字用”的动作，或者现写一句），
+ * 对话模型改好以后先给你看，点“换成这个”才替换；不满意就丢掉。
+ */
+export function Helper({ text, purpose, onUse }: { text: string; purpose: AssistPurpose; onUse: (next: string) => void }) {
+  const { state } = useApp();
+  const [open, setOpen] = useState(false);
+  const [ask, setAsk] = useState("");
+  const [draft, setDraft] = useState<{ text: string; model: string } | null>(null);
+  const action = useAction();
+  const hasChat = state?.models.some((m) => m.enabled && m.category === "chat");
+  const mine = state?.actions.filter((a) => a.target === "text") ?? [];
+  const run = (body: Record<string, unknown>) => action.run(async () => setDraft(await call<{ text: string; model: string }>("POST", "/api/assist", { text, purpose, ...body })));
+  if (!open)
+    return (
+      <button type="button" className="btn quiet sm" style={{ alignSelf: "flex-start" }} onClick={() => setOpen(true)}>
+        小助手帮着改
+      </button>
+    );
+  const off = !hasChat || !text.trim() || action.busy;
+  return (
+    <div className="stack" style={{ gap: 6 }}>
+      {!hasChat && <div className="notice warn" style={{ fontWeight: 400 }}>小助手需要一个对话模型。去“设置 · 模型与接口”接一个。</div>}
+      <div className="row" style={{ gap: 6 }}>
+        {ASSIST_ASKS.map((a) => (
+          <button key={a.id} type="button" className="pill" disabled={off} onClick={() => void run({ askId: a.id })}>
+            {a.label}
+          </button>
+        ))}
+        {mine.map((a) => (
+          <button key={a.id} type="button" className="pill" title={a.instruction} disabled={off} onClick={() => void run({ actionId: a.id })}>
+            {a.name}
+          </button>
+        ))}
+      </div>
+      <div className="row" style={{ gap: 6 }}>
+        <input
+          className="input sm"
+          style={{ flex: "1 1 220px" }}
+          aria-label="想怎么改"
+          placeholder="或者写一句想怎么改，比如：改成夜景"
+          value={ask}
+          onChange={(e) => setAsk(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !off && ask.trim()) (e.preventDefault(), void run({ ask }));
+          }}
+        />
+        <button type="button" className="btn sm" disabled={off || !ask.trim()} onClick={() => void run({ ask })}>
+          {action.busy ? "在改…" : "改"}
+        </button>
+        <button type="button" className="btn quiet sm" onClick={() => (setOpen(false), setDraft(null))}>
+          收起
+        </button>
+      </div>
+      {!text.trim() && <span className="meta">先在上面写点东西，小助手才有得改。</span>}
+      {draft && (
+        <div className="stack" style={{ gap: 6, padding: 8, borderRadius: "var(--radius-md)", background: "var(--surface)" }}>
+          <span className="meta">{draft.model} 改成了这样（还没替换）：</span>
+          <p style={{ margin: 0, whiteSpace: "pre-wrap" }}>{draft.text}</p>
+          <div className="row" style={{ gap: 6 }}>
+            <button type="button" className="btn primary sm" onClick={() => (onUse(draft.text), setDraft(null))}>
+              换成这个
+            </button>
+            <button type="button" className="btn quiet sm" onClick={() => setDraft(null)}>
+              不要
+            </button>
+          </div>
+        </div>
+      )}
       <ErrorNote error={action.error} />
     </div>
   );

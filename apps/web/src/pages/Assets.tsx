@@ -4,7 +4,7 @@ import { call, useAction, useApp } from "../api";
 import { Empty, ErrorNote, Icon, Num, Switch } from "../ui";
 
 const KINDS = Object.keys(ASSET_KIND_LABEL) as AssetKind[];
-type Filter = "all" | AssetKind | "trash";
+type Filter = "all" | AssetKind | "trash" | "starred" | `folder:${string}`;
 
 export function Assets() {
   const { state, project } = useApp();
@@ -18,7 +18,9 @@ export function Assets() {
   const live = mine.filter((a) => !a.deletedAt);
   const trash = mine.filter((a) => a.deletedAt);
   const q = query.trim().toLowerCase();
-  const shown = (filter === "trash" ? trash : live.filter((a) => filter === "all" || a.kind === filter)).filter(
+  const folders = [...new Set(live.flatMap((a) => a.folder ?? []))].sort((x, y) => x.localeCompare(y, "zh"));
+  const inFilter = (a: Asset) => filter === "all" || (filter === "starred" ? !!a.starred : filter.startsWith("folder:") ? a.folder === filter.slice(7) : a.kind === filter);
+  const shown = (filter === "trash" ? trash : live.filter(inFilter)).filter(
     (a) => !q || `${a.name} ${a.description} ${a.tags.join(" ")} ${a.code}`.toLowerCase().includes(q),
   );
   const selected = shown.find((a) => a.id === picked) ?? null;
@@ -37,6 +39,18 @@ export function Assets() {
             </button>
           ))}
         </div>
+        <div className="hr" />
+        <div className="navlist">
+          <button type="button" aria-pressed={filter === "starred"} onClick={() => setFilter("starred")}>
+            收藏 <Num>{live.filter((a) => a.starred).length}</Num>
+          </button>
+          {folders.map((f) => (
+            <button key={f} type="button" aria-pressed={filter === `folder:${f}`} onClick={() => setFilter(`folder:${f}`)}>
+              文件夹 · {f} <Num>{live.filter((a) => a.folder === f).length}</Num>
+            </button>
+          ))}
+        </div>
+        {folders.length === 0 && <span className="meta">还没有文件夹。点开一个资产，在详情里填“文件夹”就有了。</span>}
         <div className="hr" />
         <div className="navlist">
           <button type="button" aria-pressed={filter === "trash"} onClick={() => setFilter("trash")}>
@@ -72,13 +86,17 @@ export function Assets() {
               <button key={a.id} type="button" className="asset" aria-pressed={a === selected} onClick={() => setPicked(a.id)}>
                 {a.images[0] ? <img className="thumb" src={a.images[0]} alt="" loading="lazy" /> : <span className="thumb">只有文字设定</span>}
                 <span className="row between" style={{ gap: 6 }}>
-                  <span className="name">{a.name}</span>
+                  <span className="name">
+                    {a.starred ? "★ " : ""}
+                    {a.name}
+                  </span>
                   <span className="tag">{ASSET_KIND_LABEL[a.kind]}</span>
                 </span>
                 <span className="meta">
                   <span className="num" style={{ fontSize: 12.5 }}>{a.code}</span>
                   {a.projectId === null ? " · 所有项目共用" : ""}
                   {a.rating ? ` · ${a.rating} 星` : ""}
+                  {a.folder ? ` · ${a.folder}` : ""}
                 </span>
               </button>
             ))}
@@ -87,7 +105,7 @@ export function Assets() {
       </div>
 
       <aside className="card" style={{ flex: "1 1 300px", maxWidth: 360 }} aria-label="资产详情">
-        {selected ? <Editor key={selected.id} asset={selected} projectId={project.id} /> : <p className="muted">点一个资产看详情和修改。</p>}
+        {selected ? <Editor key={selected.id} asset={selected} projectId={project.id} folders={folders} /> : <p className="muted">点一个资产看详情和修改。</p>}
       </aside>
     </main>
   );
@@ -152,7 +170,9 @@ function Create({ projectId, onDone }: { projectId: string; onDone: () => void }
   );
 }
 
-function Editor({ asset, projectId }: { asset: Asset; projectId: string }) {
+function Editor({ asset, projectId, folders }: { asset: Asset; projectId: string; folders: string[] }) {
+  const [folder, setFolder] = useState(asset.folder ?? "");
+  useEffect(() => setFolder(asset.folder ?? ""), [asset.folder]);
   const [name, setName] = useState(asset.name);
   const [description, setDescription] = useState(asset.description);
   const [tags, setTags] = useState(asset.tags.join("，"));
@@ -224,6 +244,22 @@ function Editor({ asset, projectId }: { asset: Asset; projectId: string }) {
       <div className="field">
         <label htmlFor="et">标签，用逗号分开</label>
         <input id="et" className="input" value={tags} onChange={(e) => setTags(e.target.value)} />
+      </div>
+      <div className="row between">
+        <label htmlFor="ef" className="muted">
+          文件夹
+        </label>
+        <span className="row" style={{ gap: 6 }}>
+          <input id="ef" className="input sm" style={{ width: 150 }} list="asset-folders" placeholder="没归类" value={folder} onChange={(e) => setFolder(e.target.value)} onBlur={() => folder.trim() !== (asset.folder ?? "") && void patch({ folder })} />
+          <datalist id="asset-folders">
+            {folders.map((f) => (
+              <option key={f} value={f} />
+            ))}
+          </datalist>
+          <button type="button" className={`btn sm${asset.starred ? " primary" : ""}`} aria-pressed={!!asset.starred} onClick={() => void patch({ starred: !asset.starred })}>
+            {asset.starred ? "★ 已收藏" : "☆ 收藏"}
+          </button>
+        </span>
       </div>
       <div className="row between">
         <span className="muted">评级</span>

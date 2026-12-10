@@ -9,13 +9,14 @@ export function Projects() {
   const [view, setView] = useState<"open" | "archived">("open");
   const [name, setName] = useState("");
   const [note, setNote] = useState("");
+  const [templateId, setTemplateId] = useState("");
   const create = useAction();
   if (!state) return <main className="page" aria-busy="true" />;
 
   const shown = state.projects.filter((p) => p.archived === (view === "archived"));
   const submit = () =>
     create.run(async () => {
-      const made = await call<Project>("POST", "/api/projects", { name, note });
+      const made = await call<Project>("POST", "/api/projects", { name, note, templateId });
       setProject(made.id);
       setName("");
       setNote("");
@@ -67,6 +68,32 @@ export function Projects() {
           <div className="field">
             <label htmlFor="pnote">备注（可不填）</label>
             <input id="pnote" className="input" value={note} onChange={(e) => setNote(e.target.value)} />
+          </div>
+          <div className="field">
+            <label htmlFor="ptpl">照一个模板建（可不选）</label>
+            <select id="ptpl" className="input" value={templateId} onChange={(e) => setTemplateId(e.target.value)}>
+              <option value="">空项目</option>
+              {state.templates.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name}
+                  {t.builtin ? "" : "（自己存的）"}
+                </option>
+              ))}
+            </select>
+            {(() => {
+              const t = state.templates.find((x) => x.id === templateId);
+              return t ? (
+                <span className="meta">
+                  {t.does}。带过来 {t.assets.length} 个资产{t.script ? "和一份起步的剧本稿" : ""}
+                  {t.brand ? "，还有品牌的颜色和字体" : ""}。{t.builtin ? "内置的模板只带文字，不带图。" : ""}
+                  {!t.builtin && (
+                    <button type="button" className="btn quiet sm" style={{ marginLeft: 6 }} onClick={() => void create.run(async () => (await call("DELETE", `/api/templates/${t.id}`), setTemplateId("")))}>
+                      删掉这个模板
+                    </button>
+                  )}
+                </span>
+              ) : null;
+            })()}
           </div>
           <button type="submit" className="btn primary" disabled={!name.trim() || create.busy}>
             <Icon name="plus" size={14} />
@@ -141,6 +168,18 @@ function Card({ project, state, current }: { project: Project; state: AppState; 
             )}
             <button type="button" className="btn sm" onClick={() => setEditing(true)}>
               改名和备注
+            </button>
+            <button
+              type="button"
+              className="btn quiet sm"
+              disabled={action.busy}
+              title="把这个项目的资产、品牌、备注和第一份剧本稿存成模板，以后新建项目时可以照着建。任务、对话、时间线不带"
+              onClick={() => {
+                const name = window.prompt("给模板起个名字", project.name);
+                if (name) void action.run(() => call("POST", "/api/templates", { projectId: project.id, name, withScript: true }));
+              }}
+            >
+              存成模板
             </button>
             <button type="button" className="btn quiet sm" disabled={action.busy} onClick={() => void patch({ archived: !project.archived })}>
               {project.archived ? "取消归档" : "归档"}
