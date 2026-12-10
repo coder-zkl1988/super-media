@@ -8,6 +8,7 @@ import type { AddressInfo } from "node:net";
 import type { Asset, ChatItem, ChatSession, Task } from "@super-media/core";
 import { createApp } from "../src/app";
 import { solidPng } from "../src/png";
+import { stubMp4 } from "../src/sample";
 
 /**
  * 假的兼容接口，这次扮演一个会用工具的对话模型。
@@ -36,13 +37,17 @@ before(async () => {
   fake = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
-    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : null;
+    // 视频接口带图时发的是表单，不是 JSON。
+    const body = chunks.length && /json/.test(req.headers["content-type"] ?? "") ? JSON.parse(Buffer.concat(chunks).toString()) : null;
     requests.push({ path: req.url!, body });
     const send = (payload: unknown) => {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(payload));
     };
-    if (req.url === "/v1/models") return send({ data: [{ id: "chat-tools" }, { id: "image-pro" }] });
+    if (req.url === "/v1/models") return send({ data: [{ id: "chat-tools" }, { id: "image-pro" }, { id: "any-video-model" }] });
+    if (req.url === "/v1/videos") return send({ id: "v1" });
+    if (req.url === "/v1/videos/v1") return send({ status: "completed" });
+    if (req.url === "/v1/videos/v1/content") return void res.writeHead(200, { "Content-Type": "video/mp4" }).end(stubMp4(5));
     if (req.url === "/v1/images/generations") return send({ data: [{ b64_json: Buffer.from(solidPng(1024, 1024, [1, 2, 3])).toString("base64") }] });
     if (body.tools?.some((t: any) => t.function.name === "ping")) return send({ choices: [{ message: { content: null, tool_calls: [{ id: "p", function: { name: "ping", arguments: "{}" } }] } }] });
     if (body.tools?.some((t: any) => t.function.name === "generate_image")) return send(script(body));
@@ -56,7 +61,7 @@ after(() => fake.close());
 
 async function boot() {
   const dataDir = mkdtempSync(join(tmpdir(), "super-media-agent-"));
-  const app = createApp({ dataDir, skillsDir: join(import.meta.dirname, "../../../skills") });
+  const app = createApp({ dataDir, skillsDir: join(import.meta.dirname, "../../../skills"), pollMs: 10 });
   await new Promise<void>((resolve) => app.server.listen(0, "127.0.0.1", resolve));
   const base = `http://localhost:${(app.server.address() as AddressInfo).port}`;
   const api = async (method: string, path: string, body?: unknown) => {
@@ -244,6 +249,54 @@ test("项目：新建、改名、归档；最后一个不能归档", async () =>
     const projects = (await state()).projects;
     assert.deepEqual(projects.map((p: any) => [p.name, p.archived]), [["春季新品", false], ["旧项目", true]]);
     assert.equal(second.note, "周五交");
+  } finally {
+    close();
+  }
+});
+
+test("对话里出的图直接接视频：那张图当首帧，视频回到同一段对话里，助手下一轮能知道", async () => {
+  const { api, state, until, close } = await boot();
+  try {
+    await api("POST", "/api/providers", { baseUrl: fakeUrl, apiKey: "k" });
+    let s = await state();
+    await api("POST", `/api/models/${encodeURIComponent(s.models.find((m: any) => m.name === "chat-tools").id)}/verify`);
+    const chat = (await api("POST", "/api/chats", { projectId: s.projects[0].id })).data;
+    await api("POST", `/api/chats/${chat.id}/messages`, { text: "给露营炉做一张主视觉" });
+    const session = async () => (await state()).chats.find((c: ChatSession) => c.id === chat.id) as ChatSession;
+    const done = await until(async () => {
+      const now = await session();
+      return !now.running && now.items.length > 1 ? now : undefined;
+    });
+    const imageTaskId = (done.items.find((i) => i.role === "tool" && i.name === "generate_image") as any).taskId as string;
+
+    // 还没有能图生视频的模型：说清楚，不往对话里放东西。
+    s = await state();
+    const videoModel = encodeURIComponent(s.models.find((m: any) => m.name === "any-video-model").id);
+    await api("PATCH", `/api/models/${videoModel}`, { modes: ["text-to-video"] });
+    const refused = await api("POST", `/api/tasks/${imageTaskId}/video`, { prompt: "火苗跳动", seconds: 4 });
+    assert.equal(refused.status, 400);
+    assert.equal((await session()).items.some((i) => i.role === "made"), false);
+    await api("PATCH", `/api/models/${videoModel}`, { modes: ["text-to-video", "first-frame"] });
+    const video = (await api("POST", `/api/tasks/${imageTaskId}/video`, { prompt: "火苗跳动", seconds: 4 })).data as Task;
+    const image = (await state()).tasks.find((t: Task) => t.id === imageTaskId) as Task;
+    assert.deepEqual([video.kind, video.chatId, video.request.video!.mode, video.request.video!.first, video.request.video!.seconds, video.request.ratio], ["video", chat.id, "image", image.outputs[0]!.url, 4, image.request.ratio]);
+    const made = (await session()).items.at(-1) as any;
+    assert.deepEqual([made.role, made.taskId], ["made", video.id]);
+    assert.match(made.text, /当首帧[\s\S]*火苗跳动/);
+
+    // 不写怎么动：用出图时的那句话。
+    const plain = (await api("POST", `/api/tasks/${imageTaskId}/video`, {})).data as Task;
+    assert.equal(plain.request.prompt, image.request.prompt);
+
+    // 助手下一轮收到的对话里有这件事，而且没有打乱工具调用的一问一答。
+    requests.length = 0;
+    await api("POST", `/api/chats/${chat.id}/messages`, { text: "再来" });
+    await until(async () => !(await session()).running);
+    const sent = requests.find((r) => r.path === "/v1/chat/completions" && r.body.tools)!.body.messages as any[];
+    const note = sent.find((m) => m.role === "user" && typeof m.content === "string" && m.content.includes(video.id));
+    assert.match(note.content, /我自己点的：拿上面那张图当首帧/);
+    assert.equal((await api("POST", "/api/tasks/nope/video", {})).status, 400);
+    await until(async () => (await state()).tasks.every((t: Task) => t.status === "succeeded" || t.status === "failed"));
   } finally {
     close();
   }

@@ -289,8 +289,62 @@ export function ResultCard({ task }: { task: Task }) {
         )}
       </div>
       {task.status === "succeeded" && task.kind === "image" && <SaveAsset task={task} />}
+      {task.status === "succeeded" && task.kind === "image" && !task.nodeId && <FollowVideo task={task} />}
       <ErrorNote error={action.error} />
     </article>
+  );
+}
+
+/** 拿这张图当首帧，直接接着做一段视频。画布上的图不出这个入口：那边连一个视频节点就行。 */
+function FollowVideo({ task }: { task: Task }) {
+  const { state } = useApp();
+  const [open, setOpen] = useState(false);
+  const [index, setIndex] = useState(task.pick ?? 1);
+  const [prompt, setPrompt] = useState("");
+  const [seconds, setSeconds] = useState(5);
+  const [sent, setSent] = useState(false);
+  const action = useAction();
+  const able = state?.models.some((m) => m.category === "video" && m.enabled && m.modes.includes("first-frame"));
+  if (!open)
+    return (
+      <button type="button" className="btn quiet sm" style={{ alignSelf: "flex-start" }} onClick={() => setOpen(true)}>
+        用这张图做视频
+      </button>
+    );
+  return (
+    <div className="stack" style={{ gap: 6 }}>
+      {!able && <div className="notice warn" style={{ fontWeight: 400 }}>还没有能“图生视频”的模型。在“设置 · 模型与接口”里给一个视频模型勾上“首帧”。</div>}
+      {task.outputs.length > 1 && (
+        <div className="row" role="group" aria-label="用哪一张">
+          {task.outputs.map((o, i) => (
+            <button key={o.url} type="button" className={`pill${index === i + 1 ? " on" : ""}`} aria-pressed={index === i + 1} onClick={() => setIndex(i + 1)}>
+              第 {i + 1} 张
+            </button>
+          ))}
+        </div>
+      )}
+      <textarea className="input" rows={2} aria-label="画面接下来怎么动" placeholder="画面接下来怎么动（不写就用出图时的那句话）" value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+      <div className="row">
+        <label className="pill">
+          时长
+          <select value={seconds} onChange={(e) => setSeconds(Number(e.target.value))}>
+            {[3, 4, 5, 6, 8, 10].map((n) => (
+              <option key={n} value={n}>
+                {n} 秒
+              </option>
+            ))}
+          </select>
+        </label>
+        <button type="button" className="btn primary sm" disabled={!able || action.busy} onClick={() => void action.run(async () => (await call("POST", `/api/tasks/${task.id}/video`, { index, prompt, seconds }), setSent(true)))}>
+          做视频
+        </button>
+        <button type="button" className="btn quiet sm" onClick={() => setOpen(false)}>
+          收起
+        </button>
+      </div>
+      {sent && <span className="meta">已经开始了。{task.chatId ? "结果会出现在这段对话里" : "在“任务”或“分镜 · 视频生成”里看结果"}。</span>}
+      <ErrorNote error={action.error} />
+    </div>
   );
 }
 

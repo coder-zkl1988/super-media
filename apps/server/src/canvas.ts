@@ -214,7 +214,16 @@ export class CanvasManager {
     const node = doc.nodes.find((n) => n.id === nodeId);
     if (!node) throw new RequestError("找不到这个节点。");
     if (!isRunnable(node)) throw new RequestError("只有图片、视频、声音节点可以生成。");
-    const { prompt, images } = composeNode(doc, node);
+    const { prompt, images: all, frames, shot, models: cards } = composeNode(doc, node);
+    const images = node.type === "video" ? frames : all;
+    // 连着模型卡时用模型卡选的模型，但它得是干这个活的：图片模型接不到视频节点上。
+    // 直接连在节点上的卡种类不对就报错；经镜头卡转过来的，种类不对的跳过（那张卡是给别的节点用的）。
+    const wants = node.type === "audio" ? (node.audioKind === "music" ? "music" : "speech") : node.type;
+    const known = cards.map((c) => ({ ...c, model: this.store.data.models.find((m) => m.id === c.modelId) }));
+    if (known.some((c) => c.direct && !c.model)) throw new RequestError("模型卡选的模型已经不在了。在模型卡上重新选一个。");
+    const card = known.find((c) => c.direct && c.model!.category !== wants)?.model;
+    const carded = known.find((c) => c.model?.category === wants)?.modelId;
+    if (card) throw new RequestError(`模型卡选的“${card.name}”不是${{ image: "图片", video: "视频", speech: "配音", music: "音乐" }[wants as "image"]}模型，用不到“${node.title}”上。断开它，或者换一张模型卡。`);
     if (!prompt) throw new RequestError(`“${node.title}”还没有${node.type === "audio" && node.audioKind !== "music" ? "要念的稿子" : "提示词"}。在节点里写一句，或者连一个文本节点给它。`);
 
     const ready = images.map((n) => ({ node: n, url: this.imageOf(n) }));
@@ -222,11 +231,11 @@ export class CanvasManager {
     if (waiting) throw new RequestError(`上游的“${waiting.node.title}”还没有图。先把它生成出来。`);
     const reference = ready[0];
     const where = { projectId: doc.projectId, canvasId, nodeId, chatId: options.chatId, holdReason: options.holdReason };
-    const base = { prompt, ratio: node.ratio || (node.type === "video" ? "16:9" : "1:1"), count: node.count ?? 1, modelId: node.modelId || "auto", rewrite: true };
+    const base = { prompt, ratio: node.ratio || (node.type === "video" ? "16:9" : "1:1"), count: node.count ?? 1, modelId: carded || node.modelId || "auto", rewrite: true };
 
     if (node.type === "video") {
       const mode = ready.length >= 2 ? "first-last" : ready.length === 1 ? "image" : "text";
-      const task = this.tasks.createVideo({ ...base, video: { mode, seconds: node.seconds ?? 5, resolution: "720p", withAudio: false, first: ready[0]?.url, last: ready.length >= 2 ? ready[1]!.url : undefined } }, where);
+      const task = this.tasks.createVideo({ ...base, video: { mode, seconds: shot?.seconds ?? node.seconds ?? 5, resolution: "720p", withAudio: false, camera: shot?.camera, first: ready[0]?.url, last: ready.length >= 2 ? ready[1]!.url : undefined } }, where);
       if (ready.length > 2) this.note(task, `上游连了 ${ready.length} 张图，只用了前两张当首帧和尾帧`);
       return task;
     }
@@ -240,7 +249,7 @@ export class CanvasManager {
     const canEdit = this.store.data.models.some((m) => m.category === "image" && m.enabled && m.modes.includes("image-edit"));
     if (reference && canEdit) {
       // 指定的模型不会改图时让程序另挑一个会的，而不是直接失败。
-      const chosen = this.store.data.models.find((m) => m.id === node.modelId);
+      const chosen = this.store.data.models.find((m) => m.id === base.modelId);
       const modelId = chosen?.modes.includes("image-edit") ? chosen.id : "auto";
       const task = this.tasks.createImage({ ...base, modelId, rewrite: false, edit: { tool: "reference", source: reference.url! } }, where);
       if (images.length > 1) this.note(task, `上游连了 ${images.length} 张图，只用了“${reference.node.title}”这一张当参考`);

@@ -150,3 +150,44 @@ test("复制粘贴：换新编号，连线跟着走，不带分组；导出再�
   assert.deepEqual([group.title, group.storyboard, rebuilt.nodes.filter((n) => n.groupId === group.id).length], ["第一场", true, 2]);
   assert.throws(() => importOps({ hello: 1 }, makeId), /不是本程序导出的画布文件/);
 });
+
+test("镜头卡和模型卡：镜头卡把自己的内容和连到它上面的参考图、文本、模型卡一起交给下游", () => {
+  const doc = run(blank(), [
+    { type: "add_node", nodeType: "image", id: "ref", title: "阿岳", src: "/media/a.png" },
+    { type: "add_node", nodeType: "text", id: "style", title: "画风", text: "胶片颗粒" },
+    { type: "add_node", nodeType: "model", id: "m", modelId: "p:img" },
+    { type: "add_node", nodeType: "shot", id: "card", title: "镜头 01", text: "阿岳回头招手", shotSize: "中景", camera: "handheld", line: "走吧", seconds: 6 },
+    { type: "add_node", nodeType: "image", id: "frame", prompt: "逆光" },
+    { type: "add_node", nodeType: "video", id: "clip" },
+    { type: "add_node", nodeType: "audio", id: "voice", audioKind: "speech" },
+    { type: "connect", from: "ref", to: "card" },
+    { type: "connect", from: "style", to: "card" },
+    { type: "connect", from: "m", to: "card" },
+    { type: "connect", from: "card", to: "frame" },
+    { type: "connect", from: "card", to: "clip" },
+    { type: "connect", from: "frame", to: "clip" },
+    { type: "connect", from: "card", to: "voice" },
+  ]);
+  const node = (id: string) => doc.nodes.find((n) => n.id === id)!;
+  const frame = composeNode(doc, node("frame"));
+  assert.match(frame.prompt, /^逆光\n\n[\s\S]*阿岳回头招手[\s\S]*medium shot[\s\S]*\n\n胶片颗粒$/);
+  assert.deepEqual([frame.images.map((n) => n.id), frame.frames, frame.modelId, frame.shot?.id], [["ref"], [], "p:img", "card"]);
+  const clip = composeNode(doc, node("clip"));
+  assert.deepEqual([clip.images.map((n) => n.id), clip.frames.map((n) => n.id), clip.shot?.seconds, clip.shot?.camera], [["frame", "ref"], ["frame"], 6, "handheld"]);
+  assert.doesNotMatch(clip.prompt, /medium shot/, "视频拿到的是画面本身，景别不拼进去");
+  // 配音节点念的是台词；没有台词的镜头卡什么都不给。
+  assert.equal(composeNode(doc, node("voice")).prompt, "走吧\n\n胶片颗粒");
+  // 节点自己直接连的模型卡和镜头卡转过来的一样算；没选模型的卡不算。
+  const direct = run(doc, [{ type: "add_node", nodeType: "model", id: "m2" }, { type: "connect", from: "m2", to: "voice" }]);
+  assert.deepEqual(composeNode(direct, direct.nodes.find((n) => n.id === "voice")!).models, [{ modelId: "p:img", direct: false }]);
+  const both = run(direct, [{ type: "update_node", id: "m2", modelId: "p:tts" }]);
+  assert.deepEqual(composeNode(both, both.nodes.find((n) => n.id === "voice")!).models.map((m) => [m.modelId, m.direct]), [["p:tts", true], ["p:img", false]], "直接连的排前面");
+  // 提示词里 @镜头卡 的标题：换到那个位置。
+  const at = run(doc, [{ type: "update_node", id: "frame", prompt: "先是 @镜头 01 然后逆光" }]);
+  assert.match(composeNode(at, at.nodes.find((n) => n.id === "frame")!).prompt, /^先是 [\s\S]*阿岳回头招手[\s\S]* 然后逆光\n\n胶片颗粒$/);
+
+  assert.throws(() => run(doc, [{ type: "connect", from: "frame", to: "m" }]), /接不了上游/);
+  assert.throws(() => run(doc, [{ type: "connect", from: "ref", to: "voice" }]), /接不了图片/);
+  assert.throws(() => run(doc, [{ type: "add_node", nodeType: "shot", id: "card2" }, { type: "connect", from: "card", to: "card2" }]), /另一张镜头卡/);
+  assert.match(describeCanvas(doc, () => ""), /card \| 镜头 \| 「镜头 01」[\s\S]*画面：阿岳回头招手[\s\S]*中景，6 秒，台词：走吧/);
+});

@@ -234,6 +234,26 @@ export class ChatManager {
   }
 
   /** 助手用的模型：必须能调工具；能看图的优先，因为它能检查生成结果。 */
+  /**
+   * 拿一次出图的结果直接做视频：那张图当首帧。从对话里出的图，视频也回到那段对话里。
+   * 助手正在干活时不往对话里插东西（会打乱它和工具之间的一问一答），视频照做，只是不进对话。
+   */
+  followVideo(taskId: string, input: { index?: number; prompt?: string; seconds?: number }): Task {
+    const source = this.tasks.tasks.find((t) => t.id === taskId);
+    if (!source || source.kind !== "image") throw new RequestError("找不到这次出图。");
+    const output = source.outputs[(input.index ?? source.pick ?? 1) - 1] ?? source.outputs[0];
+    if (!output) throw new RequestError("这次出图还没有结果。");
+    const prompt = input.prompt?.trim() || source.request.prompt;
+    const seconds = Math.min(60, Math.max(1, Math.round(input.seconds ?? 5)));
+    const session = this.store.data.chats.find((c) => c.id === source.chatId);
+    const task = this.tasks.createVideo(
+      { prompt, ratio: source.request.ratio, count: 1, modelId: "auto", rewrite: true, assetIds: source.request.assetIds, video: { mode: "image", seconds, resolution: "720p", withAudio: false, first: output.url } },
+      { projectId: source.projectId, chatId: session?.id },
+    );
+    if (session && !session.running) this.push(session, { role: "made", taskId: task.id, text: `拿上面那张图当首帧，直接做一段 ${seconds} 秒的视频：${prompt.slice(0, 200)}` });
+    return task;
+  }
+
   pickModel(): ModelRecord | undefined {
     const { models, settings } = this.store.data;
     const capable = models.filter((m) => m.modes.includes("tools"));
@@ -503,6 +523,10 @@ export class ChatManager {
         });
       } else if (item.role === "tool") messages.push({ role: "tool", tool_call_id: item.callId, content: item.result });
       else if (item.role === "look" && canSee) messages.push({ role: "user", content: this.imagesOf(item.taskId) });
+      else if (item.role === "made") {
+        const task = this.tasks.tasks.find((t) => t.id === item.taskId);
+        messages.push({ role: "user", content: `（我自己点的：${item.text}。任务编号 ${item.taskId}，${task ? describeTask(task) : "这个任务已经不在了"}）` });
+      }
     }
     return messages;
   }

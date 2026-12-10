@@ -8,7 +8,9 @@
  * 做法参考了 infinite-canvas 的 packages/shared/src/canvas/ops。
  */
 
-export type CanvasNodeType = "text" | "script" | "image" | "video" | "audio" | "note" | "group";
+import { SHOT_SIZES, shotPrompt, type ShotSize } from "./story";
+
+export type CanvasNodeType = "text" | "script" | "image" | "video" | "audio" | "note" | "group" | "shot" | "model";
 
 export const NODE_TYPE_LABEL: Record<CanvasNodeType, string> = {
   text: "文本",
@@ -18,6 +20,8 @@ export const NODE_TYPE_LABEL: Record<CanvasNodeType, string> = {
   audio: "声音",
   note: "备忘",
   group: "分组",
+  shot: "镜头",
+  model: "模型",
 };
 
 export interface CanvasNode {
@@ -54,6 +58,13 @@ export interface CanvasNode {
   storyboard?: boolean;
   /** 在分镜组里的序号。 */
   order?: number;
+  /** 镜头卡：景别和运镜。画面写在 text 里，时长写在 seconds 里，台词写在 line 里。 */
+  shotSize?: string;
+  camera?: string;
+  line?: string;
+  /** 镜头卡是从哪个剧本的哪个镜头带过来的。有这两项，画布上出的图和视频才能写回镜头表。 */
+  scriptId?: string;
+  shotId?: string;
 }
 
 export interface CanvasEdge {
@@ -83,7 +94,7 @@ export interface CanvasDoc {
   updatedAt: string;
 }
 
-type NodePatch = Partial<Pick<CanvasNode, "title" | "w" | "h" | "text" | "prompt" | "ratio" | "count" | "modelId" | "taskId" | "pick" | "src" | "storyboard" | "order" | "seconds" | "audioKind" | "voice">>;
+type NodePatch = Partial<Pick<CanvasNode, "title" | "w" | "h" | "text" | "prompt" | "ratio" | "count" | "modelId" | "taskId" | "pick" | "src" | "storyboard" | "order" | "seconds" | "audioKind" | "voice" | "shotSize" | "camera" | "line" | "scriptId" | "shotId">>;
 
 export type CanvasOp =
   | { type: "add_node"; node: CanvasNode }
@@ -106,10 +117,12 @@ const SIZE: Record<CanvasNodeType, { w: number; h: number }> = {
   audio: { w: 260, h: 200 },
   note: { w: 220, h: 120 },
   group: { w: 360, h: 260 },
+  shot: { w: 280, h: 190 },
+  model: { w: 220, h: 96 },
 };
 const PAD = 20;
 const PAD_TOP = 48;
-const PATCH_KEYS = ["title", "w", "h", "text", "prompt", "ratio", "count", "modelId", "taskId", "pick", "src", "storyboard", "order", "seconds", "audioKind", "voice"] as const;
+const PATCH_KEYS = ["title", "w", "h", "text", "prompt", "ratio", "count", "modelId", "taskId", "pick", "src", "storyboard", "order", "seconds", "audioKind", "voice", "shotSize", "camera", "line", "scriptId", "shotId"] as const;
 
 export function emptyCanvas(id: string, projectId: string, title: string, now: string): CanvasDoc {
   return { id, projectId, title, revision: 0, nodes: [], edges: [], createdAt: now, updatedAt: now };
@@ -182,7 +195,7 @@ export function normalizeOps(doc: CanvasDoc, input: unknown, makeId: () => strin
       case "add_node": {
         const from = ((op.node as Record<string, unknown> | undefined) ?? op) as Record<string, unknown>;
         const type = (from.type === "add_node" ? from.nodeType : from.type) as CanvasNodeType;
-        if (!(type in SIZE)) fail("节点类型只能是 text、script、image、video、audio、note、group。");
+        if (!(type in SIZE)) fail("节点类型只能是 text、script、image、video、audio、note、group、shot、model。");
         const size = SIZE[type];
         const patch = readPatch(from);
         const node: CanvasNode = {
@@ -349,9 +362,8 @@ export function applyOps(doc: CanvasDoc, ops: CanvasOp[], now: string): CanvasDo
     const to = byId.get(edge.to);
     if (!from || !to) throw new CanvasError("连线的一头不存在。");
     if (edge.from === edge.to) throw new CanvasError("节点不能连到自己。");
-    if (from.type !== "text" && from.type !== "image") throw new CanvasError(`“${from.title}”是${NODE_TYPE_LABEL[from.type]}，不能当上游。只有文本和图片可以。`);
-    if (to.type !== "image" && to.type !== "video" && to.type !== "audio") throw new CanvasError(`“${to.title}”是${NODE_TYPE_LABEL[to.type]}，接不了上游。图片、视频、声音节点可以。`);
-    if (to.type === "audio" && from.type !== "text") throw new CanvasError("声音节点只能接文本当上游。");
+    const problem = linkProblem(from, to);
+    if (problem) throw new CanvasError(problem);
     const key = `${edge.from}>${edge.to}`;
     if (seen.has(key) || edges.filter((e) => e.id === edge.id).length > 1) throw new CanvasError("有重复的连线。");
     seen.add(key);
@@ -405,22 +417,50 @@ export function parentsOf(doc: CanvasDoc, id: string): CanvasNode[] {
  * - @某个图片节点：换成“图 N”，N 是它在参考图里排第几张，这样可以说“把图 1 的人放进图 2 的场景”。
  * 没连上的节点 @ 了也没用，原样留着。
  */
-export function composeNode(doc: CanvasDoc, node: CanvasNode): { prompt: string; texts: CanvasNode[]; images: CanvasNode[] } {
-  const parents = parentsOf(doc, node.id);
-  const texts = parents.filter((p) => p.type === "text" && p.text?.trim());
+export function composeNode(doc: CanvasDoc, node: CanvasNode): { prompt: string; texts: CanvasNode[]; images: CanvasNode[]; frames: CanvasNode[]; shot?: CanvasNode; modelId?: string; models: Array<{ modelId: string; direct: boolean }> } {
+  const direct = parentsOf(doc, node.id);
+  // 镜头卡是“转接头”：连到镜头卡上的参考图、文本和模型卡，镜头卡下游的每个节点都用得上。
+  const shots = direct.filter((p) => p.type === "shot");
+  const seen = new Set<string>();
+  const parents = [...direct, ...shots.flatMap((s) => parentsOf(doc, s.id))].filter((p) => p.id !== node.id && !seen.has(p.id) && seen.add(p.id));
+  const texts = parents.filter((p) => (p.type === "text" || p.type === "shot") && p.text?.trim());
   const images = parents.filter((p) => p.type === "image");
+  // 模型卡：直接连在节点上的排前面。一张镜头卡上可以同时连图片模型和视频模型，下游各取各的，由调用方按种类挑。
+  const models = parents.filter((p) => p.type === "model" && p.modelId && p.modelId !== "auto").map((p) => ({ modelId: p.modelId!, direct: direct.includes(p) }));
   // 配音节点念的是 text，其余节点用的是 prompt。
   let own = (node.type === "audio" && node.audioKind !== "music" ? node.text : node.prompt)?.trim() ?? "";
   const used = new Set<string>();
+  const say = (t: CanvasNode): string => (t.type === "shot" ? shotCardText(t, node.type) : t.text!.trim());
   // 标题长的先换，免得“@角色设定”被“@角色”先吃掉一半。
   for (const parent of [...texts, ...images].sort((a, b) => b.title.length - a.title.length)) {
     const mention = `@${parent.title}`;
     if (!parent.title || !own.includes(mention)) continue;
-    own = own.split(mention).join(parent.type === "text" ? parent.text!.trim() : `图 ${images.indexOf(parent) + 1}`);
+    own = own.split(mention).join(parent.type === "image" ? `图 ${images.indexOf(parent) + 1}` : say(parent));
     used.add(parent.id);
   }
-  const prompt = [own, ...texts.filter((t) => !used.has(t.id)).map((t) => t.text!.trim())].filter(Boolean).join("\n\n");
-  return { prompt, texts, images };
+  const prompt = [own, ...texts.filter((t) => !used.has(t.id)).map(say)].filter(Boolean).join("\n\n");
+  // frames：直接连在这个节点上的图。视频节点拿它们当首帧和尾帧；经镜头卡转过来的参考图不算。
+  return { prompt, texts, images, frames: direct.filter((p) => p.type === "image"), shot: shots[0], modelId: models[0]?.modelId, models };
+}
+
+/**
+ * 镜头卡交给下游的那段话。图片节点拿到的是“景别 + 画面”，配音节点拿到的是台词（没有台词就什么都不给），
+ * 视频节点拿到的是画面（运镜和时长另外作为参数传）。
+ */
+export function shotCardText(card: CanvasNode, forType: CanvasNodeType): string {
+  const text = card.text?.trim() ?? "";
+  if (forType === "audio") return card.line?.trim() ?? "";
+  if (forType === "image" && text && (SHOT_SIZES as readonly string[]).includes(card.shotSize ?? "")) return shotPrompt({ description: text, size: card.shotSize as ShotSize });
+  return text;
+}
+
+/** 能不能从 from 连到 to。返回不能连的原因；能连返回空。 */
+export function linkProblem(from: CanvasNode, to: CanvasNode): string {
+  if (!["text", "image", "shot", "model"].includes(from.type)) return `“${from.title}”是${NODE_TYPE_LABEL[from.type]}，不能当上游。只有文本、图片、镜头卡和模型卡可以。`;
+  if (!["image", "video", "audio", "shot"].includes(to.type)) return `“${to.title}”是${NODE_TYPE_LABEL[to.type]}，接不了上游。图片、视频、声音节点和镜头卡可以。`;
+  if (to.type === "shot" && from.type === "shot") return "镜头卡不能连到另一张镜头卡上。";
+  if (to.type === "audio" && from.type === "image") return "声音节点接不了图片，只能接文本、镜头卡和模型卡。";
+  return "";
 }
 
 /** 复制出来的一小块画布：几个节点，和它们之间的连线。分组不带，节点带出来后不属于任何分组。 */
@@ -511,6 +551,8 @@ export function describeCanvas(doc: CanvasDoc, statusOf: (node: CanvasNode) => s
     const parts = [`${n.id}`, NODE_TYPE_LABEL[n.type] + (n.storyboard ? "（分镜组）" : ""), `「${n.title}」`, `位置 ${Math.round(n.x)},${Math.round(n.y)} 大小 ${Math.round(n.w)}×${Math.round(n.h)}`];
     if (n.groupId) parts.push(`在分组 ${n.groupId} 里${n.order ? `，第 ${n.order} 个` : ""}`);
     if (n.type === "text" || n.type === "note" || n.type === "script") parts.push(`内容：${clip(n.text, 120) || "空"}`);
+    if (n.type === "shot") parts.push(`画面：${clip(n.text, 120) || "空"}`, `${n.shotSize ?? "没写景别"}，${n.seconds ?? 5} 秒${n.line ? `，台词：${clip(n.line, 60)}` : ""}`);
+    if (n.type === "model") parts.push(`模型 ${n.modelId || "没选"}`);
     if (n.type === "image") parts.push(`提示词：${clip(n.prompt, 120) || "空"}`, `比例 ${n.ratio ?? "1:1"}，${n.count ?? 1} 张`, statusOf(n));
     if (n.type === "video") parts.push(`提示词：${clip(n.prompt, 120) || "空"}`, `比例 ${n.ratio ?? "16:9"}，${n.seconds ?? 5} 秒`, statusOf(n));
     if (n.type === "audio") parts.push(n.audioKind === "music" ? `音乐：${clip(n.prompt, 120) || "空"}，${n.seconds ?? 30} 秒` : `配音稿：${clip(n.text, 120) || "空"}，音色 ${n.voice || "没选"}`, statusOf(n));

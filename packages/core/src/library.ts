@@ -156,6 +156,8 @@ export type ChatItem =
   | { id: string; at: string; role: "assistant"; text: string; toolCalls?: ToolCall[] }
   | { id: string; at: string; role: "tool"; callId: string; name: string; args: Record<string, unknown>; result: string; taskId?: string; assetId?: string; plan?: PlanStep[]; proposal?: CanvasProposal }
   | { id: string; at: string; role: "look"; taskId: string }
+  /** 用户自己在对话里点出来的生成（比如拿上一张图直接做视频），不是助手调的工具。 */
+  | { id: string; at: string; role: "made"; taskId: string; text: string }
   | { id: string; at: string; role: "error"; text: string; raw?: string };
 
 export interface ChatSession {
