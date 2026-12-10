@@ -204,7 +204,7 @@ function Plan({ steps }: { steps: PlanStep[] }) {
   if (steps.length === 0) return null;
   return (
     <div className="plan">
-      <span style={{ fontSize: 12, fontWeight: 600 }}>计划</span>
+      <span style={{ fontSize: 12, fontWeight: 500 }}>计划</span>
       {steps.map((step) => (
         <div key={step.title} className="row" style={{ gap: 8, flexWrap: "nowrap" }}>
           {step.status === "completed" ? <Icon name="check" size={14} /> : <span className={`dot${step.status === "pending" ? " warn" : ""}`} style={step.status === "pending" ? { background: "#c8ccc8" } : undefined} aria-hidden="true" />}
@@ -226,7 +226,7 @@ function Proposal({ item, proposal, session, state }: { item: Extract<ChatItem, 
   return (
     <div className="plan" style={{ alignSelf: "stretch" }}>
       <div className="row between">
-        <span style={{ fontSize: 12, fontWeight: 600 }}>{proposal.status === "pending" ? `打算这样改${proposal.target === "timeline" ? "时间线" : "画布"}` : `对${proposal.target === "timeline" ? "时间线" : "画布"}的改动`}</span>
+        <span style={{ fontSize: 12, fontWeight: 500 }}>{proposal.status === "pending" ? `打算这样改${proposal.target === "timeline" ? "时间线" : "画布"}` : `对${proposal.target === "timeline" ? "时间线" : "画布"}的改动`}</span>
         <span className={`tag${proposal.status === "applied" ? " ok" : proposal.status === "pending" ? " ink" : ""}`}>{PROPOSAL_STATE[proposal.status]}</span>
       </div>
       {proposal.external && <span className="tag warn" style={{ alignSelf: "flex-start" }}>这是“{proposal.external}”从外面提的，不是内置助手</span>}

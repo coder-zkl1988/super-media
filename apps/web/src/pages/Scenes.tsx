@@ -105,7 +105,7 @@ function Editor({ script, state }: { script: Script; state: AppState }) {
     <>
       <section className="card" style={{ flex: "999 1 460px", minWidth: 0 }} aria-label={`剧本 ${script.title}`}>
         <div className="row between">
-          <input className="input" style={{ flex: "1 1 200px", fontWeight: 700, fontSize: 15 }} aria-label="剧本的名字" value={title} onChange={(e) => setTitle(e.target.value)} onBlur={() => title.trim() && title !== script.title && void save()} />
+          <input className="input" style={{ flex: "1 1 200px", fontWeight: 600, fontSize: 15 }} aria-label="剧本的名字" value={title} onChange={(e) => setTitle(e.target.value)} onBlur={() => title.trim() && title !== script.title && void save()} />
           <Seg
             label="看什么"
             value={view}
@@ -215,7 +215,7 @@ function SceneCard({ scene, index, script, paras, busy, hasChat, post }: { scene
       <div className="row between">
         <div className="row" style={{ flex: "1 1 240px" }}>
           <span className="tag ink">场 {index + 1}</span>
-          <input className="input" style={{ flex: 1, height: 32, fontWeight: 700 }} aria-label={`第 ${index + 1} 场的名字`} value={title} onChange={(e) => setTitle(e.target.value)} onBlur={() => title.trim() && title !== scene.title && edit({ title })} />
+          <input className="input" style={{ flex: 1, height: 32, fontWeight: 600 }} aria-label={`第 ${index + 1} 场的名字`} value={title} onChange={(e) => setTitle(e.target.value)} onBlur={() => title.trim() && title !== scene.title && edit({ title })} />
         </div>
         <span className="meta">
           原文第 <Num>{scene.start + 1}</Num>

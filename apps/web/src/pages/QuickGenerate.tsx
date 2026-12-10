@@ -181,7 +181,7 @@ function Recent({ tasks }: { tasks: Task[] }) {
       <div className="row between">
         <h2 className="sec-title">刚生成的</h2>
         {tasks.length > 0 && (
-          <Link to="/tasks" style={{ fontSize: 13, fontWeight: 600 }}>
+          <Link to="/tasks" style={{ fontSize: 13, fontWeight: 500 }}>
             全部任务
           </Link>
         )}
@@ -377,7 +377,7 @@ function ActiveTasks({ tasks }: { tasks: Task[] }) {
     <section className="card">
       <div className="card-head">
         <h2>任务</h2>
-        <Link to="/tasks" style={{ fontSize: 12.5, fontWeight: 600 }}>
+        <Link to="/tasks" style={{ fontSize: 12.5, fontWeight: 500 }}>
           <Num>{active.length}</Num> 个进行中
         </Link>
       </div>
