@@ -467,8 +467,15 @@ export class TimelineManager {
     return this.run(["-hide_banner", "-nostats", "-i", file, "-af", "ebur128=peak=true", "-f", "null", "-"]).then(readLoudness);
   }
 
+  /** 从视频里取一帧，缩小成 JPEG。取不出来返回 null。 */
+  grabFrame(file: string, at: number, width = 512): Promise<Buffer | null> {
+    return new Promise((resolve) => {
+      execFile(this.bin.ffmpeg, ["-hide_banner", "-loglevel", "error", "-ss", String(at), "-i", file, "-frames:v", "1", "-vf", `scale=${width}:-2`, "-q:v", "6", "-f", "image2pipe", "-c:v", "mjpeg", "-"], { timeout: 30_000, encoding: "buffer", maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => resolve(error || stdout.length === 0 ? null : stdout));
+    });
+  }
+
   /** 跑一次 ffmpeg，拿它说的话。失败了返回空字符串。 */
-  private run(args: string[]): Promise<string> {
+  run(args: string[]): Promise<string> {
     return new Promise((resolve) => {
       execFile(this.bin.ffmpeg, args, { timeout: 600_000, maxBuffer: 256 * 1024 * 1024 }, (error, _stdout, stderr) => resolve(error ? "" : String(stderr)));
     });

@@ -303,7 +303,8 @@ function Bin({ timeline, state, time }: { timeline: Timeline; state: AppState; t
   const generated = state.tasks
     .filter((t) => t.projectId === timeline.projectId && t.status === "succeeded")
     .flatMap((t) => t.outputs.map((o, i) => ({ url: o.url, kind: o.kind ?? "image", name: `${t.request.prompt.slice(0, 14)}${t.outputs.length > 1 ? ` ${i + 1}` : ""}` })));
-  const items = [...uploaded, ...generated].filter((item) => item.kind === filter).slice(0, 40);
+  const stock = state.footage.filter((f) => f.projectId === timeline.projectId).map((f) => ({ url: f.url, kind: "video", name: `${f.query.slice(0, 12)}（${f.author}）` }));
+  const items = [...uploaded, ...stock, ...generated].filter((item) => item.kind === filter).slice(0, 40);
   const add = (item: { url: string; name: string }, atPlayhead: boolean) => action.run(() => call("POST", `/api/timelines/${timeline.id}/media`, { src: item.url, name: item.name, start: atPlayhead ? Math.round(time * 100) / 100 : undefined }));
 
   return (

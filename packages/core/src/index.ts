@@ -19,3 +19,7 @@ export * from "./transcript";
 export * from "./delivery";
 export * from "./motion";
 export * from "./motion";
+export * from "./director";
+export * from "./reference";
+export * from "./expr";
+export * from "./stock";

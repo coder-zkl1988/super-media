@@ -36,6 +36,9 @@ import { StoryManager } from "./story";
 import { TimelineManager } from "./timeline";
 import { TranscriptManager } from "./transcript";
 import { LocalizeManager } from "./localize";
+import { DirectorManager } from "./director";
+import { ReferenceManager } from "./reference";
+import { StockManager } from "./stock";
 
 export interface AppOptions {
   dataDir: string;
@@ -46,13 +49,15 @@ export interface AppOptions {
   pollMs?: number;
   /** ffmpeg 和 ffprobe 的命令名或路径。不给就用环境里的。 */
   bin?: { ffmpeg: string; ffprobe: string };
+  /** 免费素材站的地址。只在测试里换成假的。 */
+  stock?: { pexels?: string; pixabay?: string };
 }
 
 type Handler = (ctx: { req: IncomingMessage; res: ServerResponse; params: Record<string, string>; body: unknown }) => Promise<unknown> | unknown;
 
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
-export function createApp(options: AppOptions): { server: Server; store: Store; tasks: TaskManager; chats: ChatManager; canvases: CanvasManager; story: StoryManager; timelines: TimelineManager; localize: LocalizeManager; ready: Promise<void> } {
+export function createApp(options: AppOptions): { server: Server; store: Store; tasks: TaskManager; chats: ChatManager; canvases: CanvasManager; story: StoryManager; timelines: TimelineManager; localize: LocalizeManager; director: DirectorManager; ready: Promise<void> } {
   const store = new Store(options.dataDir);
   const { skills, problems } = loadSkills(options.skillsDir);
   for (const problem of problems) console.warn(`技能文件有问题，已跳过：${problem}`);
@@ -63,6 +68,9 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
   const story = new StoryManager(store, tasks, () => skills, canvases);
   const transcripts = new TranscriptManager(store, tasks, timelines, () => skills);
   const localize = new LocalizeManager(store, tasks, timelines, () => skills);
+  const director = new DirectorManager(store, tasks, story, timelines, () => skills);
+  const references = new ReferenceManager(store, tasks, timelines, director, () => skills);
+  const stock = new StockManager(store, tasks, timelines, options.stock);
   const ready = timelines.detect();
   const routes: Array<{ method: string; pattern: RegExp; keys: string[]; handler: Handler }> = [];
 
@@ -92,6 +100,10 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     transcribing: transcripts.busy,
     /** 正在按字幕配音的时间线和进度。 */
     dubbing: localize.status,
+    productions: store.data.productions.map((p) => ({ ...p, spent: director.spent(p) })),
+    references: store.data.references,
+    footage: store.data.footage,
+    stock: stock.status(),
     timelineUndo: store.data.timelines.filter((t) => timelines.canUndo(t.id)).map((t) => t.id),
     /** 这台电脑上有没有 ffmpeg。没有就不能导出。 */
     ffmpeg: timelines.ffmpeg,
@@ -514,6 +526,27 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     saved();
     return project;
   });
+  on("POST", "/api/productions", ({ body }) => {
+    const input = asObject(body);
+    const ref = typeof input.reference === "object" && input.reference !== null ? (input.reference as Record<string, unknown>) : null;
+    return director.create({ projectId: text(input.projectId), brief: text(input.brief), seconds: Number(input.seconds), ratio: typeof input.ratio === "string" ? input.ratio : "16:9", voice: typeof input.voice === "string" ? input.voice : "", reference: ref ? { id: text(ref.id), approach: text(ref.approach) } : undefined });
+  });
+  on("POST", "/api/productions/:id/decide", ({ params, body }) => director.decide(params.id!, asObject(body)));
+  on("POST", "/api/productions/:id/stop", ({ params }) => director.stop(params.id!));
+  on("POST", "/api/productions/:id/resume", ({ params }) => director.resume(params.id!));
+  on("DELETE", "/api/productions/:id", ({ params }) => (director.remove(params.id!), { ok: true }));
+  on("POST", "/api/references", ({ body }) => {
+    const input = asObject(body);
+    return references.analyze({ projectId: text(input.projectId), src: text(input.src), name: typeof input.name === "string" ? input.name : "", note: typeof input.note === "string" ? input.note : "" });
+  });
+  on("DELETE", "/api/references/:id", ({ params }) => (references.remove(params.id!), { ok: true }));
+  on("PUT", "/api/stock/:provider/key", ({ params, body }) => (stock.setKey(params.provider!, typeof asObject(body).key === "string" ? (asObject(body).key as string) : ""), stock.status()));
+  on("POST", "/api/stock/search", ({ body }) => {
+    const input = asObject(body);
+    return stock.search({ provider: text(input.provider), query: text(input.query), orientation: typeof input.orientation === "string" ? input.orientation : "any" });
+  });
+  on("POST", "/api/stock/import", ({ body }) => stock.import({ projectId: text(asObject(body).projectId), provider: text(asObject(body).provider), id: text(asObject(body).id) }));
+  on("DELETE", "/api/footage/:id", ({ params }) => (stock.remove(params.id!), { ok: true }));
   on("POST", "/api/exports/:id/cancel", ({ params }) => (timelines.cancelExport(params.id!), { ok: true }));
   on("DELETE", "/api/exports/:id", ({ params }) => (timelines.removeExport(params.id!), { ok: true }));
 
@@ -656,7 +689,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     });
   }
 
-  return { server, store, tasks, chats, canvases, story, timelines, localize, ready };
+  return { server, store, tasks, chats, canvases, story, timelines, localize, director, ready };
 }
 
 function loadSkills(dir: string): { skills: Skill[]; problems: string[] } {

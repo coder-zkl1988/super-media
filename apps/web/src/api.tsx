@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
-import type { Asset, CanvasDoc, ChatSession, ModelRecord, Script, Timeline, Transcript, Project, Provider, Settings, Task } from "@super-media/core";
+import type { Asset, CanvasDoc, ChatSession, Footage, ModelRecord, Production, Reference, Script, StockProvider, Timeline, Transcript, Project, Provider, Settings, Task } from "@super-media/core";
 
 export interface AppState {
   providers: Array<Provider & { keyHint: string }>;
@@ -20,6 +20,13 @@ export interface AppState {
   /** 正在识别的素材文件。 */
   transcribing: string[];
   /** 正在按字幕配音的时间线和进度。 */
+  /** 导演模式的每一次制作。spent 是到现在实际花的钱。 */
+  productions: Array<Production & { spent: number }>;
+  references: Reference[];
+  /** 从免费素材站导进来的视频。 */
+  footage: Footage[];
+  /** 素材站的密钥填了没有（只有提示，没有密钥本身）。 */
+  stock: Record<StockProvider, { hint: string }>;
   dubbing: Array<{ timelineId: string; done: number; total: number; running: boolean; notes: string[]; error?: string }>;
   timelineUndo: string[];
   /** 这台电脑上有没有 ffmpeg。没有就不能导出。 */

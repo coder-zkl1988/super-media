@@ -51,7 +51,7 @@ test("导出后核对：一项一项列出来，不对的说清楚要的是什�
 function recorder(): Pen & { log: string[] } {
   const log: string[] = [];
   const pen = { log, fillStyle: "", strokeStyle: "", lineWidth: 1, font: "", textAlign: "", textBaseline: "", globalAlpha: 1 } as Pen & { log: string[] };
-  for (const name of ["save", "restore", "beginPath", "rect", "arc", "clip", "fill", "stroke", "fillRect", "fillText"] as const) {
+  for (const name of ["save", "restore", "beginPath", "rect", "arc", "clip", "fill", "stroke", "fillRect", "fillText", "moveTo", "lineTo"] as const) {
     (pen as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => void log.push(`${name}(${args.map((a) => (typeof a === "number" ? Math.round(a * 100) / 100 : a)).join(",")}) a=${Math.round(pen.globalAlpha * 100) / 100} ${name.startsWith("fill") ? String(pen.fillStyle) : ""}`);
   }
   pen.measureText = (text: string) => ({ width: text.length * 20 });

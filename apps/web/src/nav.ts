@@ -27,10 +27,10 @@ export const AREAS: Area[] = [
   {
     label: "导演",
     screens: [
-      { path: "/director", label: "制作看板", phase: 9, will: ["一句话成片，按研究、提案、脚本、素材、剪辑、合成走", "每个要你拍板的地方停下来等你", "花费和决定都留记录"] },
-      { path: "/director/reference", label: "拆参考片", phase: 9, will: ["拆出镜头切点、节拍和能量曲线", "给出留下什么、换掉什么", "三个差异化做法各带估价"] },
-      { path: "/director/footage", label: "找素材", phase: 9, will: ["按画面意思找免费素材", "标明授权并自动生成署名清单"] },
-      { path: "/director/special", label: "专项画面", phase: 9, will: ["3D 场景", "公式和图形动画", "代码动画", "手绘小剧场"] },
+      { path: "/director", label: "制作看板" },
+      { path: "/director/reference", label: "拆参考片" },
+      { path: "/director/footage", label: "找素材" },
+      { path: "/director/special", label: "专项画面" },
     ],
   },
   {

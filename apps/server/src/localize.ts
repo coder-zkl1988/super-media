@@ -1,4 +1,4 @@
-import { StoryError, assembleSystemPrompt, extractJson, readTranslation, selectModel, translateMessage, type Clip, type Skill, type Timeline } from "@super-media/core";
+import { StoryError, assembleSystemPrompt, extractJson, footageCredit, readTranslation, selectModel, translateMessage, type Clip, type Skill, type Timeline } from "@super-media/core";
 import { ApiError, chat } from "./openai";
 import type { Store } from "./store";
 import { RequestError, type TaskManager } from "./tasks";
@@ -138,11 +138,17 @@ export class LocalizeManager {
     const name = (modelId: string) => models.find((m) => m.id === modelId)?.name ?? modelId.split(":").slice(1).join(":") ?? modelId;
     const KIND = { image: "图片", video: "视频", speech: "配音", music: "音乐和音效", voice: "克隆的声音" } as const;
     const rows = new Map<string, Set<string>>();
+    const footage = new Set<string>();
     let own = 0;
     for (const clip of timeline.clips) {
       if (clip.kind === "text") continue;
       if (clip.motion) continue;
       const task = this.tasks.tasks.find((t) => t.outputs.some((o) => o.url === clip.src));
+      const stock = this.store.data.footage.find((f) => f.url === clip.src);
+      if (stock) {
+        footage.add(footageCredit(stock));
+        continue;
+      }
       if (!task) {
         own += 1;
         continue;
@@ -159,6 +165,7 @@ export class LocalizeManager {
     const heard = new Set(timeline.clips.map((c) => c.src));
     const asr = [...new Set(transcripts.filter((t) => heard.has(t.src)).map((t) => name(t.modelId)))];
     if (asr.length) lines.push(`- 语音识别（字幕），模型 ${asr.join("、")}`);
+    if (footage.size) lines.push("", "用到的免费素材（要不要署名、能不能商用，以素材站当时的许可条款为准）：", ...[...footage].map((line) => `- ${line}`));
     if (own) lines.push("", `另有 ${own} 个片段是导入的文件，来源和授权需要你自己确认。`);
     lines.push("", "这份清单只列了模型，不代表素材的版权归属。各平台对 AI 生成内容的标注要求不一样，发布前看一下平台的规定。");
     return lines.join("\n");
