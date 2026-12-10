@@ -164,6 +164,24 @@ test("长内容切短片：模型只回行号，核对过的才留下；另存�
     assert.deepEqual([made.data.title, made.data.clips.length, made.data.clips[0].start, made.data.clips[0].offset, made.data.clips[0].duration], ["保暖三件事", 1, 0, 0.85, 8.45], "前后各留一点气口");
     assert.equal((await t.get()).clips[0]!.duration, 20, "原来的时间线不动");
     assert.equal((await t.state()).timelines.length, 2);
+
+    // 一次做好几条，换成竖屏：画面放大到铺满（这里没有 ffprobe，按原时间线的宽高算），不留黑边。
+    const shorts = (body: Record<string, unknown>) => t.api("POST", `/api/timelines/${t.timeline.id}/shorts`, { clipId: clip.id, ...body });
+    const tall = await shorts({ ratio: "9:16", picks: [{ from: 1, to: 9, title: "保暖三件事" }, { from: 10, to: 15, title: "帐篷和头灯" }] });
+    assert.equal(tall.status, 200, JSON.stringify(tall.data));
+    assert.deepEqual(
+      tall.data.map((x: Timeline) => [x.title, x.width, x.height, x.clips[0]!.offset, x.clips[0]!.keys.scale]),
+      [
+        ["保暖三件事", 1080, 1920, 0.85, [{ t: 0, v: 3.16 }]],
+        ["帐篷和头灯", 1080, 1920, 9.85, [{ t: 0, v: 3.16 }]],
+      ],
+    );
+    const same = await shorts({ ratio: "2:1", picks: [{ from: 1, to: 9, title: "原样" }] });
+    assert.deepEqual([same.data[0].width, same.data[0].height, same.data[0].clips[0].keys], [1920, 1080, {}], "不认识的画幅当作和原来一样");
+    assert.match((await shorts({ ratio: "9:16", picks: [] })).data.error, /先挑出要做成短片的段落/);
+    assert.match((await shorts({ ratio: "9:16", picks: Array.from({ length: 9 }, () => ({ from: 1, to: 2 })) })).data.error, /最多做 8 条/);
+    assert.match((await shorts({ ratio: "9:16", picks: [{ from: 5, to: 2 }] })).data.error, /起止时间不对/);
+    assert.equal((await t.state()).timelines.length, 5);
   } finally {
     t.close();
   }

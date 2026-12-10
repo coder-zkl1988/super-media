@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import {
   STAGES,
+  frameLookMessage,
+  readFrameLooks,
   StoryError,
   assembleSystemPrompt,
   estimateCost,
@@ -197,9 +200,10 @@ export class DirectorManager {
     if (p.status !== "working" || !this.store.data.productions.includes(p) || this.abort.signal.aborted) throw new Stopped();
   }
 
-  private chatModel(): { model: ModelRecord; endpoint: { baseUrl: string; apiKey: string } } | null {
+  private chatModel(vision = false): { model: ModelRecord; endpoint: { baseUrl: string; apiKey: string } } | null {
     const { models, settings, providers } = this.store.data;
-    const model = selectModel(models, { category: "chat", mode: "text", preference: settings.preference.chat }).chosen?.model;
+    const pool = vision ? models.filter((m) => m.modes.includes("vision")) : models;
+    const model = selectModel(pool, { category: "chat", mode: vision ? "vision" : "text", preference: settings.preference.chat }).chosen?.model;
     const provider = model && providers.find((x) => x.id === model.providerId);
     const apiKey = model && this.store.key(model.providerId);
     return model && provider && apiKey ? { model, endpoint: { baseUrl: provider.baseUrl, apiKey } } : null;
@@ -564,10 +568,46 @@ export class DirectorManager {
       const moves = clips.some((c) => c.kind === "video");
       p.review = await this.timelines.finalReview(record.url!, length, audible, moves).catch((): Production["review"] => ({ frames: [], checks: [], skipped: "自检的时候出了错，没查成。" }));
       this.alive(p);
+      await this.lookAtFrames(p, this.story.find(p.scriptId!));
+      this.alive(p);
       const bad = p.review!.checks.filter((c) => !c.ok);
-      this.note(p, bad.length || p.review!.skipped ? "problem" : "auto", p.review!.skipped ? `成片自检：${p.review!.skipped}` : bad.length ? `成片自检查出 ${bad.length} 处：${bad.map((c) => `${c.label}——${c.note}`).join("；")}。抽了 ${p.review!.frames.length} 帧放在下面，自己再看一眼。` : `成片自检：没有黑屏${moves ? "、没有卡住的画面" : ""}${audible ? "、没有长时间没声音" : ""}。抽了 ${p.review!.frames.length} 帧放在下面。这只查了机器能查的，画面对不对还得你自己看。`);
+      this.note(p, bad.length || p.review!.skipped ? "problem" : "auto", p.review!.skipped ? `成片自检：${p.review!.skipped}` : bad.length ? `成片自检查出 ${bad.length} 处：${bad.map((c) => `${c.label}——${c.note}`).join("；")}。抽了 ${p.review!.frames.length} 帧放在下面，自己再看一眼。` : `成片自检：没有黑屏${moves ? "、没有卡住的画面" : ""}${audible ? "、没有长时间没声音" : ""}。抽了 ${p.review!.frames.length} 帧放在下面。${p.review!.lookedBy ? (p.review!.frames.some((f) => f.look?.ok === false) ? `${p.review!.lookedBy} 看了这几帧，觉得有不对的，见上一条。` : `${p.review!.lookedBy} 看了这几帧，没看出问题；它只看了这几帧，也会看错。`) : "画面对不对还得你自己看。"}`);
       p.status = "done";
     }
+  }
+
+  /**
+   * 让能看图的模型看自检抽出来的几帧：每帧按它在时间线上落在哪个镜头，告诉模型这里应该是什么。
+   * 没有能看图的模型、或者问的时候出了错，都只记下原因，不算这次制作失败。
+   */
+  private async lookAtFrames(p: Production, script: Script): Promise<void> {
+    const review = p.review;
+    if (!review || review.frames.length === 0) return;
+    const pictures = this.timelines.find(p.timelineId!).clips.filter((c) => c.trackId === "v1");
+    for (const frame of review.frames) {
+      const clip = pictures.find((c) => frame.at >= c.start && frame.at < c.start + c.duration);
+      const shot = clip ? script.shots[Number.parseInt(clip.name, 10) - 1] : undefined;
+      frame.expect = shot ? `${shot.description}${shot.size ? `（${shot.size}）` : ""}` : "";
+    }
+    const picked = this.chatModel(true);
+    if (!picked) {
+      review.lookSkipped = "没有能看图的对话模型，抽出来的帧没让模型看。接一个能看图的模型并点“测一下”，下次会让它看。";
+      return;
+    }
+    this.step(p, "正在让模型看抽出来的帧");
+    try {
+      const images = review.frames.map((f) => ({ type: "image_url" as const, image_url: { url: `data:image/jpeg;base64,${readFileSync(this.tasks.mediaFile(f.url)).toString("base64")}` } }));
+      const system = assembleSystemPrompt({ models: this.store.data.models, skills: this.skills(), task: "看成片里抽出来的几帧，逐张说有没有看得见的毛病" });
+      const answer = (await chat(picked.endpoint, picked.model.name, [{ role: "system", content: system }, { role: "user", content: [{ type: "text", text: frameLookMessage(review.frames.map((f) => ({ at: f.at, expect: f.expect ?? "" }))) }, ...images] }], { timeoutMs: 180_000 })).text;
+      const looks = readFrameLooks(extractJson(answer), review.frames.length);
+      review.frames.forEach((f, i) => (f.look = looks[i]));
+      review.lookedBy = picked.model.name;
+      const bad = review.frames.filter((f) => f.look?.ok === false);
+      if (bad.length) this.note(p, "problem", `${picked.model.name} 看了抽出来的 ${review.frames.length} 帧，觉得有 ${bad.length} 帧不对：${bad.map((f) => `第 ${f.at} 秒——${f.look!.note}`).join("；")}。模型也会看错，自己再看一眼。`);
+    } catch (error) {
+      review.lookSkipped = `让模型看抽出来的帧时出了错，没看成：${error instanceof Error ? error.message : String(error)}`;
+    }
+    this.changed(p);
   }
 
   /** 等剧本那边后台的活干完。 */

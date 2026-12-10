@@ -16,6 +16,9 @@ const LIMIT = 24 * 1024 * 1024;
  * 识别不在本机做，发给用户接的语音识别模型（通用的 /audio/transcriptions），要它带回每个词的时间。
  * 结果按素材文件存，同一段素材不管剪成几段、放在哪都能复用，不用重新识别、重新花钱。
  */
+/** 切条时能换成的画幅。same 是和原来一样。 */
+const SHORT_RATIOS = ["same", "9:16", "3:4", "1:1", "16:9"];
+
 export class TranscriptManager {
   private running = new Set<string>();
 
@@ -139,8 +142,31 @@ export class TranscriptManager {
     return picks;
   }
 
-  /** 把片段里的一段素材另存成一条新的时间线。原来的时间线不动。 */
-  short(timelineId: string, clipId: string, range: Range, title: string): Timeline {
+  /**
+   * 长视频切条：挑中的几段各自另存成一条新的时间线，画幅可以换（比如竖屏 9:16）。
+   * 换画幅时画面取中间放大到铺满，不留黑边；放大多少按素材本身的宽高算。
+   */
+  async shorts(timelineId: string, clipId: string, picks: Array<Range & { title: string }>, ratio: string): Promise<Timeline[]> {
+    if (picks.length === 0) throw new RequestError("先挑出要做成短片的段落。");
+    if (picks.length > 8) throw new RequestError("一次最多做 8 条。");
+    const timeline = this.timelines.find(timelineId);
+    const clip = timeline.clips.find((c) => c.id === clipId);
+    if (!clip || !clip.sourceDuration) throw new RequestError("找不到这个片段。");
+    const target = SHORT_RATIOS.includes(ratio) ? ratio : "same";
+    let cover = 1;
+    if (target !== "same") {
+      const info = await this.timelines.probe(clip.src).catch(() => null);
+      const [w, h] = target.split(":").map(Number) as [number, number];
+      const have = info?.width && info.height ? info.width / info.height : timeline.width / timeline.height;
+      const want = w / h;
+      cover = Math.round((have > want ? have / want : want / have) * 1000) / 1000;
+    }
+    for (const p of picks) if (!(Number.isFinite(p.from) && Number.isFinite(p.to) && p.to > p.from)) throw new RequestError("有一段的起止时间不对。");
+    return picks.map((p) => this.short(timelineId, clipId, p, p.title, target === "same" ? undefined : { ratio: target, cover }));
+  }
+
+  /** 把片段里的一段素材另存成一条新的时间线。原来的时间线不动。frame 给了就换成那个画幅，画面放大 cover 倍铺满。 */
+  short(timelineId: string, clipId: string, range: Range, title: string, frame?: { ratio: string; cover: number }): Timeline {
     const timeline = this.timelines.find(timelineId);
     const clip = timeline.clips.find((c) => c.id === clipId);
     if (!clip || !clip.sourceDuration) throw new RequestError("找不到这个片段。");
@@ -149,8 +175,9 @@ export class TranscriptManager {
     const from = Math.max(clip.offset, range.from - 0.15);
     const to = Math.min(clip.offset + sourceUsed(clip), range.to + 0.3);
     if (!(to - from > 0.5)) throw new RequestError("这一段不在这个片段用到的素材里。");
-    const made = this.timelines.create(timeline.projectId, title, `${timeline.width}:${timeline.height}`);
+    const made = this.timelines.create(timeline.projectId, title, frame?.ratio ?? `${timeline.width}:${timeline.height}`);
     const round = (n: number) => Math.round(n * 1000) / 1000;
-    return this.timelines.apply(made.id, [{ type: "add_clip", clip: { ...clip, id: `clip-${randomUUID().slice(0, 8)}`, trackId: clip.kind === "audio" ? "a1" : "v1", start: 0, offset: round(from), duration: round((to - from) / speed), keys: {}, fadeIn: 0, fadeOut: 0, transition: { type: "none", duration: clip.transition.duration } } }]);
+    const keys = frame && frame.cover > 1.001 && clip.kind !== "audio" ? { scale: [{ t: 0, v: Math.min(8, frame.cover) }] } : {};
+    return this.timelines.apply(made.id, [{ type: "add_clip", clip: { ...clip, id: `clip-${randomUUID().slice(0, 8)}`, trackId: clip.kind === "audio" ? "a1" : "v1", start: 0, offset: round(from), duration: round((to - from) / speed), keys, fadeIn: 0, fadeOut: 0, transition: { type: "none", duration: clip.transition.duration } } }]);
   }
 }

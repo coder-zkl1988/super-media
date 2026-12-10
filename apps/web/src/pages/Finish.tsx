@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Link } from "react-router";
+import { Link, useNavigate } from "react-router";
 import {
   GRADE_KEYS,
   TONE_KEYS,
@@ -31,12 +31,13 @@ import {
   type Clip,
   type Grade,
   type Highlight,
+  type Transcript,
   type Timeline,
   type Track,
   type TrackFx,
   type Word,
 } from "@super-media/core";
-import { call, upload, useAction, type AppState } from "../api";
+import { call, upload, useAction, type AppState, type ExportRecord } from "../api";
 import { ErrorNote, Num, Seg, Sticker } from "../ui";
 import { Preview, fmt, gradeMatrix, renderText, usePlayback, useTimelinePick } from "./Edit";
 
@@ -112,6 +113,23 @@ function StageBody({ timeline, timelines, state, onPick, children, below }: { ti
 }
 
 /* ───────────────────────── 文字剪辑 ───────────────────────── */
+
+/** 字幕行变成时间线操作：一条新的“字幕”轨，每行在浏览器里画成一张透明图再传上去。 */
+async function subtitleOps(lines: Array<{ text: string; start: number; end: number }>, width: number, height: number): Promise<unknown[]> {
+  if (lines.length > 200) throw new Error("字幕超过 200 行了。先把片子切短一点再加。");
+  const trackId = `v-sub-${Math.random().toString(36).slice(2, 8)}`;
+  const ops: unknown[] = [{ type: "add_track", kind: "video", id: trackId, name: "字幕" }];
+  // 竖屏的画面窄，字放大一点、行短一点（行长在断行时就定了）。
+  const size = Math.round(Math.min(width, height) / 22);
+  for (const [i, line] of lines.entries()) {
+    const text = { content: line.text, size, color: "#ffffff", position: "bottom" as const };
+    const saved = await upload(await renderText(text, width, height));
+    // 一行字幕最晚显示到下一行开始，免得两行叠在一起。
+    const end = Math.min(line.end, lines[i + 1]?.start ?? Infinity);
+    ops.push({ type: "add_clip", kind: "text", src: saved.url, trackId, start: line.start, duration: Math.max(0.2, Math.round((end - line.start) * 1000) / 1000), name: line.text.slice(0, 12), text });
+  }
+  return ops;
+}
 
 export function TranscriptPage() {
   return (
@@ -197,17 +215,7 @@ function TranscriptPanel({ timeline, state, play }: { timeline: Timeline; state:
   const lines = pieces.flatMap((piece) => subtitleLines(words.filter((w) => w.piece === piece)).map((l) => ({ text: l.text, start: toTimeline(piece, l.start), end: toTimeline(piece, l.end) })));
   const addSubtitles = () =>
     action.run(async () => {
-      if (lines.length > 200) throw new Error("字幕超过 200 行了。先把片子切短一点再加。");
-      const trackId = `v-sub-${Math.random().toString(36).slice(2, 8)}`;
-      const ops: unknown[] = [{ type: "add_track", kind: "video", id: trackId, name: "字幕" }];
-      for (const [i, line] of lines.entries()) {
-        const text = { content: line.text, size: 48, color: "#ffffff", position: "bottom" as const };
-        const saved = await upload(await renderText(text, timeline.width, timeline.height));
-        // 一行字幕最晚显示到下一行开始，免得两行叠在一起。
-        const end = Math.min(line.end, lines[i + 1]?.start ?? Infinity);
-        ops.push({ type: "add_clip", kind: "text", src: saved.url, trackId, start: line.start, duration: Math.max(0.2, Math.round((end - line.start) * 1000) / 1000), name: line.text.slice(0, 12), text });
-      }
-      await call("POST", `/api/timelines/${timeline.id}/ops`, { ops });
+      await call("POST", `/api/timelines/${timeline.id}/ops`, { ops: await subtitleOps(lines, timeline.width, timeline.height) });
     });
   const downloadSrt = () => {
     const link = document.createElement("a");
@@ -361,6 +369,125 @@ function TranscriptPanel({ timeline, state, play }: { timeline: Timeline; state:
           </div>
         </>
       )}
+      <div className="hr" />
+      <ShortsFlow timeline={timeline} state={state} src={src} clip={longest} modelId={modelId} canTranscribe={models.length > 0} />
+    </div>
+  );
+}
+
+/**
+ * 长视频切条，一步做完：没识别过的先识别，让对话模型挑几段，每段另存成一条新时间线（可以换成竖屏），
+ * 配上字幕，再一条条导出。字幕在浏览器里画，所以做到“导出”之前要停在这个页面；导出是在后台做的。
+ */
+function ShortsFlow({ timeline, state, src, clip, modelId, canTranscribe }: { timeline: Timeline; state: AppState; src: string; clip: Clip; modelId: string; canTranscribe: boolean }) {
+  const [count, setCount] = useState(3);
+  const [ratio, setRatio] = useState("9:16");
+  const [captions, setCaptions] = useState(true);
+  const [step, setStep] = useState("");
+  const [made, setMade] = useState<Array<{ id: string; title: string; exportId?: string }>>([]);
+  const action = useAction();
+  const navigate = useNavigate();
+  const hasChat = state.models.some((m) => m.category === "chat" && m.enabled);
+  const known = state.transcripts.find((t) => t.src === src);
+  const blocked = !hasChat ? "挑段落要一个对话模型。" : !known && !canTranscribe ? "还没有能做语音识别的模型。" : null;
+
+  const go = () =>
+    action.run(async () => {
+      setMade([]);
+      try {
+        const transcript = known ?? (setStep("1/5 正在识别这段声音…"), await call<Transcript>("POST", "/api/transcripts", { src, ...(modelId ? { modelId } : {}) }));
+        setStep("2/5 正在让对话模型挑段落…");
+        const picks = (await call<Highlight[]>("POST", `/api/timelines/${timeline.id}/highlights`, { clipId: clip.id })).slice(0, count);
+        setStep(`3/5 正在另存成 ${picks.length} 条时间线…`);
+        const shorts = await call<Timeline[]>("POST", `/api/timelines/${timeline.id}/shorts`, { clipId: clip.id, ratio, picks: picks.map((h) => ({ from: h.from, to: h.to, title: h.title })) });
+        const list: Array<{ id: string; title: string; exportId?: string }> = shorts.map((t) => ({ id: t.id, title: t.title }));
+        setMade([...list]);
+        if (captions) {
+          for (const [i, short] of shorts.entries()) {
+            setStep(`4/5 正在配字幕（${i + 1}/${shorts.length}）…`);
+            const piece = short.clips[0]!;
+            // 竖屏的画面窄，一行少放几个字。
+            const narrow = short.width < short.height;
+            const lines = subtitleLines(wordsInClip(piece, transcript.words), narrow ? 11 : 16).map((l) => ({ text: l.text, start: toTimeline(piece, l.start), end: toTimeline(piece, l.end) }));
+            if (lines.length) await call("POST", `/api/timelines/${short.id}/ops`, { ops: await subtitleOps(lines, short.width, short.height) });
+          }
+        }
+        for (const [i, short] of shorts.entries()) {
+          setStep(`5/5 正在交给后台导出（${i + 1}/${shorts.length}）…`);
+          const record = await call<ExportRecord>("POST", `/api/timelines/${short.id}/export`, {});
+          list[i] = { ...list[i]!, exportId: record.id };
+          setMade([...list]);
+        }
+        setStep("");
+      } catch (error) {
+        setStep("");
+        throw error;
+      }
+    });
+
+  return (
+    <div className="stack">
+      <span className="name">长视频切条，一步做完</span>
+      <span className="meta">
+        识别（识别过的不再识别）→ 让对话模型从{clip.name}里挑几段 → 每段另存成一条新时间线{ratio === "same" ? "" : `、换成 ${ratio}（画面取中间放大铺满，两边会裁掉）`}
+        {captions ? " → 按识别出的字配上字幕" : ""} → 交给后台导出。配字幕时要停在这个页面；交给后台以后可以走开。这一条时间线不动。
+      </span>
+      <div className="row">
+        <label className="pill">
+          做几条
+          <select value={count} onChange={(e) => setCount(Number(e.target.value))}>
+            {[1, 2, 3, 4, 5].map((n) => (
+              <option key={n} value={n}>
+                {n} 条
+              </option>
+            ))}
+          </select>
+        </label>
+        <Seg label="画幅" value={ratio} onChange={setRatio} small options={[{ value: "9:16", label: "竖屏 9:16" }, { value: "3:4", label: "3:4" }, { value: "1:1", label: "1:1" }, { value: "same", label: "和原来一样" }]} />
+        <label className="pill">
+          <input type="checkbox" checked={captions} onChange={(e) => setCaptions(e.target.checked)} />
+          配字幕
+        </label>
+        <button type="button" className="btn primary sm" disabled={action.busy || !!blocked} onClick={() => void go()}>
+          {action.busy ? "正在做…" : "开始切条"}
+        </button>
+      </div>
+      {blocked && <span className="meta">{blocked}</span>}
+      {step && <span className="meta">{step}</span>}
+      <ErrorNote error={action.error} />
+      {made.map((m) => {
+        const record = state.exports.find((e) => e.id === m.exportId);
+        return (
+          <div key={m.id} className="row between" style={{ padding: "6px 10px", borderRadius: 8, background: "var(--surface)" }}>
+            <span className="name">{m.title}</span>
+            <span className="row" style={{ gap: 6 }}>
+              {!record ? (
+                <span className="meta">{m.exportId ? "排队导出" : "还没导出"}</span>
+              ) : record.status === "succeeded" && record.url ? (
+                <a className="btn sm" href={record.url} download={`${m.title}.mp4`}>
+                  下载
+                </a>
+              ) : (
+                <span className="meta">{record.status === "failed" ? `导出没成：${record.error?.message ?? ""}` : record.status === "cancelled" ? "导出取消了" : `导出 ${record.progress}%`}</span>
+              )}
+              <button
+                type="button"
+                className="btn quiet sm"
+                onClick={() => {
+                  try {
+                    localStorage.setItem("super-media.timeline", m.id);
+                  } catch {
+                    // 记不住就让剪辑页自己挑最新的那条。
+                  }
+                  navigate("/edit");
+                }}
+              >
+                去剪辑里看
+              </button>
+            </span>
+          </div>
+        );
+      })}
     </div>
   );
 }

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createServer, type Server } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,6 +10,9 @@ import type { Asset, Task } from "@super-media/core";
 import { createApp } from "../src/app";
 import { solidPng } from "../src/png";
 import { stubMp4, toneWav } from "../src/sample";
+import { readImageInfo } from "@super-media/core";
+
+const hasFfmpeg = spawnSync("ffmpeg", ["-version"]).status === 0 && spawnSync("ffprobe", ["-version"]).status === 0;
 
 /** 假接口：/videos 协议、火山方舟协议、配音、一个要自己写格式的音乐接口、放大、克隆声音。 */
 const calls: Array<{ method: string; path: string; type: string; raw: string; json: any }> = [];
@@ -643,5 +647,51 @@ test("程序关掉时正在跑的流程：重新打开后标成停了，可以�
     assert.equal((await again.api("POST", `/api/recipes/${recipe.id}/run`, { projectId: again.projectId })).status, 200);
   } finally {
     again.close();
+  }
+});
+
+test("改一帧，套用整段，一步做完：取出那一帧去改，改好了自动接着套用整段；改图没成就不接", { skip: !hasFfmpeg && "这台机器没有 ffmpeg" }, async () => {
+  const t = await boot();
+  try {
+    const clip = await t.upload(execFileSync("ffmpeg", ["-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=3", "-pix_fmt", "yuv420p", "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "-"]));
+    const picture = await t.upload(solidPng(64, 64, [1, 2, 3]));
+    const go = (body: Record<string, unknown>) => t.api("POST", "/api/video-tools/restyle-frame", { projectId: t.projectId, source: clip.url, at: 1.5, instruction: "换成冬天，地上有雪", ...body });
+    assert.match((await go({ instruction: " " })).data.error, /写一句这一帧要怎么改/);
+    assert.match((await go({})).data.error, /没有通用的接口格式/, "套用整段的模型还没有，先不花改图的钱");
+    const custom = { create: { path: "/video/edit", body: { model: "{model}", task: "{tool}", instruction: "{prompt}", video: "{video}", image: "{image}" } }, result: "result.url" };
+    await t.api("PATCH", `/api/models/${t.id("any-video-model")}`, { modes: ["text-to-video", "video-edit"], protocol: "custom", custom, price: 0.5 });
+    await t.api("PATCH", `/api/models/${t.id("image-pro")}`, { modes: ["text-to-image"] });
+    assert.match((await go({})).data.error, /要一个能改图的模型/);
+    await t.api("PATCH", `/api/models/${t.id("image-pro")}`, { modes: ["text-to-image", "image-edit"] });
+    assert.match((await go({ source: picture.url })).data.error, /不是一段视频/);
+
+    calls.length = 0;
+    const started = await go({ prompt: "镜头运动不变" });
+    assert.equal(started.status, 200, JSON.stringify(started.data));
+    const image = started.data as Task;
+    assert.deepEqual([image.kind, image.request.prompt, image.request.ratio, image.next], ["image", "换成冬天，地上有雪", "16:9", { kind: "restyle", source: clip.url, seconds: 3, at: 1.5, said: "镜头运动不变" }]);
+    // 取出来的是原尺寸的那一帧。
+    const grabbed = new Uint8Array(await (await fetch(t.base + image.request.edit!.source)).arrayBuffer());
+    assert.deepEqual([readImageInfo(grabbed)?.width, readImageInfo(grabbed)?.height], [320, 180]);
+
+    const linked = await t.until(async () => ((await t.state()).tasks as Task[]).find((x) => x.id === image.id && x.next?.taskId)?.next);
+    const video = await t.done(linked.taskId!);
+    assert.equal(video.status, "succeeded", JSON.stringify(video.error));
+    const edited = ((await t.state()).tasks as Task[]).find((x) => x.id === image.id)!;
+    assert.deepEqual([video.request.video!.tool, video.request.video!.source, video.request.video!.first, video.request.video!.said, video.projectId], ["restyle", clip.url, edited.outputs[0]!.url, "镜头运动不变", t.projectId]);
+    const sent = calls.find((c) => c.path === "/v1/video/edit")!.json as Record<string, any>;
+    assert.match(sent.instruction, /^Apply the look of the reference image to the whole video\..* 镜头运动不变$/);
+    assert.deepEqual([/^data:image\/png/.test(sent.image), /^data:video\/mp4/.test(sent.video)], [true, true]);
+
+    // 改图被取消：不接着做视频，写明原因。
+    await t.api("PATCH", `/api/models/${t.id("image-pro")}`, { price: 1 });
+    await t.api("PUT", "/api/settings", { singleLimit: 0.5 });
+    const held = (await go({})).data as Task;
+    assert.equal(held.status, "awaiting_approval");
+    await t.api("POST", `/api/tasks/${held.id}/cancel`);
+    const stopped = await t.until(async () => ((await t.state()).tasks as Task[]).find((x) => x.id === held.id && x.next?.error)?.next);
+    assert.deepEqual([stopped.taskId, stopped.error], [undefined, "改那一帧被取消了，没有接着套用到整段。"]);
+  } finally {
+    t.close();
   }
 });
