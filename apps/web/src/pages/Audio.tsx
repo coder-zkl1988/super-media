@@ -1,10 +1,12 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Link } from "react-router";
-import { SPEECH_VOICES, estimateCost, selectModel, type Mode, type ModelRecord } from "@super-media/core";
-import { call, useAction, useApp, type AppState, type Uploaded } from "../api";
+import { SPEECH_MARKS, SPEECH_VOICES, STOCK_PROVIDERS, estimateCost, selectModel, type Footage, type Mode, type ModelRecord, type Project, type StockHit, type StockProvider } from "@super-media/core";
+import { call, upload, useAction, useApp, type AppState, type Uploaded } from "../api";
 import { AudioSlot, Helper } from "../pickers";
+import { Recorder } from "../recorder";
 import { ErrorNote, Money, Num, Seg } from "../ui";
 import { ResultCard } from "./QuickGenerate";
+import { PlaceOnTimeline } from "./VideoGen";
 
 type Tab = "speech" | "music" | "sfx" | "clone" | "design";
 
@@ -58,10 +60,9 @@ export function Audio() {
         </div>
         {!model && <Missing tab={tab} />}
         {tab === "speech" && <Speech state={state} projectId={project.id} model={model} />}
-        {(tab === "music" || tab === "sfx") && <Music key={tab} kind={tab} projectId={project.id} model={model} />}
-        {tab === "clone" && <Clone projectId={project.id} model={model} />}
+        {(tab === "music" || tab === "sfx") && <Music key={tab} kind={tab} state={state} project={project} model={model} />}
+        {tab === "clone" && <Clone projectId={project.id} model={model} ffmpeg={state.ffmpeg.available} />}
         {tab === "design" && <Design projectId={project.id} model={model} />}
-        <p className="meta">按画面自动配乐、现成的曲库和音效库没有做。</p>
       </div>
       <aside className="col side" style={{ flex: "1 1 320px" }}>
         <section className="card">
@@ -99,8 +100,23 @@ function Speech({ state, projectId, model }: { state: AppState; projectId: strin
   const [voice, setVoice] = useState("");
   const [speed, setSpeed] = useState(1);
   const [instructions, setInstructions] = useState("");
+  const box = useRef<HTMLTextAreaElement>(null);
   const action = useAction();
   const builtin = voicesOf(model);
+  const tags = !!model?.modes.includes("voice-tags");
+  // 在光标的位置插一个停顿或语气标记。
+  const insert = (token: string) => {
+    const el = box.current;
+    const at = el ? el.selectionStart : text.length;
+    const end = el ? el.selectionEnd : text.length;
+    const next = text.slice(0, at) + token + text.slice(end);
+    setText(next);
+    requestAnimationFrame(() => {
+      el?.focus();
+      el?.setSelectionRange(at + token.length, at + token.length);
+    });
+  };
+  const marks = (text.match(/\[(停\s*\d+(?:\.\d+)?\s*秒|笑声|叹气|呼吸|咳嗽)\]/g) ?? []).length;
   const mine = state.assets.filter((a) => a.kind === "voice" && a.voice && !a.deletedAt && (a.projectId === null || a.projectId === projectId));
   const chosen = voice || builtin[0] || mine[0]?.id || "";
   // 绑了音色的角色：选一个，就用它的音色。
@@ -111,7 +127,22 @@ function Speech({ state, projectId, model }: { state: AppState; projectId: strin
     <section className="card" aria-label="配音">
       <div className="field">
         <label htmlFor="a-text">稿子</label>
-        <textarea id="a-text" className="input" style={{ height: 140, padding: "10px 12px", fontSize: 14 }} placeholder="零下十二度，也要喝口热的。" value={text} onChange={(e) => setText(e.target.value)} maxLength={4000} />
+        <textarea ref={box} id="a-text" className="input" style={{ height: 140, padding: "10px 12px", fontSize: 14 }} placeholder="零下十二度，也要喝口热的。" value={text} onChange={(e) => setText(e.target.value)} maxLength={4000} />
+        <div className="row" role="group" aria-label="插停顿或语气" style={{ gap: 4 }}>
+          <span className="meta">点句子里的位置，再点：</span>
+          {SPEECH_MARKS.map((m) => (
+            <button key={m.id} type="button" className="btn quiet sm" onClick={() => insert(m.token)}>
+              {m.label}
+            </button>
+          ))}
+        </div>
+        {marks > 0 && model && (
+          <span className="meta">
+            {tags
+              ? `${model.name} 标了“认语气标记”：停顿会写成 <break time="…" />，笑声、叹气这类写成 [laughs] 这样的标记发过去。`
+              : `${model.name} 没标“认语气标记”：停顿会换成省略号（停多久不一定），笑声、叹气、呼吸、咳嗽念不出来，会去掉。模型认的话，去“设置 · 模型与接口”给它勾上。`}
+          </span>
+        )}
         <Helper text={text} purpose="speech" onUse={setText} />
       </div>
       <div className="stack">
@@ -177,30 +208,141 @@ function Speech({ state, projectId, model }: { state: AppState; projectId: strin
           生成配音
         </button>
       </div>
-      <p className="meta">在句子里插停顿、笑声这类标记，各家模型的写法不一样，现在没有统一处理；想要停顿可以直接用标点和换行。</p>
       <ErrorNote error={action.error} />
     </section>
   );
 }
 
-function Music({ kind, projectId, model }: { kind: "music" | "sfx"; projectId: string; model: ModelRecord | undefined }) {
-  const [prompt, setPrompt] = useState("");
-  const [seconds, setSeconds] = useState(kind === "sfx" ? 5 : 30);
-  const action = useAction();
-  const estimate = model ? estimateCost(model, seconds) : null;
+function Music({ kind, state, project, model }: { kind: "music" | "sfx"; state: AppState; project: Project; model: ModelRecord | undefined }) {
+  const [how, setHow] = useState<"make" | "find">("make");
   return (
     <section className="card" aria-label={kind === "sfx" ? "音效" : "音乐"}>
+      <Seg
+        label="生成还是找现成的"
+        value={how}
+        onChange={setHow}
+        small
+        options={[
+          { value: "make", label: "生成" },
+          { value: "find", label: "找现成的" },
+        ]}
+      />
+      {how === "make" ? <MakeMusic kind={kind} state={state} project={project} model={model} /> : <FindAudio kind={kind} state={state} project={project} />}
+    </section>
+  );
+}
+
+function MakeMusic({ kind, state, project, model }: { kind: "music" | "sfx"; state: AppState; project: Project; model: ModelRecord | undefined }) {
+  const [prompt, setPrompt] = useState("");
+  const [seconds, setSeconds] = useState(kind === "sfx" ? 5 : 30);
+  const [lyrics, setLyrics] = useState("");
+  const [withLyrics, setWithLyrics] = useState(false);
+  const [video, setVideo] = useState("");
+  const [note, setNote] = useState("");
+  const [brief, setBrief] = useState<{ mood: string; model: string } | null>(null);
+  const action = useAction();
+  const reading = useAction();
+  const estimate = model ? estimateCost(model, seconds) : null;
+  const hasEyes = state.models.some((m) => m.category === "chat" && m.enabled && m.modes.includes("vision"));
+  const videos = state.tasks
+    .filter((t) => t.kind === "video" && t.projectId === project.id && t.status === "succeeded")
+    .flatMap((t) => (t.outputs[0] ? [{ url: t.outputs[(t.pick ?? 1) - 1]?.url ?? t.outputs[0].url, label: (t.request.video?.said ?? t.request.prompt).slice(0, 24) }] : []))
+    .concat(state.exports.filter((e) => e.status === "succeeded" && e.url && state.timelines.some((t) => t.id === e.timelineId && t.projectId === project.id)).map((e) => ({ url: e.url!, label: `导出的成片 · ${e.title}` })))
+    .slice(0, 16);
+  const lyricsOk = !model || (model.protocol === "custom" && JSON.stringify(model.custom ?? {}).includes("{lyrics}"));
+  const seconds_options = kind === "sfx" ? [2, 5, 10, 20] : [15, 30, 60, 120, 180];
+  return (
+    <>
+      {kind === "music" && (
+        <details className="sub-panel">
+          <summary className="name">按画面生成配乐</summary>
+          <span className="meta">选一段视频，取 4 帧给能看图的对话模型，它写一段音乐描述和速度，填到下面，你看过再点生成。</span>
+          <div className="row" style={{ gap: 6 }}>
+            <label className="pill">
+              视频
+              <select value={video} onChange={(e) => setVideo(e.target.value)}>
+                <option value="">选一段…</option>
+                {videos.map((v) => (
+                  <option key={v.url} value={v.url}>
+                    {v.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              className="btn sm"
+              disabled={reading.busy}
+              onClick={() => {
+                const input = document.createElement("input");
+                input.type = "file";
+                input.accept = "video/*";
+                input.onchange = () => {
+                  const file = input.files?.[0];
+                  if (file)
+                    void reading.run(async () => {
+                      const saved = await upload(file);
+                      if (saved.kind !== "video") throw new Error("要一段视频。");
+                      setVideo(saved.url);
+                    });
+                };
+                input.click();
+              }}
+            >
+              上传一段
+            </button>
+            <input className="input sm" style={{ flex: 1, minWidth: 160 }} placeholder="还想要什么（可不填）：比如不要鼓" value={note} onChange={(e) => setNote(e.target.value)} />
+            <button
+              type="button"
+              className="btn sm primary"
+              disabled={!video || !hasEyes || !state.ffmpeg.available || reading.busy}
+              onClick={() =>
+                void reading.run(async () => {
+                  const got = await call<{ prompt: string; seconds: number; mood: string; model: string }>("POST", "/api/music/from-picture", { src: video, note, projectId: project.id });
+                  setPrompt(got.prompt);
+                  setSeconds(got.seconds);
+                  setBrief({ mood: got.mood, model: got.model });
+                })
+              }
+            >
+              {reading.busy ? "在看…" : "看画面写描述"}
+            </button>
+          </div>
+          {!hasEyes && <span className="meta">要一个能看图的对话模型。</span>}
+          {brief && <span className="meta">{brief.model} 觉得这段画面：{brief.mood || "（没说）"}。描述和时长已经填到下面了。</span>}
+          <ErrorNote error={reading.error} />
+        </details>
+      )}
       <div className="field">
         <label htmlFor="m-prompt">{kind === "sfx" ? "要什么声音" : "风格、乐器、情绪、速度"}</label>
         <textarea id="m-prompt" className="input" style={{ height: 96, padding: "10px 12px", fontSize: 14 }} placeholder={kind === "sfx" ? "山脊上的风声，偶尔有雪粒打在衣服上" : "晨光感的钢琴独奏，慢，温暖，没有人声"} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
         <Helper text={prompt} purpose="text" onUse={setPrompt} />
       </div>
+      {kind === "music" && (
+        <>
+          <label className="row meta" style={{ gap: 6 }}>
+            <input type="checkbox" checked={withLyrics} onChange={(e) => setWithLyrics(e.target.checked)} />
+            按歌词生成（带人声唱出来）
+          </label>
+          {withLyrics && (
+            <div className="field">
+              <label htmlFor="m-lyrics">歌词</label>
+              <textarea id="m-lyrics" className="input" style={{ height: 120, padding: "10px 12px" }} placeholder={"[主歌]\n雪落在山脊上\n你说你等了一夜\n[副歌]\n和你一起看日出"} value={lyrics} onChange={(e) => setLyrics(e.target.value)} maxLength={3000} />
+              <span className="meta">
+                {lyricsOk
+                  ? "歌词通过调用格式里的 {lyrics} 发过去；[主歌]、[副歌] 这类段落标记认不认看模型。"
+                  : `${model?.name} 的调用格式里没有 {lyrics}，歌词发不过去。去“设置 · 模型与接口”里把歌词用 {lyrics} 写进它的调用格式。`}
+              </span>
+            </div>
+          )}
+        </>
+      )}
       <div className="row between">
         <div className="row">
           <label className="pill">
             时长
             <select value={seconds} onChange={(e) => setSeconds(Number(e.target.value))}>
-              {(kind === "sfx" ? [2, 5, 10, 20] : [15, 30, 60, 120, 180]).map((n) => (
+              {[...new Set([...seconds_options, seconds])].sort((a, b) => a - b).map((n) => (
                 <option key={n} value={n}>
                   {n} 秒
                 </option>
@@ -215,12 +357,116 @@ function Music({ kind, projectId, model }: { kind: "music" | "sfx"; projectId: s
             ) : null}
           </span>
         </div>
-        <button type="button" className="btn primary lg" disabled={!model || !prompt.trim() || action.busy} onClick={() => void action.run(() => call("POST", "/api/generate/music", { projectId, prompt, seconds, kind }))}>
+        <button
+          type="button"
+          className="btn primary lg"
+          disabled={!model || !prompt.trim() || action.busy || (withLyrics && (!lyrics.trim() || !lyricsOk))}
+          onClick={() => void action.run(() => call("POST", "/api/generate/music", { projectId: project.id, prompt, seconds, kind, lyrics: withLyrics ? lyrics : undefined }))}
+        >
           生成{kind === "sfx" ? "音效" : "音乐"}
         </button>
       </div>
       <ErrorNote error={action.error} />
-    </section>
+    </>
+  );
+}
+
+/** 找现成的音乐（Jamendo）和音效（Freesound）：自己申请密钥，搜到的下载到本机，记下作者和许可。 */
+function FindAudio({ kind, state, project }: { kind: "music" | "sfx"; state: AppState; project: Project }) {
+  const [provider, setProvider] = useState<StockProvider>(kind === "music" ? "jamendo" : "freesound");
+  const [query, setQuery] = useState("");
+  const [key, setKey] = useState("");
+  const [hits, setHits] = useState<Array<Omit<StockHit, "file">> | null>(null);
+  const action = useAction();
+  const info = STOCK_PROVIDERS[provider];
+  const hint = state.stock[provider]?.hint;
+  const mine = state.footage.filter((f) => f.projectId === project.id && f.kind === "audio");
+  return (
+    <div className="stack" style={{ gap: 8 }}>
+      <div className="row" style={{ gap: 6 }}>
+        <Seg label="从哪找" value={provider} onChange={(v) => (setProvider(v), setHits(null))} small options={[{ value: "jamendo", label: "Jamendo（音乐）" }, { value: "freesound", label: "Freesound（音效）" }]} />
+        <span className="meta">{hint ? `密钥：${hint}` : "还没填密钥"}</span>
+      </div>
+      <form
+        className="row"
+        style={{ gap: 6 }}
+        onSubmit={(e) => {
+          e.preventDefault();
+          void action.run(async () => (await call("PUT", `/api/stock/${provider}/key`, { key }), setKey("")));
+        }}
+      >
+        <input className="input sm" style={{ flex: 1 }} type="password" autoComplete="off" aria-label={`${info.label} 的密钥`} placeholder={hint ? "换一个密钥" : `${info.label} 的密钥（${provider === "jamendo" ? "Client ID" : "API key"}）`} value={key} onChange={(e) => setKey(e.target.value)} />
+        <button type="submit" className="btn sm" disabled={!key.trim() || action.busy}>
+          存密钥
+        </button>
+        <a className="meta" href={info.keyUrl} target="_blank" rel="noreferrer">
+          去申请
+        </a>
+      </form>
+      <form
+        className="row"
+        style={{ gap: 6 }}
+        onSubmit={(e) => {
+          e.preventDefault();
+          void action.run(async () => setHits(await call("POST", "/api/stock/search", { provider, query })));
+        }}
+      >
+        <input className="input" style={{ flex: 1 }} aria-label="搜什么" placeholder={provider === "jamendo" ? "比如：piano morning calm" : "比如：wind snow mountain"} value={query} onChange={(e) => setQuery(e.target.value)} />
+        <button type="submit" className="btn primary sm" disabled={!query.trim() || !hint || action.busy}>
+          搜
+        </button>
+      </form>
+      <span className="meta">两家都按关键词搜，英文词通常搜得更全。每一条有自己的知识共享许可：要署名的，放上时间线后会自动进导出时的清单；标了“不能商用”的别用在商业项目里。</span>
+      <ErrorNote error={action.error} />
+      {hits?.length === 0 && <p className="muted">没搜到。换个词试试。</p>}
+      {hits?.map((h) => {
+        const have = mine.find((f) => f.provider === h.provider && f.stockId === h.id);
+        return (
+          <div key={h.id} className="audio-hit">
+            <div className="row between" style={{ gap: 6 }}>
+              <span className="name">{h.title || "（没有名字）"}</span>
+              <span className="meta">{Math.round(h.seconds)} 秒</span>
+            </div>
+            <span className="meta">
+              {h.author} · {h.license}
+              {h.credit ? " · 要署名" : ""}
+              {h.commercial === false ? " · 不能商用" : h.commercial === null ? " · 能不能商用看原页面" : ""}
+            </span>
+            {h.preview && <audio src={h.preview} controls preload="none" style={{ width: "100%", height: 32 }} />}
+            <div className="row" style={{ gap: 6 }}>
+              {have ? (
+                <span className="tag ok">已导入</span>
+              ) : (
+                <button type="button" className="btn sm" disabled={action.busy} onClick={() => void action.run(() => call("POST", "/api/stock/import", { projectId: project.id, provider: h.provider, id: h.id }))}>
+                  导入
+                </button>
+              )}
+              {h.pageUrl && (
+                <a className="meta" href={h.pageUrl} target="_blank" rel="noreferrer">
+                  原页面
+                </a>
+              )}
+            </div>
+          </div>
+        );
+      })}
+      {mine.length > 0 && (
+        <div className="stack" style={{ gap: 6 }}>
+          <h3 className="sec-title">这个项目导入的音乐和音效</h3>
+          {mine.slice(0, 12).map((f: Footage) => (
+            <div key={f.id} className="audio-hit">
+              <span className="name">{f.title || f.query}</span>
+              <span className="meta">
+                {f.author}（{STOCK_PROVIDERS[f.provider].label}）· {f.license}
+                {f.credit ? " · 要署名" : ""}
+              </span>
+              <audio src={f.url} controls preload="none" style={{ width: "100%", height: 32 }} />
+              <PlaceOnTimeline state={state} project={project} items={[{ src: f.url, name: f.title || "音乐" }]} />
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -255,15 +501,24 @@ function Design({ projectId, model }: { projectId: string; model: ModelRecord | 
   );
 }
 
-function Clone({ projectId, model }: { projectId: string; model: ModelRecord | undefined }) {
+function Clone({ projectId, model, ffmpeg }: { projectId: string; model: ModelRecord | undefined; ffmpeg: boolean }) {
   const [sample, setSample] = useState<Uploaded>();
   const [name, setName] = useState("");
   const [consent, setConsent] = useState(false);
+  const [denoise, setDenoise] = useState(ffmpeg);
   const action = useAction();
   return (
     <section className="card" aria-label="克隆声音">
-      <p className="muted">上传一段干净的人声（三十秒左右，没有背景音乐）。克隆出来的音色会存成资产，配音时可以选。</p>
-      <AudioSlot label="录音" value={sample} onChange={setSample} />
+      <p className="muted">录 30 秒左右，或者上传一段干净的人声（没有背景音乐）。克隆出来的音色会存成资产，配音时可以选。</p>
+      <div className="row" style={{ alignItems: "flex-start", gap: 12 }}>
+        <Recorder label="开始录音（最长 60 秒）" onDone={setSample} />
+        <AudioSlot label="或者上传" value={sample} onChange={setSample} />
+      </div>
+      {sample && <audio src={sample.url} controls preload="metadata" style={{ width: "100%" }} aria-label="要克隆的录音" />}
+      <label className="row meta" style={{ gap: 6 }}>
+        <input type="checkbox" checked={denoise && ffmpeg} disabled={!ffmpeg} onChange={(e) => setDenoise(e.target.checked)} />
+        先在本机降噪再发（去低频嗡嗡声、压底噪、拉齐响度{ffmpeg ? "" : "；要先装 ffmpeg"}）
+      </label>
       <div className="field">
         <label htmlFor="c-name">给这个声音起个名字</label>
         <input id="c-name" className="input" value={name} onChange={(e) => setName(e.target.value)} />
@@ -273,14 +528,15 @@ function Clone({ projectId, model }: { projectId: string; model: ModelRecord | u
         <span>这是我本人的声音，或者我已经拿到了声音主人的授权。</span>
       </label>
       <div className="row between">
-        <span className="meta">录音会发给 {model?.name ?? "克隆模型"} 所在的服务。在浏览器里直接录音和自动降噪还没做。</span>
+        <span className="meta">录音会发给 {model?.name ?? "克隆模型"} 所在的服务。</span>
         <button
           type="button"
           className="btn primary"
           disabled={!model || !sample || !name.trim() || !consent || action.busy}
           onClick={() =>
             void action.run(async () => {
-              await call("POST", "/api/generate/voice", { projectId, sample: sample!.url, name, consent });
+              const clean = denoise && ffmpeg ? (await call<{ url: string }>("POST", "/api/audio-tools/denoise", { src: sample!.url })).url : sample!.url;
+              await call("POST", "/api/generate/voice", { projectId, sample: clean, name, consent });
               setSample(undefined);
               setName("");
               setConsent(false);

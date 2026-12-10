@@ -4,7 +4,7 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "
 import { basename, extname, join, resolve } from "node:path";
 import { BUNDLE_LIMIT, exportProject, importProject } from "./bundle";
 import { readJson } from "./web";
-import { mergeAssetFields } from "@super-media/core";
+import { CAMERA_EFFECTS, mergeAssetFields, mergeDirection, musicBriefMessages, readDirection, readLyrics, readMusicBrief } from "@super-media/core";
 import {
   MODES_BY_CATEGORY,
   PROJECT_STATUS,
@@ -57,7 +57,7 @@ import {
   type Skill,
   type VideoModeId,
 } from "@super-media/core";
-import { ApiError, chat, listModels } from "./openai";
+import { ApiError, chat, listModels, type ChatContent } from "./openai";
 import { Store } from "./store";
 import { RequestError, TaskManager } from "./tasks";
 import { verifyChatModel } from "./verify";
@@ -84,7 +84,7 @@ export interface AppOptions {
   /** 导演读网页时许不许读本机和内网的地址。只有测试里打开（假网站开在本机）。 */
   allowLocalPages?: boolean;
   /** 免费素材站的地址。只在测试里换成假的。 */
-  stock?: { pexels?: string; pixabay?: string };
+  stock?: Partial<Record<"pexels" | "pixabay" | "freesound" | "jamendo", string>>;
 }
 
 type Handler = (ctx: { req: IncomingMessage; res: ServerResponse; params: Record<string, string>; body: unknown }) => Promise<unknown> | unknown;
@@ -301,7 +301,9 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
       count: typeof input.count === "number" ? input.count : 1,
       modelId: text(input.modelId) || "auto",
       rewrite: input.rewrite !== false,
-      direction: typeof input.style === "string" && input.style ? { style: input.style } : undefined,
+      // 快速生成只给一个“风格”：和项目的影视指导合在一起（风格用这次选的）。
+      direction: read(() => readDirection(input.direction)) ?? (typeof input.style === "string" && input.style ? mergeDirection(store.data.projects.find((p) => p.id === projectId)?.direction, { style: input.style }) : undefined),
+      ...readSeed(input.seed),
       skillId: text(input.skillId) || undefined,
       ...(input.quality === "high" ? { quality: "high" as const } : {}),
     }, { projectId });
@@ -318,6 +320,13 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     ...((looks) => (looks ? { looks } : {}))(readLooks(input.looks, store.data.assets)),
   });
   const where = (input: Record<string, unknown>) => ({ projectId: text(input.projectId) || undefined });
+  /** 随机种子：给了整数就用它；"random" 是这次明确要随机（不跟随项目）；不给就跟随项目。 */
+  function readSeed(value: unknown): { seed?: number | null } {
+    if (value === undefined || value === null || value === "" || value === "project") return {};
+    if (value === "random") return { seed: null };
+    if (typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 2147483647) return { seed: value };
+    throw new RequestError("随机种子要是 0 到 2147483647 之间的整数。");
+  }
   const num = (value: unknown, fallback: number) => (typeof value === "number" && Number.isFinite(value) ? value : fallback);
   const urls = (value: unknown) => (Array.isArray(value) ? value.filter((u): u is string => typeof u === "string" && u !== "") : []);
 
@@ -326,12 +335,15 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     return tasks.createVideo(
       {
         ...common(input),
+        ...readSeed(input.seed),
+        direction: read(() => readDirection(input.direction)),
         video: {
           mode: text(input.mode) as VideoModeId,
           seconds: num(input.seconds, 5),
           resolution: text(input.resolution) || "720p",
           withAudio: input.withAudio === true,
           camera: text(input.camera) || undefined,
+          effect: CAMERA_EFFECTS.some((e) => e.id === input.effect) ? (input.effect as string) : undefined,
           first: text(input.first) || undefined,
           last: text(input.last) || undefined,
           references: urls(input.references),
@@ -424,8 +436,35 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
   });
   on("POST", "/api/generate/music", ({ body }) => {
     const input = asObject(body);
-    return tasks.createMusic({ ...common(input), music: { seconds: num(input.seconds, 30), kind: input.kind === "sfx" ? "sfx" : "music" } }, where(input));
+    const lyrics = readLyrics(input.lyrics);
+    return tasks.createMusic({ ...common(input), music: { seconds: num(input.seconds, 30), kind: input.kind === "sfx" ? "sfx" : "music", ...(lyrics ? { lyrics } : {}) } }, where(input));
   });
+  /**
+   * 按画面配乐：从一段视频里均匀取 4 帧，交给能看图的对话模型写一段音乐描述和速度。
+   * 只回描述，不直接生成：用户看过、改过再点生成，免得白花钱。
+   */
+  on("POST", "/api/music/from-picture", async ({ body }) => {
+    const input = asObject(body);
+    if (!timelines.ffmpeg.available) throw new RequestError("这台电脑上没有 ffmpeg，没法从视频里取画面。");
+    const { models, settings, providers } = store.data;
+    const model = selectModel(models.filter((m) => m.modes.includes("vision")), { category: "chat", mode: "vision", preference: settings.preference.chat }).chosen?.model;
+    const provider = model && providers.find((x) => x.id === model.providerId);
+    const apiKey = model && store.key(model.providerId);
+    if (!model || !provider || !apiKey) throw new RequestError("按画面配乐要一个能看图的对话模型。去“设置 · 模型与接口”接一个，并勾上“能看图”。");
+    const src = text(input.src);
+    const file = tasks.mediaFile(src);
+    const info = await timelines.probe(src);
+    if (info.kind !== "video" || !info.seconds) throw new RequestError("选的不是一段视频，或者读不出它多长。");
+    const frames = (await Promise.all([0.1, 0.35, 0.6, 0.85].map((at) => timelines.grabFrame(file, info.seconds! * at)))).filter((f): f is Buffer => !!f);
+    if (frames.length === 0) throw new RequestError("没能从视频里取出画面。");
+    const content: ChatContent = [{ type: "text", text: musicBriefMessages(info.seconds, text(input.note).slice(0, 200)) }, ...frames.map((f) => ({ type: "image_url" as const, image_url: { url: `data:image/jpeg;base64,${f.toString("base64")}` } }))];
+    const reply = (await chat({ baseUrl: provider.baseUrl, apiKey }, model.name, [{ role: "user", content }], { timeoutMs: 120_000 })).text;
+    const brief = read(() => readMusicBrief(reply));
+    return { ...brief, seconds: Math.min(180, Math.max(5, Math.round(info.seconds))), model: model.name, frames: frames.length };
+  });
+  /** 人声粗分（只用 ffmpeg，见 timeline.separate）。 */
+  on("POST", "/api/audio-tools/separate", async ({ body }) => timelines.separate(text(asObject(body).src)));
+  on("POST", "/api/audio-tools/denoise", async ({ body }) => timelines.denoise(text(asObject(body).src)));
   on("POST", "/api/generate/voice", ({ body }) => {
     const input = asObject(body);
     if (input.consent !== true) throw new RequestError("克隆声音前要先确认：这是你本人的声音，或者你已经拿到了授权。");
@@ -743,6 +782,21 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
       const next = read(() => readProjectDefaults(input.defaults, p.defaults));
       if (Object.keys(next).length) p.defaults = next;
       else delete p.defaults;
+    }
+    if ("direction" in input) {
+      const next = read(() => readDirection(input.direction));
+      if (next) p.direction = next;
+      else delete p.direction;
+    }
+    if ("moodboard" in input) {
+      const list = Array.isArray(input.moodboard) ? [...new Set(input.moodboard.filter((u): u is string => typeof u === "string"))] : [];
+      if (list.length > 8) throw new RequestError("定调素材最多 8 张。");
+      for (const url of list) {
+        const file = tasks.mediaFile(url);
+        if (readImageInfo(readFileSync(file))?.format === undefined) throw new RequestError("定调素材只能是图片。");
+      }
+      if (list.length) p.moodboard = list;
+      else delete p.moodboard;
     }
     saved();
     return p;

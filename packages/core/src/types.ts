@@ -22,6 +22,7 @@ export type Mode =
   | "video-cutout"
   | "motion-transfer"
   | "tts"
+  | "voice-tags"
   | "voice-clone"
   | "voice-design"
   | "transcribe"
