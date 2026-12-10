@@ -6,13 +6,14 @@ import { AudioSlot } from "../pickers";
 import { ErrorNote, Money, Num, Seg } from "../ui";
 import { ResultCard } from "./QuickGenerate";
 
-type Tab = "speech" | "music" | "sfx" | "clone";
+type Tab = "speech" | "music" | "sfx" | "clone" | "design";
 
 const NEEDS: Record<Tab, { category: "speech" | "music"; mode: Mode }> = {
   speech: { category: "speech", mode: "tts" },
   music: { category: "music", mode: "music" },
   sfx: { category: "music", mode: "sfx" },
   clone: { category: "speech", mode: "voice-clone" },
+  design: { category: "speech", mode: "voice-design" },
 };
 
 function pickModel(state: AppState, tab: Tab): ModelRecord | undefined {
@@ -51,6 +52,7 @@ export function Audio() {
               { value: "music", label: "音乐" },
               { value: "sfx", label: "音效" },
               { value: "clone", label: "克隆声音" },
+              { value: "design", label: "设计音色" },
             ]}
           />
         </div>
@@ -58,7 +60,8 @@ export function Audio() {
         {tab === "speech" && <Speech state={state} projectId={project.id} model={model} />}
         {(tab === "music" || tab === "sfx") && <Music key={tab} kind={tab} projectId={project.id} model={model} />}
         {tab === "clone" && <Clone projectId={project.id} model={model} />}
-        <p className="meta">设计一个没有的音色、按画面自动配乐、现成的曲库和音效库，要等后面接了对应的服务再做。</p>
+        {tab === "design" && <Design projectId={project.id} model={model} />}
+        <p className="meta">按画面自动配乐、现成的曲库和音效库没有做。</p>
       </div>
       <aside className="col side" style={{ flex: "1 1 320px" }}>
         <section className="card">
@@ -79,6 +82,7 @@ function Missing({ tab }: { tab: Tab }) {
     music: "还没有能生成音乐的模型。音乐没有通用的接口格式：接好模型后，把它的类别设成音乐、勾上“生成音乐”，并写好它的接口格式。",
     sfx: "还没有能生成音效的模型。接好模型后，把它的类别设成音乐、勾上“生成音效”，并写好它的接口格式。",
     clone: "还没有能克隆声音的模型。克隆没有通用的接口格式：给一个配音类的模型勾上“克隆声音”，并写好它的接口格式（返回音色编号）。",
+    design: "还没有能设计音色的模型。设计音色没有通用的接口格式：给一个配音类的模型勾上“设计音色”，并写好它的接口格式（描述用 {prompt}，返回音色编号）。",
   }[tab];
   return (
     <div className="notice warn row between">
@@ -99,6 +103,8 @@ function Speech({ state, projectId, model }: { state: AppState; projectId: strin
   const builtin = voicesOf(model);
   const mine = state.assets.filter((a) => a.kind === "voice" && a.voice && !a.deletedAt && (a.projectId === null || a.projectId === projectId));
   const chosen = voice || builtin[0] || mine[0]?.id || "";
+  // 绑了音色的角色：选一个，就用它的音色。
+  const cast = state.assets.filter((a) => a.kind === "character" && a.voiceRef && !a.deletedAt && (a.projectId === null || a.projectId === projectId));
   const estimate = model ? estimateCost(model, text.trim().length / 1000) : null;
 
   return (
@@ -112,6 +118,19 @@ function Speech({ state, projectId, model }: { state: AppState; projectId: strin
           音色{builtin.length ? `：模型自带 ${builtin.length} 个` : ""}
           {mine.length ? `，你自己的 ${mine.length} 个` : ""}
         </span>
+        {cast.length > 0 && (
+          <label className="pill" style={{ alignSelf: "flex-start" }}>
+            按角色选
+            <select value={cast.find((c) => c.voiceRef === chosen)?.id ?? ""} onChange={(e) => setVoice(cast.find((c) => c.id === e.target.value)?.voiceRef ?? "")}>
+              <option value="">不按角色</option>
+              {cast.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         <div className="row" role="group" aria-label="音色">
           {builtin.map((v) => (
             <button key={v} type="button" className={`pill${chosen === v ? " on" : ""}`} aria-pressed={chosen === v} onClick={() => setVoice(v)}>
@@ -145,6 +164,9 @@ function Speech({ state, projectId, model }: { state: AppState; projectId: strin
             "没有能用的配音模型"
           )}
         </span>
+        <button type="button" className="btn" disabled={!model || !chosen || action.busy} title="用这个音色念一句固定的话，听听是什么声音。会按字数正常计费。" onClick={() => void action.run(() => call("POST", "/api/generate/speech", { projectId, prompt: SAMPLE_LINE, voice: chosen, speed, instructions }))}>
+          试听这个音色
+        </button>
         <button
           type="button"
           className="btn primary lg"
@@ -193,6 +215,37 @@ function Music({ kind, projectId, model }: { kind: "music" | "sfx"; projectId: s
         </div>
         <button type="button" className="btn primary lg" disabled={!model || !prompt.trim() || action.busy} onClick={() => void action.run(() => call("POST", "/api/generate/music", { projectId, prompt, seconds, kind }))}>
           生成{kind === "sfx" ? "音效" : "音乐"}
+        </button>
+      </div>
+      <ErrorNote error={action.error} />
+    </section>
+  );
+}
+
+/** 试听用的那句话。短，带一个停顿和一个问句，能听出语气。 */
+const SAMPLE_LINE = "你好，这是我的声音。今天想让我念点什么？";
+
+/** 设计音色：不用录音，写一句话描述想要的声音。 */
+function Design({ projectId, model }: { projectId: string; model: ModelRecord | undefined }) {
+  const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
+  const action = useAction();
+  return (
+    <section className="card" aria-label="设计音色">
+      <p className="muted">写一句话描述想要的声音，让模型造一个出来。做好以后在右边存成音色，配音时就能选，也能绑到角色上。</p>
+      {model && <div className="notice warn" style={{ fontWeight: 400 }}>这个功能是按你给模型写的调用格式去调的，没有用真的模型验证过。</div>}
+      <div className="field">
+        <label htmlFor="d-name">给这个声音起个名字</label>
+        <input id="d-name" className="input" value={name} onChange={(e) => setName(e.target.value)} />
+      </div>
+      <div className="field">
+        <label htmlFor="d-desc">想要什么样的声音</label>
+        <textarea id="d-desc" className="input" rows={3} placeholder="四十岁男性，低沉，语速慢，带一点沙哑，像深夜电台的主持人" value={description} onChange={(e) => setDescription(e.target.value)} />
+      </div>
+      <div className="row between">
+        <span className="muted">{model ? <>会用 <b>{model.name}</b></> : "没有标了“设计音色”的配音模型"}</span>
+        <button type="button" className="btn primary" disabled={!model || !name.trim() || !description.trim() || action.busy} onClick={() => void action.run(() => call("POST", "/api/generate/voice-design", { projectId, name, description }))}>
+          设计这个音色
         </button>
       </div>
       <ErrorNote error={action.error} />

@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router";
-import { imageTool, imageToolBlocked, selectModel, type Asset, type Task } from "@super-media/core";
+import { CHARACTER_PRESETS, TRAIT_OPTIONS, imageTool, imageToolBlocked, matchTraits, selectModel, type Asset, type CharacterTraits, type Task } from "@super-media/core";
 import { call, useAction, useApp, type AppState } from "../api";
 import { ImageSlot } from "../pickers";
-import { ErrorNote, Icon, Media, StatusTag } from "../ui";
+import { ErrorNote, Icon, Media, StatusTag, Sticker } from "../ui";
 import { voicesOf } from "./Audio";
 
 /** 角色造型：把一个角色的长相定下来（主图加多视角设定图），之后生成时拿来保持一致。 */
@@ -11,9 +11,12 @@ export function Character() {
   const { state, project } = useApp();
   const [picked, setPicked] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+  const [want, setWant] = useState<CharacterTraits>({});
   if (!state || !project) return <main className="lab" aria-busy="true" />;
 
-  const characters = state.assets.filter((a) => a.kind === "character" && !a.deletedAt && (a.projectId === null || a.projectId === project.id));
+  const all = state.assets.filter((a) => a.kind === "character" && !a.deletedAt && (a.projectId === null || a.projectId === project.id));
+  const filtering = Object.values(want).some(Boolean);
+  const characters = all.filter((a) => matchTraits(a, want));
   const current = characters.find((a) => a.id === picked) ?? characters[0] ?? null;
 
   return (
@@ -23,6 +26,7 @@ export function Character() {
           <Icon name="plus" size={14} />
           新建角色
         </button>
+        {all.length > 0 && <TraitPicker value={want} onChange={setWant} empty="不限" />}
         <div className="navlist">
           {characters.map((a) => (
             <button key={a.id} type="button" aria-pressed={a === current && !creating} onClick={() => (setPicked(a.id), setCreating(false))}>
@@ -34,7 +38,7 @@ export function Character() {
             </button>
           ))}
         </div>
-        {characters.length === 0 && <p className="meta">还没有角色。</p>}
+        {characters.length === 0 && <p className="meta">{filtering ? "没有符合这几项的角色。没填属性的角色不会出现在筛选结果里。" : "还没有角色。"}</p>}
         <p className="meta" style={{ marginTop: "auto" }}>
           角色就是资产库里“角色”这一类的资产，在这里和在资产库里改的是同一份。场景和道具的造型之后也放在这里做。
         </p>
@@ -52,6 +56,7 @@ export function Character() {
 function Create({ projectId, onDone, canCancel, onCancel }: { projectId: string; onDone: (id: string) => void; canCancel: boolean; onCancel: () => void }) {
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
+  const [traits, setTraits] = useState<CharacterTraits>({});
   const action = useAction();
   return (
     <form
@@ -59,10 +64,20 @@ function Create({ projectId, onDone, canCancel, onCancel }: { projectId: string;
       style={{ flex: "999 1 480px" }}
       onSubmit={(e) => {
         e.preventDefault();
-        void action.run(async () => onDone((await call<Asset>("POST", "/api/assets", { projectId, kind: "character", name, description })).id));
+        void action.run(async () => onDone((await call<Asset>("POST", "/api/assets", { projectId, kind: "character", name, description, traits })).id));
       }}
     >
       <h1 className="title-xl">新建角色</h1>
+      <div className="stack">
+        <span className="meta">从现成的开始（只有文字设定，名字和细节都可以再改）</span>
+        <div className="row">
+          {CHARACTER_PRESETS.map((p) => (
+            <button key={p.name} type="button" className={`pill${name === p.name && description === p.description ? " on" : ""}`} onClick={() => (setName(p.name), setDescription(p.description), setTraits(p.traits))}>
+              {p.name}
+            </button>
+          ))}
+        </div>
+      </div>
       <div className="field">
         <label htmlFor="ch-name">名字</label>
         <input id="ch-name" className="input" value={name} onChange={(e) => setName(e.target.value)} />
@@ -71,6 +86,7 @@ function Create({ projectId, onDone, canCancel, onCancel }: { projectId: string;
         <label htmlFor="ch-desc">长相和造型：写看得见的特征，生成时会原样附给模型</label>
         <textarea id="ch-desc" className="input" style={{ height: 110, padding: "10px 12px" }} placeholder="三十出头的男性，健硕，短发，左眉有一道浅疤，深灰冲锋衣，红色围巾" value={description} onChange={(e) => setDescription(e.target.value)} />
       </div>
+      <TraitPicker value={traits} onChange={setTraits} empty="不填" />
       <div className="row">
         <button type="submit" className="btn primary" disabled={!name.trim() || action.busy}>
           建好，去定长相
@@ -167,7 +183,14 @@ function Sheet({ asset, state, projectId }: { asset: Asset; state: AppState; pro
         </div>
 
         <div className="stack">
-          <span className="meta">声音：绑定后，给这个角色配音时默认用它</span>
+          <span className="meta">属性：用来在左边筛选角色，不会发给模型</span>
+          <TraitPicker value={asset.traits ?? {}} onChange={(traits) => void patch({ traits })} empty="不填" />
+        </div>
+
+        <Looks asset={asset} patch={patch} />
+
+        <div className="stack">
+          <span className="meta">声音：绑定后，在“声音 · 配音”里选这个角色就会带出这个音色</span>
           <div className="row">
             <label className="pill">
               音色
@@ -195,6 +218,76 @@ function Sheet({ asset, state, projectId }: { asset: Asset; state: AppState; pro
         ))}
       </aside>
     </>
+  );
+}
+
+/** 三项属性的下拉。筛选和填写共用。 */
+function TraitPicker({ value, onChange, empty }: { value: CharacterTraits; onChange: (next: CharacterTraits) => void; empty: string }) {
+  return (
+    <div className="row" style={{ gap: 6 }}>
+      {(Object.keys(TRAIT_OPTIONS) as Array<keyof CharacterTraits>).map((key) => (
+        <label key={key} className="pill">
+          {TRAIT_OPTIONS[key].label}
+          <select value={value[key] ?? ""} onChange={(e) => onChange({ ...value, [key]: e.target.value || undefined })}>
+            <option value="">{empty}</option>
+            {TRAIT_OPTIONS[key].values.map((v) => (
+              <option key={v} value={v}>
+                {v}
+              </option>
+            ))}
+          </select>
+        </label>
+      ))}
+    </div>
+  );
+}
+
+/** 造型：同一个角色的几套衣服。每套一张图、一个名字、一句说明。 */
+function Looks({ asset, patch }: { asset: Asset; patch: (body: Record<string, unknown>) => Promise<unknown> }) {
+  const [image, setImage] = useState<string>();
+  const [name, setName] = useState("");
+  const [note, setNote] = useState("");
+  const looks = asset.looks ?? [];
+  return (
+    <div className="stack">
+      <span className="meta">造型：同一个角色的几套衣服。引用角色时发给模型的是主图；要用哪套，点“当主图”。</span>
+      {looks.length > 0 && (
+        <div className="row" style={{ alignItems: "flex-start" }}>
+          {looks.map((look) => (
+            <figure key={look.id} className="stack" style={{ margin: 0, width: 132, gap: 4 }}>
+              <img src={look.image} alt={`${look.name}的造型`} style={{ width: 132, height: 132, objectFit: "cover", borderRadius: "var(--radius-md)", background: "var(--stage)" }} />
+              <figcaption className="name">{look.name}</figcaption>
+              {look.note && <span className="meta">{look.note}</span>}
+              <div className="row" style={{ gap: 4 }}>
+                {asset.images[0] === look.image ? (
+                  <span className="tag teal">现在的主图</span>
+                ) : (
+                  <button type="button" className="btn sm" onClick={() => void patch({ image: look.image })}>
+                    当主图
+                  </button>
+                )}
+                <button type="button" className="mini" title="删掉这套造型（图还在）" aria-label={`删掉造型 ${look.name}`} onClick={() => void patch({ look: { remove: look.id } })}>
+                  <Sticker name="trash" size={20} />
+                </button>
+              </div>
+            </figure>
+          ))}
+        </div>
+      )}
+      <details>
+        <summary>加一套造型</summary>
+        <div className="stack" style={{ marginTop: 8 }}>
+          <ImageSlot label="这套造型的图（可以先用下面的“定妆照”生成，再从右边挑）" value={image} onChange={setImage} />
+          <div className="row">
+            <input className="input sm" style={{ flex: "1 1 120px" }} aria-label="造型的名字" placeholder="名字，比如：冬装" value={name} onChange={(e) => setName(e.target.value)} />
+            <input className="input sm" style={{ flex: "2 1 200px" }} aria-label="穿的是什么" placeholder="穿的是什么（可以不写）" value={note} onChange={(e) => setNote(e.target.value)} />
+            <button type="button" className="btn sm" disabled={!image || !name.trim()} onClick={() => void patch({ look: { name, image, note } }).then(() => (setImage(undefined), setName(""), setNote("")))}>
+              加上
+            </button>
+          </div>
+        </div>
+      </details>
+    </div>
   );
 }
 

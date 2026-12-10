@@ -23,6 +23,7 @@ export type Mode =
   | "motion-transfer"
   | "tts"
   | "voice-clone"
+  | "voice-design"
   | "transcribe"
   | "music"
   | "sfx"
