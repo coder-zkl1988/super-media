@@ -13,6 +13,7 @@ import {
   imageToolBlocked,
   imageToolPrompt,
   mergeDiscovered,
+  readBrand,
   readImageInfo,
   parseSkill,
   ASSET_KIND_LABEL,
@@ -34,6 +35,7 @@ import { CanvasManager } from "./canvas";
 import { StoryManager } from "./story";
 import { TimelineManager } from "./timeline";
 import { TranscriptManager } from "./transcript";
+import { LocalizeManager } from "./localize";
 
 export interface AppOptions {
   dataDir: string;
@@ -50,7 +52,7 @@ type Handler = (ctx: { req: IncomingMessage; res: ServerResponse; params: Record
 
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
-export function createApp(options: AppOptions): { server: Server; store: Store; tasks: TaskManager; chats: ChatManager; canvases: CanvasManager; story: StoryManager; timelines: TimelineManager; ready: Promise<void> } {
+export function createApp(options: AppOptions): { server: Server; store: Store; tasks: TaskManager; chats: ChatManager; canvases: CanvasManager; story: StoryManager; timelines: TimelineManager; localize: LocalizeManager; ready: Promise<void> } {
   const store = new Store(options.dataDir);
   const { skills, problems } = loadSkills(options.skillsDir);
   for (const problem of problems) console.warn(`技能文件有问题，已跳过：${problem}`);
@@ -60,6 +62,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
   const chats = new ChatManager(store, tasks, () => skills, canvases, timelines);
   const story = new StoryManager(store, tasks, () => skills, canvases);
   const transcripts = new TranscriptManager(store, tasks, timelines, () => skills);
+  const localize = new LocalizeManager(store, tasks, timelines, () => skills);
   const ready = timelines.detect();
   const routes: Array<{ method: string; pattern: RegExp; keys: string[]; handler: Handler }> = [];
 
@@ -87,6 +90,8 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     transcripts: store.data.transcripts,
     /** 正在识别的素材。 */
     transcribing: transcripts.busy,
+    /** 正在按字幕配音的时间线和进度。 */
+    dubbing: localize.status,
     timelineUndo: store.data.timelines.filter((t) => timelines.canUndo(t.id)).map((t) => t.id),
     /** 这台电脑上有没有 ffmpeg。没有就不能导出。 */
     ffmpeg: timelines.ffmpeg,
@@ -488,6 +493,27 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     if (typeof input.from !== "number" || typeof input.to !== "number") throw new RequestError("要说清楚是哪一段。");
     return transcripts.short(params.id!, text(input.clipId), { from: input.from, to: input.to }, typeof input.title === "string" ? input.title : "");
   });
+  on("POST", "/api/timelines/:id/deliver", ({ params, body }) => {
+    const input = asObject(body);
+    return timelines.deliver(params.id!, { presets: Array.isArray(input.presets) ? input.presets.filter((p): p is string => typeof p === "string").slice(0, 12) : [], reframe: input.reframe === "fit" ? "fit" : "fill", platformLoudness: input.platformLoudness === true });
+  });
+  on("POST", "/api/timelines/:id/duplicate", ({ params }) => timelines.duplicate(params.id!));
+  on("POST", "/api/timelines/:id/comments", ({ params, body }) => timelines.addComment(params.id!, Number(asObject(body).t), text(asObject(body).text)));
+  on("PATCH", "/api/timelines/:id/comments/:comment", ({ params, body }) => timelines.updateComment(params.id!, params.comment!, asObject(body)));
+  on("DELETE", "/api/timelines/:id/comments/:comment", ({ params }) => timelines.removeComment(params.id!, params.comment!));
+  on("POST", "/api/timelines/:id/translate", ({ params, body }) => localize.translate(params.id!, text(asObject(body).trackId), text(asObject(body).language)));
+  on("POST", "/api/timelines/:id/dub", ({ params, body }) => {
+    const input = asObject(body);
+    return localize.dub(params.id!, text(input.trackId), text(input.voice), typeof input.modelId === "string" && input.modelId ? input.modelId : "auto");
+  });
+  on("GET", "/api/timelines/:id/credits", ({ params }) => ({ text: localize.credits(params.id!) }));
+  on("PUT", "/api/projects/:id/brand", ({ params, body }) => {
+    const project = store.data.projects.find((p) => p.id === params.id);
+    if (!project) throw new RequestError("找不到这个项目。");
+    project.brand = readBrand(body);
+    saved();
+    return project;
+  });
   on("POST", "/api/exports/:id/cancel", ({ params }) => (timelines.cancelExport(params.id!), { ok: true }));
   on("DELETE", "/api/exports/:id", ({ params }) => (timelines.removeExport(params.id!), { ok: true }));
 
@@ -560,6 +586,14 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
 
     if (path === "/api/events") return events(req, res);
     if (path === "/api/uploads" && req.method === "POST") return upload(req, res);
+    if (path === "/api/motion/render" && req.method === "POST") {
+      // 请求体是一串 PNG 帧，可能很大，直接流给 ffmpeg，不走普通接口那条“先读完再解析”的路。
+      try {
+        return json(res, 200, await timelines.renderMotion(req, Number(new URL(req.url ?? "", "http://x").searchParams.get("fps"))));
+      } catch (error) {
+        return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
+      }
+    }
     if (path.startsWith("/api/")) {
       for (const route of routes) {
         const match = route.method === req.method ? route.pattern.exec(path) : null;
@@ -622,7 +656,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     });
   }
 
-  return { server, store, tasks, chats, canvases, story, timelines, ready };
+  return { server, store, tasks, chats, canvases, story, timelines, localize, ready };
 }
 
 function loadSkills(dir: string): { skills: Skill[]; problems: string[] } {

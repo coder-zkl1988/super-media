@@ -7,6 +7,7 @@
  *
  * 操作的拆法参考了 FableCut 的 edit-ops。
  */
+import { MOTION_BLOCKS, readBrand, readMotionParams, type MotionSpec } from "./motion";
 
 export type TrackKind = "video" | "audio";
 
@@ -118,6 +119,8 @@ export interface Clip {
   color?: Grade;
   /** 文字片段的内容和样式，改了以后界面会重新画那张图。 */
   text?: { content: string; size: number; color: string; position: "top" | "middle" | "bottom" };
+  /** 动效片段：这段视频是哪个动效块、用什么参数渲染出来的。 */
+  motion?: MotionSpec;
 }
 
 export interface TimelineVersion {
@@ -128,6 +131,16 @@ export interface TimelineVersion {
   kind: "manual" | "auto";
   tracks: Track[];
   clips: Clip[];
+}
+
+/** 一条审片意见，钉在时间线的某一秒上。 */
+export interface ReviewComment {
+  id: string;
+  t: number;
+  text: string;
+  /** 处理完了。 */
+  done: boolean;
+  at: string;
 }
 
 export interface Timeline {
@@ -145,6 +158,8 @@ export interface Timeline {
   /** 导出时把整体响度拉到这个数（LUFS）。不设就不动。 */
   loudness?: number | null;
   versions: TimelineVersion[];
+  /** 审片意见。不算在撤销和版本里：恢复到旧版本时意见还在。 */
+  comments?: ReviewComment[];
   createdAt: string;
   updatedAt: string;
 }
@@ -224,6 +239,13 @@ function readMask(v: unknown): Clip["mask"] | undefined {
   const o = (v ?? {}) as Record<string, unknown>;
   if (o.shape !== "none" && o.shape !== "ellipse" && o.shape !== "rect") return undefined;
   return { shape: o.shape, size: finite(o.size) ? clamp(o.size, 0.05, 1) : 0.8, feather: finite(o.feather) ? clamp(o.feather, 0, 0.5) : 0.05 };
+}
+
+function readMotion(v: unknown): MotionSpec | undefined {
+  if (typeof v !== "object" || v === null) return undefined;
+  const o = v as Record<string, unknown>;
+  if (typeof o.block !== "string" || !MOTION_BLOCKS.some((b) => b.id === o.block)) return undefined;
+  return { block: o.block, params: readMotionParams(o.block, o.params), brand: readBrand(o.brand) };
 }
 
 function readText(v: unknown): Clip["text"] | undefined {
@@ -344,6 +366,7 @@ export function normalizeTimelineOps(timeline: Timeline, input: unknown, makeId:
             speed: speed === 1 ? undefined : speed,
             color: readGrade(c.color),
             text: kind === "text" ? (readText(c.text) ?? fail("文字片段要有 text.content。")) : undefined,
+            motion: kind === "video" ? readMotion(c.motion) : undefined,
           },
         };
       }
@@ -616,4 +639,49 @@ export function describeTimelineOps(t: Timeline, ops: TimelineOp[]): string[] {
         return op.v === null ? `去掉${name(op.id)}在第 ${op.t} 秒的${KEY_LABEL[op.prop]}关键帧` : `${name(op.id)}在第 ${op.t} 秒把${KEY_LABEL[op.prop]}设成 ${op.v}`;
     }
   });
+}
+
+/**
+ * 两个版本之间差在哪。按片段的编号对：多了谁、少了谁、谁被挪了、剪了、改了。
+ * before 是旧的，after 是新的。
+ */
+export function diffTimelines(before: Pick<Timeline, "tracks" | "clips">, after: Pick<Timeline, "tracks" | "clips">): string[] {
+  const out: string[] = [];
+  const quote = (c: Clip) => `“${c.name}”`;
+  const trackName = (state: Pick<Timeline, "tracks">, id: string) => state.tracks.find((t) => t.id === id)?.name ?? id;
+  const old = new Map(before.clips.map((c) => [c.id, c]));
+  const now = new Map(after.clips.map((c) => [c.id, c]));
+  const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  for (const track of after.tracks) if (!before.tracks.some((t) => t.id === track.id)) out.push(`多了一条轨“${track.name}”`);
+  for (const track of before.tracks) if (!after.tracks.some((t) => t.id === track.id)) out.push(`少了一条轨“${track.name}”`);
+  for (const c of [...after.clips].sort((a, b) => a.start - b.start)) {
+    const was = old.get(c.id);
+    if (!was) {
+      out.push(`多了${quote(c)}：在${trackName(after, c.trackId)}的第 ${c.start} 秒，长 ${c.duration} 秒`);
+      continue;
+    }
+    const changes: string[] = [];
+    if (was.trackId !== c.trackId) changes.push(`从${trackName(before, was.trackId)}换到${trackName(after, c.trackId)}`);
+    if (was.start !== c.start) changes.push(`从第 ${was.start} 秒挪到第 ${c.start} 秒`);
+    if (was.duration !== c.duration) changes.push(`长度从 ${was.duration} 秒变成 ${c.duration} 秒`);
+    if (was.offset !== c.offset) changes.push(`素材起点从 ${was.offset} 秒变成 ${c.offset} 秒`);
+    if (speedOf(was) !== speedOf(c)) changes.push(`速度从 ${speedOf(was)}× 变成 ${speedOf(c)}×`);
+    if (was.name !== c.name) changes.push(`改名（原来叫“${was.name}”）`);
+    const touched = [
+      was.volume !== c.volume || was.fadeIn !== c.fadeIn || was.fadeOut !== c.fadeOut ? "声音" : "",
+      !same(was.transition, c.transition) ? "转场" : "",
+      !same(was.keys, c.keys) ? "关键帧" : "",
+      !same(was.mask, c.mask) ? "蒙版" : "",
+      !same(was.color, c.color) ? "调色" : "",
+      !same(was.text, c.text) || !same(was.motion, c.motion) || was.src !== c.src ? "内容" : "",
+    ].filter(Boolean);
+    if (touched.length) changes.push(`改了${touched.join("、")}`);
+    if (changes.length) out.push(`${quote(c)}：${changes.join("，")}`);
+  }
+  for (const c of [...before.clips].sort((a, b) => a.start - b.start)) if (!now.has(c.id)) out.push(`少了${quote(c)}（原来在${trackName(before, c.trackId)}的第 ${c.start} 秒）`);
+  for (const track of after.tracks) {
+    const was = before.tracks.find((t) => t.id === track.id);
+    if (was && !(was.name === track.name && !!was.off === !!track.off && !!was.locked === !!track.locked && (was.volume ?? 1) === (track.volume ?? 1) && same(was.fx, track.fx))) out.push(`“${track.name}”这条轨的设置变了`);
+  }
+  return out;
 }

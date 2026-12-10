@@ -19,6 +19,8 @@ export interface AppState {
   transcripts: Transcript[];
   /** 正在识别的素材文件。 */
   transcribing: string[];
+  /** 正在按字幕配音的时间线和进度。 */
+  dubbing: Array<{ timelineId: string; done: number; total: number; running: boolean; notes: string[]; error?: string }>;
   timelineUndo: string[];
   /** 这台电脑上有没有 ffmpeg。没有就不能导出。 */
   ffmpeg: { available: boolean; version?: string };
@@ -43,7 +45,10 @@ export interface ExportRecord {
   id: string;
   timelineId: string;
   title: string;
-  status: "running" | "succeeded" | "failed" | "cancelled";
+  status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
+  batch?: string;
+  preset?: string;
+  filename?: string;
   progress: number;
   width: number;
   height: number;
@@ -52,7 +57,7 @@ export interface ExportRecord {
   url?: string;
   bytes?: number;
   notes: string[];
-  check?: { seconds: number; width: number; height: number; hasAudio: boolean; problems: string[]; loudness?: number; peak?: number };
+  check?: { seconds: number; width: number; height: number; hasAudio: boolean; problems: string[]; checks?: Array<{ ok: boolean; text: string }>; loudness?: number; peak?: number };
   error?: { message: string; raw?: string };
   createdAt: string;
   finishedAt?: string;

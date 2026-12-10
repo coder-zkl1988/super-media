@@ -329,3 +329,21 @@ textarea.input.raw-edit { height: 180px; padding: 8px 10px; font-family: ui-mono
 .measure > div { display: flex; flex-direction: column; gap: 2px; padding: 12px; border-radius: 10px; background: var(--ink); }
 .measure .big { font-size: 30px; font-weight: 600; color: var(--lime); line-height: 1; }
 .measure .meta { color: rgba(255, 255, 255, 0.6); }
+
+/* 动效、版本与审片、交付 */
+.motion-stage { width: 100%; border-radius: 10px; overflow: hidden; background-color: #6f7472; background-image: linear-gradient(45deg, #666b69 25%, transparent 25%, transparent 75%, #666b69 75%), linear-gradient(45deg, #666b69 25%, transparent 25%, transparent 75%, #666b69 75%); background-size: 20px 20px; background-position: 0 0, 10px 10px; }
+.motion-stage canvas { display: block; width: 100%; height: 100%; }
+.review-row { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-top: 1px solid var(--divider); }
+.review-row .tag { border: none; font-family: var(--font-num); font-size: 12.5px; }
+.review-row .review-text { flex: 1; min-width: 0; font-size: 13.5px; overflow-wrap: anywhere; }
+.review-row.done .review-text { color: var(--text-2); text-decoration: line-through; }
+.review-row input[type="checkbox"], .preset input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--ink); flex: none; }
+.diff { margin: 0; padding: 10px 12px 10px 28px; border-radius: 10px; background: var(--surface); font-size: 13px; line-height: 1.7; }
+.preset { display: flex; align-items: flex-start; gap: 10px; padding: 9px 11px; border-radius: 10px; background: var(--surface); }
+.preset.on { box-shadow: inset 0 0 0 1.5px var(--ink); }
+.preset input { margin-top: 3px; }
+.warn-text { color: var(--amber); }
+.checks { margin: 0; padding: 8px 10px; list-style: none; border-radius: 10px; background: var(--surface); font-size: 12px; display: flex; flex-wrap: wrap; gap: 2px 12px; }
+.checks .ok { color: var(--text-body); }
+.checks .bad { color: var(--ink); font-weight: 700; background: var(--flame-tint); border-radius: 4px; padding: 0 4px; }
+.credits { margin: 0; padding: 12px; border-radius: 10px; background: var(--surface); font-family: inherit; font-size: 12.5px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
