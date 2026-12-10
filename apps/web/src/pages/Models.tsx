@@ -238,7 +238,7 @@ function ProtocolEditor({ model }: { model: ModelRecord }) {
               </button>
             </div>
             <span className="meta">
-              可以用的占位符：{"{model} {prompt} {seconds} {ratio} {size} {voice} {image} {image_base64} {images} {audio} {jobId}"}。jobId 和 poll 用来查询要等的任务；结果直接在返回里的接口不用写。resultType 可以是 url、base64、text、file。保存时会检查，写错了当场告诉你。
+              可以用的占位符：{"{model} {prompt} {seconds} {ratio} {size} {voice} {image} {image_base64} {images} {audio} {video} {video_base64} {tool} {from} {to} {jobId}"}。{"{video}"} 到 {"{to}"} 是“改已有的视频”用的：那段视频、用的是哪个工具、只动第几秒到第几秒。jobId 和 poll 用来查询要等的任务；结果直接在返回里的接口不用写。resultType 可以是 url、base64、text、file。保存时会检查，写错了当场告诉你。
             </span>
           </>
         )}
