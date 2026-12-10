@@ -2,6 +2,7 @@
 name: 人物肖像
 description: 出一张人物为主体的肖像或半身像
 when: 用户要人物照、头像、角色定妆照
+category: 通用
 ---
 # 人物肖像
 

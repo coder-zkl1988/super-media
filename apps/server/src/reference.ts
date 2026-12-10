@@ -43,8 +43,8 @@ export class ReferenceManager {
     if (info.kind !== "video" || !info.seconds) throw new RequestError("这不是一个能读出长度的视频文件。");
     if (info.seconds > 600) throw new RequestError("参考片最长 10 分钟。太长的先自己截一段。");
     const { models, settings, providers } = this.store.data;
-    const vision = selectModel(models, { category: "chat", mode: "vision", preference: settings.preference.chat }).chosen?.model;
-    const model = vision ?? selectModel(models, { category: "chat", mode: "text", preference: settings.preference.chat }).chosen?.model;
+    const vision = selectModel(models, { category: "chat", mode: "vision", preference: settings.preference.chat, prefer: settings.defaultModels?.chat }).chosen?.model;
+    const model = vision ?? selectModel(models, { category: "chat", mode: "text", preference: settings.preference.chat, prefer: settings.defaultModels?.chat }).chosen?.model;
     const provider = model && providers.find((p) => p.id === model.providerId);
     const apiKey = model && this.store.key(model.providerId);
     if (!model || !provider || !apiKey) throw new RequestError("解读参考片需要一个对话模型。去“设置 · 模型与接口”接一个。");

@@ -1,10 +1,11 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, join, resolve } from "node:path";
 import { BUNDLE_LIMIT, exportProject, importProject } from "./bundle";
+import { writeZip } from "./zip";
 import { PageError, readHtml, readJson } from "./web";
-import { CAMERA_EFFECTS, CHARACTER_VIEWS, COPY_LOOK_PROMPT, sourceUsed, speedOf, type Clip, chainMoves, moveMessages, readMoveSteps, readParts, type CharacterViewId, mergeAssetFields, mergeDirection, musicBriefMessages, readDirection, readLyrics, readMusicBrief } from "@super-media/core";
+import { CAMERA_EFFECTS, CATEGORY_LABEL, PROMPT_STEPS, stepRules, type PromptStepId, reviewFixText, packMessages, packText, readPack, readCustomPreset, agentPermissions, type AgentPermissions, CHARACTER_VIEWS, COPY_LOOK_PROMPT, sourceUsed, speedOf, type Clip, chainMoves, moveMessages, readMoveSteps, readParts, type CharacterViewId, mergeAssetFields, mergeDirection, musicBriefMessages, readDirection, readLyrics, readMusicBrief } from "@super-media/core";
 import {
   meaningMessage,
   extractJson,
@@ -35,6 +36,7 @@ import {
   readBrand,
   readImageInfo,
   parseSkill,
+  skillSource,
   ASSET_KIND_LABEL,
   ASSIST_ASKS,
   PROJECT_TEMPLATES,
@@ -94,16 +96,42 @@ export interface AppOptions {
 
 type Handler = (ctx: { req: IncomingMessage; res: ServerResponse; params: Record<string, string>; body: unknown }) => Promise<unknown> | unknown;
 
+/** 导出全部作品的总上限：zip 不带 zip64，再大就装不下了。 */
+const EXPORT_ALL_LIMIT = 2 * 1024 * 1024 * 1024;
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 export function createApp(options: AppOptions): { server: Server; store: Store; tasks: TaskManager; chats: ChatManager; canvases: CanvasManager; story: StoryManager; timelines: TimelineManager; localize: LocalizeManager; director: DirectorManager; ready: Promise<void> } {
   const store = new Store(options.dataDir);
-  const { skills, problems } = loadSkills(options.skillsDir);
-  for (const problem of problems) console.warn(`技能文件有问题，已跳过：${problem}`);
+  // 自己写的技能放在数据目录里，和程序自带的分开：升级程序不会冲掉，删也只能删自己的。
+  const mySkillsDir = join(options.dataDir, "skills");
+  const loadAllSkills = () => {
+    const built = loadSkills(options.skillsDir);
+    const mine = loadSkills(mySkillsDir);
+    for (const problem of [...built.problems, ...mine.problems]) console.warn(`技能文件有问题，已跳过：${problem}`);
+    return [...built.skills, ...mine.skills.filter((m) => !built.skills.some((b) => b.id === m.id)).map((m) => ({ ...m, mine: true }))];
+  };
+  let skills = loadAllSkills();
+  const makeSkill = (input: Record<string, unknown>) => {
+    try {
+      return skillSource({ name: input.name, description: input.description, when: input.when, category: input.category, body: input.body });
+    } catch (error) {
+      throw new RequestError(error instanceof Error ? error.message : String(error));
+    }
+  };
+  const saveSkill = (input: Record<string, unknown>, replace: boolean): Skill => {
+    const made = makeSkill(input);
+    const file = join(mySkillsDir, `${made.id}.md`);
+    if (!replace && existsSync(file)) throw new RequestError("已经有一个同名的技能了。换个名字，或者在技能库里改那一个。");
+    mkdirSync(mySkillsDir, { recursive: true });
+    writeFileSync(file, made.source);
+    skills = loadAllSkills();
+    return skills.find((k) => k.id === made.id)!;
+  };
   const tasks = new TaskManager(store, () => skills, options.pollMs);
   const canvases = new CanvasManager(store, tasks);
   const timelines = new TimelineManager(store, tasks, options.bin);
   const chats = new ChatManager(store, tasks, () => skills, canvases, timelines);
+  chats.saveSkill = (input) => saveSkill(input, false);
   const story = new StoryManager(store, tasks, () => skills, canvases);
   const transcripts = new TranscriptManager(store, tasks, timelines, () => skills);
   const localize = new LocalizeManager(store, tasks, timelines, () => skills);
@@ -129,7 +157,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     settings: store.data.settings,
     tasks: tasks.tasks.slice(0, 300),
     spent: tasks.spent(),
-    skills: skills.map(({ id, name, description, when }) => ({ id, name, description, when })),
+    skills: skills.map(({ id, name, description, when, category, mine }) => ({ id, name, description, when, category: category ?? "通用", mine: mine === true })),
     projects: store.data.projects,
     assets: store.data.assets,
     chats: store.data.chats,
@@ -303,6 +331,23 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
         if (value === "quality" || value === "balanced" || value === "cost") s.preference[key] = value;
       }
     }
+    if (input.defaultModels && typeof input.defaultModels === "object") {
+      const next = { ...s.defaultModels };
+      for (const key of ["image", "video", "speech", "music", "chat"] as const) {
+        if (!(key in input.defaultModels)) continue;
+        const id = input.defaultModels[key];
+        if (id === null || id === "" || id === undefined) delete next[key];
+        else if (typeof id === "string" && store.data.models.some((m) => m.id === id && m.category === key)) next[key] = id;
+        else throw new RequestError(`“${CATEGORY_LABEL[key]}”的默认模型找不到，或者不是${CATEGORY_LABEL[key]}模型。`);
+      }
+      s.defaultModels = next;
+    }
+    if (input.agent && typeof input.agent === "object") {
+      const now = agentPermissions(s);
+      for (const key of Object.keys(now) as Array<keyof AgentPermissions>) if (typeof input.agent[key] === "boolean") now[key] = input.agent[key];
+      s.agent = now;
+    }
+    if (input.canvasBackground === "dots" || input.canvasBackground === "grid" || input.canvasBackground === "blank") s.canvasBackground = input.canvasBackground;
     saved();
     return s;
   });
@@ -472,7 +517,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     const input = asObject(body);
     if (!timelines.ffmpeg.available) throw new RequestError("这台电脑上没有 ffmpeg，没法从视频里取画面。");
     const { models, settings, providers } = store.data;
-    const model = selectModel(models.filter((m) => m.modes.includes("vision")), { category: "chat", mode: "vision", preference: settings.preference.chat }).chosen?.model;
+    const model = selectModel(models.filter((m) => m.modes.includes("vision")), { category: "chat", mode: "vision", preference: settings.preference.chat, prefer: settings.defaultModels?.chat }).chosen?.model;
     const provider = model && providers.find((x) => x.id === model.providerId);
     const apiKey = model && store.key(model.providerId);
     if (!model || !provider || !apiKey) throw new RequestError("按画面配乐要一个能看图的对话模型。去“设置 · 模型与接口”接一个，并勾上“能看图”。");
@@ -504,7 +549,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     if (!p || !target) throw new RequestError("机位的坐标不对。");
     const seconds = typeof input.seconds === "number" && Number.isFinite(input.seconds) ? Math.min(30, Math.max(1, input.seconds)) : 6;
     const { models, settings, providers } = store.data;
-    const model = selectModel(models, { category: "chat", mode: "text", preference: settings.preference.chat }).chosen?.model;
+    const model = selectModel(models, { category: "chat", mode: "text", preference: settings.preference.chat, prefer: settings.defaultModels?.chat }).chosen?.model;
     const provider = model && providers.find((x) => x.id === model.providerId);
     const apiKey = model && store.key(model.providerId);
     if (!model || !provider || !apiKey) throw new RequestError("说一句话让镜头自己走，要一个对话模型。去“设置 · 模型与接口”接一个。");
@@ -630,7 +675,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     const ask = ASSIST_ASKS.find((a) => a.id === input.askId)?.ask ?? mine?.instruction ?? text(input.ask).slice(0, 500);
     if (!ask) throw new RequestError("选一种改法，或者写一句想怎么改。");
     const { models, settings, providers } = store.data;
-    const model = selectModel(models, { category: "chat", mode: "text", preference: settings.preference.chat }).chosen?.model;
+    const model = selectModel(models, { category: "chat", mode: "text", preference: settings.preference.chat, prefer: settings.defaultModels?.chat }).chosen?.model;
     const provider = model && providers.find((x) => x.id === model.providerId);
     const apiKey = model && store.key(model.providerId);
     if (!model || !provider || !apiKey) throw new RequestError("小助手需要一个对话模型。去“设置 · 模型与接口”接一个。");
@@ -645,7 +690,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     const said = text(input.prompt).slice(0, 4000);
     if (said.length < 2) throw new RequestError("说说要写什么。");
     const { models, settings, providers } = store.data;
-    const model = selectModel(models, { category: "chat", mode: "text", preference: settings.preference.chat }).chosen?.model;
+    const model = selectModel(models, { category: "chat", mode: "text", preference: settings.preference.chat, prefer: settings.defaultModels?.chat }).chosen?.model;
     const provider = model && providers.find((x) => x.id === model.providerId);
     const apiKey = model && store.key(model.providerId);
     if (!model || !provider || !apiKey) throw new RequestError("写文字要一个对话模型。去“设置 · 模型与接口”接一个。");
@@ -1316,6 +1361,16 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
   on("POST", "/api/timelines/:id/versions", ({ params, body }) => timelines.saveVersion(params.id!, text(asObject(body).name)));
   on("POST", "/api/timelines/:id/versions/:version/restore", ({ params }) => timelines.restoreVersion(params.id!, params.version!));
   on("DELETE", "/api/timelines/:id/versions/:version", ({ params }) => timelines.removeVersion(params.id!, params.version!));
+  on("POST", "/api/timelines/:id/versions/:version/revert", ({ params, body }) => timelines.revertItem(params.id!, params.version!, text(asObject(body).key)));
+  // 把还没处理的审片意见交给这条时间线的助手：它要改时也是先交给你看。
+  on("POST", "/api/timelines/:id/review-fix", ({ params }) => {
+    const timeline = timelines.find(params.id!);
+    const open = (timeline.comments ?? []).filter((c) => !c.done);
+    if (!open.length) throw new RequestError("没有待处理的审片意见。");
+    if (!agentPermissions(store.data.settings).timeline) throw new RequestError("你在“设置 · 智能体与技能”里关掉了“可以改时间线”。打开它，或者自己照着意见改。");
+    const session = store.data.chats.find((c) => c.timelineId === timeline.id) ?? chats.create(timeline.projectId, undefined, timeline.id);
+    return chats.send(session.id, reviewFixText(timeline.comments ?? []));
+  });
   on("POST", "/api/timelines/:id/export", ({ params, body }) => timelines.startExport(params.id!, typeof asObject(body).short === "number" ? (asObject(body).short as number) : 1080));
   on("POST", "/api/transcripts", ({ body }) => transcripts.transcribe(text(asObject(body).src), typeof asObject(body).modelId === "string" ? (asObject(body).modelId as string) : undefined));
   on("POST", "/api/timelines/:id/cut", ({ params, body }) => {
@@ -1381,6 +1436,89 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     return localize.dub(params.id!, text(input.trackId), text(input.voice), typeof input.modelId === "string" && input.modelId ? input.modelId : "auto");
   });
   on("GET", "/api/timelines/:id/credits", ({ params }) => ({ text: localize.credits(params.id!) }));
+  /**
+   * 发布包：这一批成片、按各自尺寸截的封面、3 版标题和 3 版简介（要接了对话模型）、署名，打成一个 zip。
+   * 没接对话模型照样打包，只是标题简介那段换成一句说明。
+   */
+  on("POST", "/api/timelines/:id/pack", async ({ params, body }) => {
+    const input = asObject(body);
+    const timeline = timelines.find(params.id!);
+    const records = timelines.packBatch(timeline.id, text(input.batch) || undefined);
+    const { models, settings, providers } = store.data;
+    const model = selectModel(models, { category: "chat", mode: "text", preference: settings.preference.chat, prefer: settings.defaultModels?.chat }).chosen?.model;
+    const provider = model && providers.find((x) => x.id === model.providerId);
+    const apiKey = model && store.key(model.providerId);
+    let words: { titles: string[]; descriptions: string[] } | null = null;
+    let note = "";
+    if (!model || !provider || !apiKey) note = "没接对话模型，标题和简介没有写。接好以后再打一次包，或者自己写。";
+    else {
+      try {
+        const messages = packMessages({
+          title: timeline.title,
+          seconds: records[0]!.duration,
+          platforms: records.map((r) => r.preset ?? `${r.width}×${r.height}`),
+          texts: [...timeline.clips].sort((a, b) => a.start - b.start).flatMap((c) => (c.text?.content.trim() ? [c.text.content.trim()] : [])),
+          clips: timeline.clips.filter((c) => c.kind !== "text" && c.kind !== "adjust").map((c) => c.name),
+        });
+        words = readPack((await chat({ baseUrl: provider.baseUrl, apiKey }, model.name, messages, { timeoutMs: 120_000 })).text);
+      } catch (error) {
+        note = `标题和简介没写成：${error instanceof Error ? error.message : String(error)}。成片、封面和署名照样打进包里了。`;
+      }
+    }
+    const made = await timelines.pack(records, packText(words, localize.credits(timeline.id), note));
+    return { ...made, titles: words?.titles ?? [], descriptions: words?.descriptions ?? [], note, model: words ? model!.name : null };
+  });
+  // 流程里的小助手：每一步的说明可以改，改一次存一版，随时换回哪一版或者默认。
+  const stepOf = (raw: string): PromptStepId => {
+    const step = PROMPT_STEPS.find((p) => p.id === raw);
+    if (!step) throw new RequestError("没有这一步。");
+    return step.id;
+  };
+  on("POST", "/api/prompt-steps/:id/versions", ({ params, body }) => {
+    const stepId = stepOf(params.id!);
+    const said = typeof asObject(body).text === "string" ? (asObject(body).text as string).replace(/\r/g, "").trim() : "";
+    if (said.length < 10) throw new RequestError("说明写具体一点，至少 10 个字。");
+    if (said.length > 4000) throw new RequestError("说明太长了，4000 字以内。");
+    const s = store.data.settings;
+    const own = s.prompts?.[stepId] ?? { versions: [], use: -1 };
+    // 最多留 10 版，挤掉最旧的；正在用的那一版跟着挪。
+    const versions = [...own.versions, { text: said, at: new Date().toISOString() }].slice(-10);
+    s.prompts = { ...s.prompts, [stepId]: { versions, use: versions.length - 1 } };
+    saved();
+    return s;
+  });
+  on("POST", "/api/prompt-steps/:id/use", ({ params, body }) => {
+    const stepId = stepOf(params.id!);
+    const s = store.data.settings;
+    const own = s.prompts?.[stepId] ?? { versions: [], use: -1 };
+    const use = asObject(body).use;
+    if (typeof use !== "number" || !Number.isInteger(use) || use < -1 || use >= own.versions.length) throw new RequestError("没有这一版。");
+    s.prompts = { ...s.prompts, [stepId]: { ...own, use } };
+    saved();
+    return s;
+  });
+  on("POST", "/api/prompt-steps/:id/try", async ({ params, body }) => {
+    const stepId = stepOf(params.id!);
+    const input = asObject(body);
+    const rules = typeof input.text === "string" && input.text.trim() ? input.text : stepRules(stepId, store.data.settings.prompts?.[stepId]);
+    return story.tryStep(stepId, rules, text(input.sample));
+  });
+  on("POST", "/api/settings/delivery-presets", ({ body }) => {
+    const s = store.data.settings;
+    const list = s.deliveryPresets ?? [];
+    if (list.length >= 20) throw new RequestError("自定预设最多存 20 个，先删掉几个用不到的。");
+    const preset = read(() => readCustomPreset(body, list.map((p) => p.label), () => randomUUID().slice(0, 8)));
+    if (preset.codec === "h265" && timelines.ffmpeg.h265 === false) throw new RequestError("这台电脑上的 ffmpeg 没带 H.265 编码器（libx265），存了也导不出来。换成 H.264，或者装一个带 libx265 的 ffmpeg。");
+    s.deliveryPresets = [...list, preset];
+    saved();
+    return s;
+  });
+  on("DELETE", "/api/settings/delivery-presets/:id", ({ params }) => {
+    const s = store.data.settings;
+    s.deliveryPresets = (s.deliveryPresets ?? []).filter((p) => p.id !== params.id);
+    saved();
+    return s;
+  });
   on("PUT", "/api/projects/:id/brand", ({ params, body }) => {
     const project = store.data.projects.find((p) => p.id === params.id);
     if (!project) throw new RequestError("找不到这个项目。");
@@ -1415,7 +1553,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     const query = text(asObject(body).query).trim();
     if (!query) throw new RequestError("写一句要找什么画面。");
     const { models, settings, providers } = store.data;
-    const model = selectModel(models, { category: "chat", mode: "text", preference: settings.preference.chat }).chosen?.model;
+    const model = selectModel(models, { category: "chat", mode: "text", preference: settings.preference.chat, prefer: settings.defaultModels?.chat }).chosen?.model;
     const provider = model && providers.find((x) => x.id === model.providerId);
     const apiKey = model && store.key(model.providerId);
     if (!model || !provider || !apiKey) throw new RequestError("按意思找要一个对话模型。去“设置 · 模型与接口”接一个；不接的话直接用英文词搜。");
@@ -1527,6 +1665,31 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     return skill;
   });
 
+  on("POST", "/api/skills", ({ body }) => {
+    const input = asObject(body);
+    if (typeof input.id === "string" && input.id) {
+      // 改自己的技能：名字变了 id 也会变，先删旧文件。
+      const old = skills.find((k) => k.id === input.id);
+      if (!old?.mine) throw new RequestError("程序自带的技能不能改。可以照着它另写一个自己的。");
+      const made = makeSkill(input);
+      if (made.id !== old.id) {
+        if (existsSync(join(mySkillsDir, `${made.id}.md`))) throw new RequestError("已经有一个同名的技能了，换个名字。");
+        rmSync(join(mySkillsDir, `${old.id}.md`), { force: true });
+      }
+      return saveSkill(input, true);
+    }
+    return saveSkill(input, false);
+  });
+
+  on("DELETE", "/api/skills/:id", ({ params }) => {
+    const skill = skills.find((s) => s.id === params.id);
+    if (!skill) throw new RequestError("找不到这个技能。");
+    if (!skill.mine) throw new RequestError("程序自带的技能不能删。");
+    rmSync(join(mySkillsDir, `${skill.id}.md`), { force: true });
+    skills = loadAllSkills();
+    return { ok: true };
+  });
+
   const server = createServer((req, res) => {
     void handle(req, res).catch((error: unknown) => {
       console.error(error);
@@ -1557,6 +1720,36 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
       } catch (error) {
         return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
       }
+    }
+    // 导出全部作品：每个项目一个 .smproj，再装进一个 zip。哪个项目太大打不进去，就写在包里的说明里。
+    if (path === "/api/export-all" && req.method === "GET") {
+      const entries: Array<{ name: string; data: Uint8Array }> = [];
+      const skipped: string[] = [];
+      const used = new Set<string>();
+      let total = 0;
+      for (const project of store.data.projects) {
+        try {
+          const made = exportProject(store, project.id);
+          total += made.bytes.length;
+          if (total > EXPORT_ALL_LIMIT) {
+            skipped.push(`${project.name}：加上它整个包超过 2GB 了，到项目列表里单独导出`);
+            total -= made.bytes.length;
+            continue;
+          }
+          let name = made.name;
+          for (let n = 2; used.has(name); n += 1) name = made.name.replace(/\.smproj$/, ` (${n}).smproj`);
+          used.add(name);
+          entries.push({ name, data: made.bytes });
+        } catch (error) {
+          skipped.push(`${project.name}：${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      if (!entries.length) return json(res, 400, { error: skipped.length ? `一个项目都没打进去：${skipped.join("；")}` : "还没有项目。" });
+      entries.push({ name: "说明.txt", data: new TextEncoder().encode([`导出时间：${new Date().toLocaleString("zh-CN", { hour12: false })}`, `打进来 ${entries.length} 个项目，每个是一个 .smproj，在“项目”里点“导入旧工程”一个个导回去。`, "密钥没有打进来，换电脑后要重新填。", ...(skipped.length ? ["", "没打进来的：", ...skipped] : [])].join("\n")) });
+      const bytes = writeZip(entries);
+      const day = new Date().toISOString().slice(0, 10);
+      res.writeHead(200, { "Content-Type": "application/zip", "Content-Length": bytes.length, "Content-Disposition": `attachment; filename="all-projects-${day}.zip"; filename*=UTF-8''${encodeURIComponent(`全部作品_${day}.zip`)}` });
+      return void res.end(bytes);
     }
     if (path === "/api/projects/import" && req.method === "POST") {
       const chunks: Buffer[] = [];

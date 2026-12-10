@@ -1,7 +1,7 @@
-import { Suspense, lazy, type ReactNode } from "react";
+import { Suspense, lazy, useEffect, useRef, type ReactNode } from "react";
 import { Link, Navigate, NavLink, Outlet, Route, Routes, useLocation } from "react-router";
 import { ALL_SCREENS, AREAS, MOVED, SETTINGS, type Screen } from "./nav";
-import { useApp, useSaving } from "./api";
+import { useApp, useSaving, type AppState } from "./api";
 import { SearchBox } from "./search";
 import { Num, Sticker } from "./ui";
 import { ThemeToggle } from "./theme";
@@ -98,9 +98,43 @@ function SaveState() {
   );
 }
 
+/**
+ * “做完响一声提醒我”：哪段对话从“在做”变成停下来，就响一声；浏览器允许通知的话再弹一个。
+ * 只在这个页面开着时有效，关了浏览器就不会提醒。
+ */
+function useDoneChime(state: AppState | null): void {
+  const was = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!state) return;
+    const now = new Set(state.chats.filter((c) => c.running).map((c) => c.id));
+    const finished = [...was.current].filter((id) => !now.has(id));
+    was.current = now;
+    if (!finished.length || !state.settings.agent?.notify) return;
+    try {
+      const audio = new AudioContext();
+      const tone = audio.createOscillator();
+      const gain = audio.createGain();
+      tone.frequency.value = 880;
+      gain.gain.setValueAtTime(0.15, audio.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + 0.4);
+      tone.connect(gain).connect(audio.destination);
+      tone.start();
+      tone.stop(audio.currentTime + 0.4);
+      tone.onended = () => void audio.close();
+    } catch {
+      // 浏览器不让出声就算了。
+    }
+    if (typeof Notification !== "undefined" && Notification.permission === "granted" && document.hidden) {
+      const title = state.chats.find((c) => c.id === finished[0])?.title ?? "助手";
+      new Notification("助手做完了", { body: `“${title}”这一轮做完了，回来看看。` });
+    }
+  }, [state]);
+}
+
 function Shell() {
   const { pathname } = useLocation();
   const { state, offline, project, setProject } = useApp();
+  useDoneChime(state);
   const inSettings = pathname.startsWith("/settings");
   const area = inSettings ? null : AREAS.find((a) => a.screens.some((s) => s.path === pathname));
   // 不放在页签上的页面按设计稿从别处进来；图片工具正打开时才在页签上露出来。

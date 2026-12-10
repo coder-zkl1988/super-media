@@ -434,7 +434,7 @@ function Board({ doc, docs, state, onPick, onCreate }: { doc: CanvasDoc; docs: C
         <ErrorNote error={action.error} />
         <div
           ref={stage}
-          className={`stage bg-${doc.background ?? "dots"}${marqueeMode ? " marquee" : ""}`}
+          className={`stage bg-${doc.background ?? state.settings.canvasBackground ?? "dots"}${marqueeMode ? " marquee" : ""}`}
           tabIndex={0}
           aria-label={marqueeMode ? "画布，拖空白处框选" : "画布，拖空白处平移，按住 Shift 拖是框选"}
           onPointerDown={startPan}
@@ -1249,6 +1249,7 @@ function Minimap({ nodes, view, stage, selected, onJump, onHide }: { nodes: Canv
 
 function CanvasMenu({ doc }: { doc: CanvasDoc }) {
   const [title, setTitle] = useState(doc.title);
+  const { state } = useApp();
   const action = useAction();
   const picker = useRef<HTMLInputElement>(null);
   const download = () =>
@@ -1279,7 +1280,7 @@ function CanvasMenu({ doc }: { doc: CanvasDoc }) {
       <input id="c-title" className="input" value={title} onChange={(e) => setTitle(e.target.value)} onBlur={() => title.trim() && title !== doc.title && void action.run(() => call("PATCH", `/api/canvases/${doc.id}`, { title }))} />
       <label className="pill" style={{ alignSelf: "flex-start" }}>
         画布的底
-        <select value={doc.background ?? "dots"} onChange={(e) => void action.run(() => call("PATCH", `/api/canvases/${doc.id}`, { background: e.target.value }))}>
+        <select value={doc.background ?? state?.settings.canvasBackground ?? "dots"} onChange={(e) => void action.run(() => call("PATCH", `/api/canvases/${doc.id}`, { background: e.target.value }))}>
           {CANVAS_BACKGROUNDS.map((b) => (
             <option key={b.value} value={b.value}>
               {b.label}

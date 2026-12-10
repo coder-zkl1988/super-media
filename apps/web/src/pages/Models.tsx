@@ -20,7 +20,7 @@ export function Models() {
         <ModelTable state={state} />
       </div>
       <aside className="col side" style={{ flexBasis: 320 }}>
-        <Preferences settings={state.settings} />
+        <Preferences settings={state.settings} models={state.models} />
         <ContextPreview stamp={JSON.stringify(state.models.map((m) => [m.id, m.enabled, m.modes, m.verify.state]))} />
       </aside>
     </main>
@@ -284,7 +284,16 @@ function PriceInput({ model, onSave }: { model: ModelRecord; onSave: (price: num
   return <input className="input sm" inputMode="decimal" aria-label={`${model.name} 的单价`} placeholder="没填" value={text} onChange={(e) => setText(e.target.value)} onBlur={commit} onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()} />;
 }
 
-function Preferences({ settings }: { settings: Settings }) {
+/** 每种活儿在“默认用谁”里叫什么。对话模型拆剧本、当助手都用它。 */
+const JOBS = [
+  { key: "image", label: "图片" },
+  { key: "video", label: "视频" },
+  { key: "speech", label: "配音" },
+  { key: "music", label: "音乐和音效" },
+  { key: "chat", label: "拆剧本和助手" },
+] as const;
+
+function Preferences({ settings, models }: { settings: Settings; models: ModelRecord[] }) {
   const act = useAction();
   const put = (body: Partial<Settings>) => act.run(() => call("PUT", "/api/settings", body));
   const options: Array<{ value: Preference; label: string }> = [
@@ -294,13 +303,30 @@ function Preferences({ settings }: { settings: Settings }) {
   ];
   return (
     <section className="card">
-      <h2>自动选模型时看重什么</h2>
-      {(["image", "chat"] as const).map((key) => (
-        <div key={key} className="row between">
-          <span style={{ fontWeight: 500 }}>{CATEGORY_LABEL[key]}</span>
-          <Seg small label={`${CATEGORY_LABEL[key]}偏好`} value={settings.preference[key]} options={options} onChange={(value) => void put({ preference: { ...settings.preference, [key]: value } })} />
-        </div>
-      ))}
+      <div className="stack" style={{ gap: 2 }}>
+        <h2>每种活儿默认用谁</h2>
+        <span className="meta">选“自动”时，按你要的偏好挑最合适的。定了某一个，它用不了时也会按偏好自动换，任务中心里写明原因。</span>
+      </div>
+      {JOBS.map(({ key, label }) => {
+        const own = models.filter((m) => m.category === key);
+        const picked = settings.defaultModels?.[key] ?? "";
+        return (
+          <div key={key} className="job-row">
+            <span style={{ fontWeight: 500 }}>{label}</span>
+            <select className="input sm" aria-label={`${label}默认用哪个模型`} value={picked} onChange={(e) => void put({ defaultModels: { ...settings.defaultModels, [key]: e.target.value || null } } as unknown as Partial<Settings>)}>
+              <option value="">自动</option>
+              {own.map((m) => (
+                <option key={m.id} value={m.id} disabled={!m.enabled}>
+                  {m.name}
+                  {m.enabled ? "" : "（已停用）"}
+                </option>
+              ))}
+            </select>
+            <Seg small label={`${label}偏好`} value={settings.preference[key]} options={options} onChange={(value) => void put({ preference: { ...settings.preference, [key]: value } })} />
+          </div>
+        );
+      })}
+      <p className="meta">改动只影响之后的新任务。</p>
       <div className="hr" />
       <h2>花钱之前</h2>
       <LimitRow id="single" label="单次超过这个数先问我" value={settings.singleLimit} onSave={(singleLimit) => void put({ singleLimit })} />

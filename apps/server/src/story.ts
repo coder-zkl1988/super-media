@@ -10,6 +10,8 @@ import {
   mergeScene,
   nextSpot,
   paragraphs,
+  stepRules,
+  type PromptStepId,
   readDivision,
   readObjects,
   readReview,
@@ -389,10 +391,43 @@ export class StoryManager {
   private chatModel(vision = false): { model: ModelRecord; endpoint: Endpoint } | null {
     const { models, settings, providers } = this.store.data;
     const pool = vision ? models.filter((m) => m.modes.includes("vision")) : models;
-    const model = selectModel(pool, { category: "chat", mode: vision ? "vision" : "text", preference: settings.preference.chat }).chosen?.model;
+    const model = selectModel(pool, { category: "chat", mode: vision ? "vision" : "text", preference: settings.preference.chat, prefer: settings.defaultModels?.chat }).chosen?.model;
     const provider = model && providers.find((p) => p.id === model.providerId);
     const apiKey = model && this.store.key(model.providerId);
     return model && provider && apiKey ? { model, endpoint: { baseUrl: provider.baseUrl, apiKey } } : null;
+  }
+
+  /** 这一步现在用的说明：用户在“流程里的小助手”里选的那一版，没有就用默认的。 */
+  private rules(id: PromptStepId): string {
+    return stepRules(id, this.store.data.settings.prompts?.[id]);
+  }
+
+  /**
+   * 拿一段剧本试一个步骤的说明，不写回任何剧本。要花一次对话模型的钱。
+   * 回的是模型原话和程序检查后的结果，检查不过的也照样把原话给用户看。
+   */
+  async tryStep(id: PromptStepId, rules: string, sample: string): Promise<{ reply: string; result: string; ok: boolean }> {
+    const text = sample.trim();
+    if (text.length < 10) throw new RequestError("贴一段剧本来试，至少 10 个字。");
+    if (text.length > 6000) throw new RequestError("试的时候贴一小段就够了，6000 字以内。");
+    if (!this.chatModel()) throw new RequestError("试一下要用对话模型。去“设置 · 模型与接口”接一个。");
+    const shotInput: ShotPlanInput = { text, title: "试一试", note: "", objects: [], maxSeconds: this.maxSeconds() };
+    const messages = id === "divide" ? divideMessages(text, rules) : id === "extract" ? extractMessages(text, [], rules) : shotsMessages(shotInput, rules);
+    const reply = await this.ask("试一下流程里的一个步骤。", messages);
+    try {
+      if (id === "divide") {
+        const scenes = readDivision(reply, paragraphs(text).length);
+        return { reply, ok: true, result: scenes.map((sc, i) => `第 ${i + 1} 场：${sc.title}（第 ${sc.start} 到 ${sc.end} 段）`).join("\n") };
+      }
+      if (id === "extract") {
+        const { objects, dropped } = readObjects(reply, text);
+        return { reply, ok: true, result: [...objects.map((o) => `${o.name}（${o.kind}）：${o.look || "原文没写长相"}`), ...(dropped ? [`另有 ${dropped} 个出处对不上原文，丢掉了`] : [])].join("\n") || "一个都没认出来。" };
+      }
+      const shots = readShots(reply, shotInput);
+      return { reply, ok: true, result: shots.map((sh, i) => `${i + 1}. ${sh.size} · ${sh.seconds} 秒：${sh.description}${sh.unquoted ? "（出处对不上原文，清掉了）" : ""}`).join("\n") };
+    } catch (error) {
+      return { reply, ok: false, result: `程序检查没通过：${error instanceof Error ? error.message : String(error)}。改过的说明可能让模型不按格式回了。` };
+    }
   }
 
   private async ask(task: string, messages: Array<{ role: "user"; content: ChatContent }>, vision = false): Promise<string> {
@@ -428,7 +463,7 @@ export class StoryManager {
     if (count === 0) throw new RequestError("先把剧本贴进来。");
     return this.work(script, "正在划场", async () => {
       const text = script.text;
-      const scenes = readDivision(await this.ask("把一份剧本划成场。", divideMessages(text)), count);
+      const scenes = readDivision(await this.ask("把一份剧本划成场。", divideMessages(text, this.rules("divide"))), count);
       if (script.text !== text) throw new StoryError("划场的时候原文被改了，这次的结果没有用上。再点一次。");
       if (script.scenes.length) this.push(script, "智能划场", this.snapshot(script));
       // 重新划场后，原来的镜头对不上新的场了，清掉。已经生成的图还在任务里。
@@ -448,7 +483,7 @@ export class StoryManager {
     if (!script.text.trim()) throw new RequestError("先把剧本贴进来。");
     return this.work(script, "正在从原文里认角色、场景和道具", async () => {
       const known = this.store.data.assets.filter((a) => !a.deletedAt && ["character", "scene", "prop"].includes(a.kind) && (a.projectId === null || a.projectId === script.projectId)).map((a) => ({ kind: a.kind, name: a.name }));
-      const { objects, dropped } = readObjects(await this.ask("从剧本里认出要保持一致的角色、场景和道具。", extractMessages(script.text, known)), script.text);
+      const { objects, dropped } = readObjects(await this.ask("从剧本里认出要保持一致的角色、场景和道具。", extractMessages(script.text, known, this.rules("extract"))), script.text);
       // 用户已经表过态的（采用或忽略）保留原样，只补新认出来的。
       const kept = script.objects.filter((o) => o.status !== "found");
       const fresh = objects
@@ -518,7 +553,7 @@ export class StoryManager {
     if (!scene) throw new RequestError("找不到这一场。");
     return this.work(script, `正在给“${scene.title}”拆镜头`, async () => {
       const input = this.planInput(script, sceneText(script, scene), scene.title, scene.note);
-      const planned = readShots(await this.ask("把一场戏拆成镜头。", shotsMessages(input)), input);
+      const planned = readShots(await this.ask("把一场戏拆成镜头。", shotsMessages(input, this.rules("shots"))), input);
       const shots = planned.map((p) => this.toShot(script, scene.id, p));
       // 这一场原来的镜头整组换掉，别的场不动。
       const at = script.shots.findIndex((s) => s.sceneId === scene.id);
@@ -783,7 +818,7 @@ export class StoryManager {
     const input: ShotPlanInput = { text, title: node.title, note: "", objects: [], maxSeconds: this.maxSeconds() };
     let planned: PlannedShot[];
     try {
-      planned = readShots(await this.ask("把一段剧本拆成镜头。", shotsMessages(input)), input);
+      planned = readShots(await this.ask("把一段剧本拆成镜头。", shotsMessages(input, this.rules("shots"))), input);
     } catch (error) {
       if (error instanceof StoryError) throw new ApiError(error.message, null, error.raw);
       throw error;

@@ -5,6 +5,7 @@
  * 检查的原则是不信模型自己说的：它说某句话出自原文，就去原文里找；找不到就不算。
  * 这个思路来自 Jellyfish（每个对象和镜头都带原文出处），审看的写法参考了 OpenMontage 的 reviewer。
  */
+import type { PromptStepId } from "./types";
 import { CAMERA_MOVES } from "./video";
 
 export interface Scene {
@@ -193,17 +194,67 @@ export function extractJson(text: string): unknown {
 const list = (value: unknown): Array<Record<string, unknown>> => (Array.isArray(value) ? value.filter((v): v is Record<string, unknown> => typeof v === "object" && v !== null) : []);
 const str = (value: unknown, max = 2000): string => (typeof value === "string" ? value.trim().slice(0, max) : "");
 
+// ---- 每一步的提示词 ----
+
+/**
+ * 剧本流程里每一步交给模型的话，用户可以改“怎么做”那部分。
+ * 改不了的是程序要靠它检查结果的那几句：场要连续、景别和运镜只能从列表里挑、回什么样的 JSON、原文本身。
+ */
+export const PROMPT_STEPS: Array<{ id: PromptStepId; label: string; what: string; fixed: string; rules: string }> = [
+  {
+    id: "divide",
+    label: "划场",
+    what: "把剧本按地点和时间划成一场一场。",
+    fixed: "段落编号、场要连续盖住所有段落、回 JSON 的格式",
+    rules: ["把下面的剧本划成场。一场 = 同一个地点、同一段连续的时间。地点变了或者时间跳了就是新的一场。", "title 写“地点 · 时间或天气”，比如“雪山顶 · 清晨”，只用原文里有的信息，不要编。"].join("\n"),
+  },
+  {
+    id: "extract",
+    label: "认对象",
+    what: "从剧本里找出要在画面上保持一致的角色、场景和道具。",
+    fixed: "资产库里已有的名字、回 JSON 的格式、原文",
+    rules: [
+      "从下面的剧本里找出需要在画面上保持一致的东西：角色（character）、场景（scene）、反复出现或有剧情作用的道具和服装（prop）。",
+      "规则：",
+      "- 只找原文里明确写到的，不要补充原文没有的人和物。",
+      "- excerpt 必须是原文里的原话，一字不差地抄一句最能说明它的。抄不出原话的不要列。",
+      "- look 写看得见的特征（年龄、体型、颜色、材质、天气、光线），只写原文里有的；原文没写就留空，不要编。",
+      "- 同一个东西只列一次，用原文里最常用的叫法当 name。",
+    ].join("\n"),
+  },
+  {
+    id: "shots",
+    label: "拆镜头",
+    what: "把一场戏拆成一个个能出关键帧和视频的镜头。",
+    fixed: "景别、运镜、时长的可选范围，可用对象，回 JSON 的格式，原文",
+    rules: [
+      "把下面这一场戏拆成镜头。每个镜头之后会先出一张关键帧，再用它生成一段视频，所以每个镜头必须是一个看得见的、能在几秒里发生完的画面。",
+      "规则：",
+      "- 一个镜头只拍一件事。原文一句话里有两个动作就拆成两个镜头。按原文顺序，不要漏句，也不要加原文没有的情节。",
+      "- excerpt：这个镜头出自原文的哪一句，一字不差地抄。纯粹为了衔接而加的镜头，excerpt 留空。",
+      "- description：画面里看得见什么。主体是谁、在做什么、在哪、光线怎样。不写心理活动，不写“表现出……的感觉”。",
+      "- line：这个镜头里的对白、旁白或关键音效，原文有就抄，没有就留空。",
+      "- acceptance：2 到 4 条验收要求。每条都必须是看一眼这张关键帧就能判断对错的事实（谁在画面里、在哪一侧、什么颜色、什么动作），不要写“有氛围”“好看”这种没法判断的。",
+    ].join("\n"),
+  },
+];
+
+/** 这一步现在用哪段说明：用户选的那一版，没有就用默认的。 */
+export function stepRules(id: PromptStepId, saved?: { versions: Array<{ text: string }>; use: number }): string {
+  const own = saved && saved.use >= 0 ? saved.versions[saved.use]?.text.trim() : "";
+  return own || PROMPT_STEPS.find((s) => s.id === id)!.rules;
+}
+
 // ---- 划场 ----
 
-export function divideMessages(text: string): Array<{ role: "user"; content: string }> {
+export function divideMessages(text: string, rules?: string): Array<{ role: "user"; content: string }> {
   const numbered = paragraphs(text).map((p, i) => `[${i}] ${p}`).join("\n");
   return [
     {
       role: "user",
       content: [
-        "把下面的剧本划成场。一场 = 同一个地点、同一段连续的时间。地点变了或者时间跳了就是新的一场。",
+        rules?.trim() || PROMPT_STEPS[0]!.rules,
         "每一段前面有编号。场必须按顺序、连续、不重叠，并且合起来盖住所有段落：第一场从 0 开始，每一场的 start 等于上一场的 end 加一，最后一场的 end 是最后一段的编号。",
-        "title 写“地点 · 时间或天气”，比如“雪山顶 · 清晨”，只用原文里有的信息，不要编。",
         '只回 JSON，不要别的话：{"scenes":[{"title":"...","start":0,"end":1}]}',
         "",
         numbered,
@@ -258,17 +309,12 @@ export function clampScenes(scenes: Scene[], paragraphCount: number): Scene[] {
 
 // ---- 认对象 ----
 
-export function extractMessages(text: string, known: Array<{ kind: string; name: string }>): Array<{ role: "user"; content: string }> {
+export function extractMessages(text: string, known: Array<{ kind: string; name: string }>, rules?: string): Array<{ role: "user"; content: string }> {
   return [
     {
       role: "user",
       content: [
-        "从下面的剧本里找出需要在画面上保持一致的东西：角色（character）、场景（scene）、反复出现或有剧情作用的道具和服装（prop）。",
-        "规则：",
-        "- 只找原文里明确写到的，不要补充原文没有的人和物。",
-        "- excerpt 必须是原文里的原话，一字不差地抄一句最能说明它的。抄不出原话的不要列。",
-        "- look 写看得见的特征（年龄、体型、颜色、材质、天气、光线），只写原文里有的；原文没写就留空，不要编。",
-        "- 同一个东西只列一次，用原文里最常用的叫法当 name。",
+        rules?.trim() || PROMPT_STEPS[1]!.rules,
         known.length ? `- 这些已经在资产库里了，名字要和它们对上，不要另起名字：${known.map((k) => `${k.name}（${k.kind}）`).join("、")}` : "",
         '只回 JSON，不要别的话：{"objects":[{"kind":"character","name":"...","excerpt":"...","look":"..."}]}',
         "",
@@ -323,22 +369,18 @@ export interface ShotPlanInput {
   maxSeconds: number;
 }
 
-export function shotsMessages(input: ShotPlanInput): Array<{ role: "user"; content: string }> {
+export function shotsMessages(input: ShotPlanInput, rules?: string): Array<{ role: "user"; content: string }> {
   return [
     {
       role: "user",
       content: [
-        `把下面这一场戏（${input.title}）拆成镜头。每个镜头之后会先出一张关键帧，再用它生成一段视频，所以每个镜头必须是一个看得见的、能在几秒里发生完的画面。`,
-        "规则：",
-        "- 一个镜头只拍一件事。原文一句话里有两个动作就拆成两个镜头。按原文顺序，不要漏句，也不要加原文没有的情节。",
-        "- excerpt：这个镜头出自原文的哪一句，一字不差地抄。纯粹为了衔接而加的镜头，excerpt 留空。",
-        "- description：画面里看得见什么。主体是谁、在做什么、在哪、光线怎样。不写心理活动，不写“表现出……的感觉”。",
+        `这一场叫“${input.title}”。`,
+        rules?.trim() || PROMPT_STEPS[2]!.rules,
+        "下面这几项只能这样填：",
         `- size：只能是 ${SHOT_SIZES.join("、")} 之一。`,
         `- camera：只能是 ${CAMERA_MOVES.map((c) => `${c.id}（${c.label}）`).join("、")} 之一。拿不准就用 static。`,
         "- objects：这个镜头里出场的对象，只能用下面“可用对象”里的名字。",
-        "- line：这个镜头里的对白、旁白或关键音效，原文有就抄，没有就留空。",
         `- seconds：这个镜头几秒，整数，2 到 ${input.maxSeconds}。`,
-        "- acceptance：2 到 4 条验收要求。每条都必须是看一眼这张关键帧就能判断对错的事实（谁在画面里、在哪一侧、什么颜色、什么动作），不要写“有氛围”“好看”这种没法判断的。",
         input.note ? `导演对这一场的要求：${input.note}` : "",
         input.objects.length ? `可用对象：\n${input.objects.map((o) => `- ${o.name}（${OBJECT_KIND_LABEL[o.kind]}）${o.look ? `：${o.look}` : ""}`).join("\n")}` : "可用对象：没有。objects 一律留空。",
         '只回 JSON，不要别的话：{"shots":[{"excerpt":"...","description":"...","size":"中景","camera":"static","objects":["..."],"line":"","seconds":4,"acceptance":["...","..."]}]}',

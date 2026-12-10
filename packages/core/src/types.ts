@@ -108,6 +108,44 @@ export interface Settings {
   autonomy: "ask" | "balanced" | "free";
   /** 导演做研究时用的搜索服务：一个返回 JSON 的地址，里面的 {q} 换成要搜的话。空着就不搜。 */
   searchUrl?: string;
+  /** 每种活儿默认用哪个模型（模型编号）。没定的按 preference 自动挑。 */
+  defaultModels?: Partial<Record<"image" | "video" | "speech" | "music" | "chat", string>>;
+  /** 智能体能做什么：改画布和分镜、改时间线、花钱前先问、做完提醒。没有就是都允许、不额外问、不提醒。 */
+  agent?: AgentPermissions;
+  /** 自己存的导出预设。 */
+  deliveryPresets?: CustomPreset[];
+  /** 流程里几个小助手的提示词：自己改过的版本，和现在用哪一版（-1 是内置的）。 */
+  prompts?: Partial<Record<PromptStepId, { versions: Array<{ text: string; at: string }>; use: number }>>;
+  /** 新画布默认的背景。 */
+  canvasBackground?: "dots" | "grid" | "blank";
+}
+
+export interface AgentPermissions {
+  canvas: boolean;
+  timeline: boolean;
+  askBeforeSpend: boolean;
+  notify: boolean;
+}
+export const DEFAULT_AGENT: AgentPermissions = { canvas: true, timeline: true, askBeforeSpend: false, notify: false };
+export const agentPermissions = (settings: Pick<Settings, "agent">): AgentPermissions => ({ ...DEFAULT_AGENT, ...settings.agent });
+
+export type PromptStepId = "divide" | "extract" | "shots";
+
+/** 自己存的导出预设：在内置那几种的基础上，编码、码率、帧率也能定。 */
+export interface CustomPreset {
+  id: string;
+  label: string;
+  width: number | null;
+  height: number | null;
+  codec: "h264" | "h265";
+  /** 画质（crf）。和 videoKbps 二选一。 */
+  crf: number;
+  /** 定码率（kbps）。有它就按码率出，不按 crf。 */
+  videoKbps?: number;
+  /** 帧率。null 是跟时间线一样。 */
+  fps: number | null;
+  audioKbps: number;
+  loudness: number;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -125,6 +163,10 @@ export interface Skill {
   /** 什么时候该用它，一句话。 */
   when: string;
   body: string;
+  /** 题材分类（SKILL_CATEGORIES 里的一个）。老技能没写的不分类。 */
+  category?: string;
+  /** 用户在界面里写的（存在数据目录里，能删）。 */
+  mine?: boolean;
 }
 
 /** 影视指导：结构化字段，由程序拼进提示词，不靠模型自由发挥。 */

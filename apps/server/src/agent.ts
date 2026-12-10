@@ -4,6 +4,8 @@ import { basename, join } from "node:path";
 import { opsOutsideScope, upstreamIds } from "@super-media/core";
 import {
   AGENT_TOOLS,
+  SAVE_SKILL_TOOL,
+  agentPermissions,
   ASSET_KIND_LABEL,
   CANVAS_TOOLS,
   TASK_KIND_LABEL,
@@ -51,6 +53,8 @@ const STEP_LIMIT = { ask: 8, balanced: 10, free: 16 } as const;
  */
 export class ChatManager {
   private running = new Map<string, AbortController>();
+  /** 把对话里做顺手的流程存成用户自己的技能。服务启动时接上。 */
+  saveSkill?: (input: Record<string, unknown>) => Skill;
 
   constructor(
     private store: Store,
@@ -169,6 +173,8 @@ export class ChatManager {
     const text = summary.trim().slice(0, 300);
     if (!text) throw new RequestError("要用一句话说明打算怎么改、为什么。");
     const name = who.trim().slice(0, 40) || "外部智能体";
+    const allowed = agentPermissions(this.store.data.settings);
+    if (target === "timeline" ? !allowed.timeline : !allowed.canvas) throw new RequestError(`用户在设置里关掉了“${target === "timeline" ? "可以改时间线" : "可以改画布和分镜"}”，现在不接受改动。把建议告诉用户，让他自己改。`);
     const projectId = target === "timeline" ? this.timelines.find(targetId).projectId : this.canvases.find(targetId).projectId;
     const session = this.store.data.chats.find((c) => (target === "timeline" ? c.timelineId === targetId : c.canvasId === targetId)) ?? (target === "timeline" ? this.create(projectId, undefined, targetId) : this.create(projectId, targetId));
     if (session.running) throw new RequestError("内置的助手正在改这里，等它停下来再提。");
@@ -252,7 +258,7 @@ export class ChatManager {
     proposal.taskIds = [];
     this.changed();
     const lines = [`画布已按计划改好（${proposal.ops.length} 个操作）。`];
-    const hold = this.store.data.settings.autonomy === "ask" ? "你设了每一步都先问" : undefined;
+    const hold = this.hold();
     for (const nodeId of proposal.run) {
       try {
         const task = this.canvases.runNode(canvasId, nodeId, { chatId: session.id, holdReason: hold });
@@ -292,7 +298,7 @@ export class ChatManager {
     const { models, settings } = this.store.data;
     const capable = models.filter((m) => m.modes.includes("tools"));
     const seeing = capable.filter((m) => m.modes.includes("vision"));
-    return selectModel(seeing.length ? seeing : capable, { category: "chat", mode: "tools", preference: settings.preference.chat }).chosen?.model;
+    return selectModel(seeing.length ? seeing : capable, { category: "chat", mode: "tools", preference: settings.preference.chat, prefer: settings.defaultModels?.chat }).chosen?.model;
   }
 
   private find(id: string): ChatSession {
@@ -319,9 +325,15 @@ export class ChatManager {
         const system = assembleSystemPrompt({
           models: this.store.data.models,
           skills: this.skills(),
-          task: [chatTaskText(project?.name ?? "未命名项目", settings.autonomy, canSee), this.canvasText(session)].filter(Boolean).join("\n\n"),
+          task: [chatTaskText(project?.name ?? "未命名项目", settings.autonomy, canSee), this.canvasText(session), this.limitsText(session)].filter(Boolean).join("\n\n"),
         });
-        const tools = session.canvasId ? [...AGENT_TOOLS, ...CANVAS_TOOLS] : session.timelineId ? [...AGENT_TOOLS, ...TIMELINE_TOOLS] : AGENT_TOOLS;
+        const allowed = agentPermissions(settings);
+        const general = [...AGENT_TOOLS, ...(this.saveSkill ? [SAVE_SKILL_TOOL] : [])];
+        const tools = session.canvasId
+          ? [...general, ...CANVAS_TOOLS.filter((t) => allowed.canvas || t.function.name !== "canvas_apply")]
+          : session.timelineId
+            ? [...general, ...TIMELINE_TOOLS.filter((t) => allowed.timeline || t.function.name !== "timeline_apply")]
+            : general;
         const reply = await chat(endpoint, model.name, [{ role: "system", content: system }, ...this.wire(session, canSee)], { tools, signal, timeoutMs: 120_000 });
         this.push(session, { role: "assistant", text: reply.text, toolCalls: reply.toolCalls.length ? reply.toolCalls : undefined });
         if (reply.toolCalls.length === 0) return;
@@ -338,6 +350,25 @@ export class ChatManager {
       else if (error instanceof ApiError) this.push(session, { role: "error", text: `对话模型出错：${error.message}`, raw: error.raw });
       else this.push(session, { role: "error", text: error instanceof Error ? error.message : String(error) });
     }
+  }
+
+  /** 用户在“智能体与技能”里关掉的权限，写进任务说明，让模型知道为什么没有改的工具。 */
+  private limitsText(session: ChatSession): string {
+    const allowed = agentPermissions(this.store.data.settings);
+    return [
+      session.canvasId && !allowed.canvas ? "用户在设置里关掉了“可以改画布和分镜”：这里你只能读画布、出主意，具体改动请用户自己动手。" : "",
+      session.timelineId && !allowed.timeline ? "用户在设置里关掉了“可以改时间线”：这里你只能读时间线、出主意，具体改动请用户自己动手。" : "",
+      allowed.askBeforeSpend ? "用户设了“花钱之前先问我”：你发起的生成都会先停在“等你确认”，用户点了才开始。" : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  /** 发起生成时要不要先停下来等用户点头。 */
+  private hold(): string | undefined {
+    const settings = this.store.data.settings;
+    if (settings.autonomy === "ask") return "你设了每一步都先问";
+    return agentPermissions(settings).askBeforeSpend ? "你设了花钱之前先问" : undefined;
   }
 
   /** 画布助手的那段任务说明。画布已经被删掉时返回空。 */
@@ -365,6 +396,12 @@ export class ChatManager {
 
     try {
       switch (call.name) {
+        case "save_skill": {
+          if (!this.saveSkill) return void this.pushTool(session, call, args, "这里存不了技能。");
+          const skill = this.saveSkill(args);
+          this.pushTool(session, call, args, `已经存进用户的技能库：${skill.name}（${skill.id}，分类：${skill.category ?? "通用"}）。用户可以在“设置 · 智能体与技能”里看到、改或删掉它。`);
+          return;
+        }
         case "update_plan": {
           const plan = readPlan(args);
           this.pushTool(session, call, args, plan.length ? `计划已更新，共 ${plan.length} 步。` : "没有读到有效的步骤。", { plan });
@@ -387,7 +424,7 @@ export class ChatManager {
           const assetIds = Array.isArray(args.asset_ids) ? this.resolveAssets(args.asset_ids) : [];
           const task = this.tasks.createImage(
             { prompt: str("prompt"), ratio: str("ratio") || "1:1", count: typeof args.count === "number" ? args.count : 1, modelId: "auto", rewrite: false, assetIds },
-            { projectId: session.projectId, chatId: session.id, holdReason: this.store.data.settings.autonomy === "ask" ? "你设了每一步都先问" : undefined },
+            { projectId: session.projectId, chatId: session.id, holdReason: this.hold() },
           );
           // 先把卡片放进对话，用户马上能看到进度，需要批准时也有地方点。
           const item = this.pushTool(session, call, args, "正在生成…", { taskId: task.id });
@@ -399,7 +436,7 @@ export class ChatManager {
         case "generate_video":
         case "generate_speech":
         case "generate_music": {
-          const where = { projectId: session.projectId, chatId: session.id, holdReason: this.store.data.settings.autonomy === "ask" ? "你设了每一步都先问" : undefined };
+          const where = { projectId: session.projectId, chatId: session.id, holdReason: this.hold() };
           const frame = (key: string) => {
             const id = str(key);
             if (!id) return undefined;
@@ -452,6 +489,7 @@ export class ChatManager {
         }
         case "timeline_apply": {
           if (!session.timelineId) return void this.pushTool(session, call, args, "这段对话没有连着时间线。");
+          if (!agentPermissions(this.store.data.settings).timeline) return void this.pushTool(session, call, args, "用户关掉了“可以改时间线”，改动没有提交。把建议说给用户，让他自己改。");
           if (session.items.some((i) => i.role === "tool" && i.proposal?.status === "pending")) return void this.pushTool(session, call, args, "已经有一份改动在等用户决定，这一份没有提交。");
           const timeline = this.timelines.find(session.timelineId);
           const ops = this.timelines.prepare(session.timelineId, args.ops);
@@ -472,6 +510,7 @@ export class ChatManager {
         }
         case "canvas_apply": {
           if (!session.canvasId) return void this.pushTool(session, call, args, "这段对话没有连着画布。");
+          if (!agentPermissions(this.store.data.settings).canvas) return void this.pushTool(session, call, args, "用户关掉了“可以改画布和分镜”，改动没有提交。把建议说给用户，让他自己改。");
           if (session.items.some((i) => i.role === "tool" && i.proposal?.status === "pending")) {
             return void this.pushTool(session, call, args, "已经有一份改动在等用户决定，这一份没有提交。");
           }

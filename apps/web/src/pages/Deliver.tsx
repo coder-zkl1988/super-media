@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
-import { Link } from "react-router";
+import { Link, useNavigate } from "react-router";
 import {
-  DELIVERY_PRESETS,
   REFRAME_LABEL,
+  presetList,
   deliveryFrame,
-  diffTimelines,
+  diffItems,
   timelineDuration,
   type Clip,
   type Reframe,
@@ -13,7 +13,7 @@ import {
 import { call, upload, useAction, useApp, type AppState, type ExportRecord } from "../api";
 import { ErrorNote, Num, Seg } from "../ui";
 import { voicesOf } from "./Audio";
-import { ExportRow, Versions, fmt, renderText } from "./Edit";
+import { ExportRow, Versions, fmt, rememberTimeline, renderText } from "./Edit";
 import { Stage, type Playback } from "./Finish";
 
 /* 动效在 Motion.tsx 里。 */
@@ -33,6 +33,16 @@ function Review({ timeline, play }: { timeline: Timeline; play: Playback }) {
   const [text, setText] = useState("");
   const [copied, setCopied] = useState(false);
   const action = useAction();
+  const navigate = useNavigate();
+  const { state } = useApp();
+  const canEdit = state?.settings.agent?.timeline !== false;
+  /** 把待处理的意见交给这条时间线的助手，然后去剪辑页看它怎么改。它要改时会先给你看。 */
+  const fix = () =>
+    action.run(async () => {
+      await call("POST", `/api/timelines/${timeline.id}/review-fix`);
+      rememberTimeline(timeline.id);
+      navigate("/edit?side=assistant");
+    });
   const comments = timeline.comments ?? [];
   const base = `/api/timelines/${timeline.id}/comments`;
   const open = comments.filter((c) => !c.done).length;
@@ -49,9 +59,14 @@ function Review({ timeline, play }: { timeline: Timeline; play: Playback }) {
           {comments.length > 0 && <span className="meta"> 条待处理，共 {comments.length} 条</span>}
         </span>
         {comments.length > 0 && (
-          <button type="button" className="btn quiet sm" onClick={() => void copy()}>
-            {copied ? "已复制" : "复制成文字"}
-          </button>
+          <div className="row" style={{ gap: 4 }}>
+            <button type="button" className="btn sm" disabled={action.busy || open === 0 || !canEdit} title={canEdit ? "把待处理的意见交给剪辑助手，它改之前会先给你看" : "你在设置里关掉了“可以改时间线”"} onClick={() => void fix()}>
+              让智能体按意见改
+            </button>
+            <button type="button" className="btn quiet sm" onClick={() => void copy()}>
+              {copied ? "已复制" : "复制成文字"}
+            </button>
+          </div>
         )}
       </div>
       <form
@@ -96,7 +111,9 @@ function VersionsPanel({ timeline }: { timeline: Timeline }) {
   const state = (id: string) => (id === "now" ? timeline : timeline.versions.find((v) => v.id === id));
   const a = state(from);
   const b = state(to);
-  const diff = useMemo(() => (a && b && a !== b ? diffTimelines(a, b) : null), [a, b]);
+  const diff = useMemo(() => (a && b && a !== b ? diffItems(a, b) : null), [a, b]);
+  // 只有“从某一版到现在”时，才能把现在的某一处撤回成那一版的样子。
+  const revertable = from !== "now" && to === "now";
   return (
     <div className="stack" style={{ gap: 12 }}>
       <Versions timeline={timeline} />
@@ -128,12 +145,20 @@ function VersionsPanel({ timeline }: { timeline: Timeline }) {
       {diff && diff.length === 0 && <p className="muted">这两版的片段和轨道完全一样。</p>}
       {diff && diff.length > 0 && (
         <ul className="diff">
-          {diff.map((line) => (
-            <li key={line}>{line}</li>
+          {diff.map((item) => (
+            <li key={item.key} className={revertable ? "diff-row" : undefined}>
+              <span>{item.text}</span>
+              {revertable && (
+                <button type="button" className="btn quiet sm" disabled={action.busy} title="只把这一处改回那一版的样子，别的不动" onClick={() => void action.run(() => call("POST", `/api/timelines/${timeline.id}/versions/${from}/revert`, { key: item.key }))}>
+                  撤回这一条
+                </button>
+              )}
+            </li>
           ))}
         </ul>
       )}
-      <span className="meta">比的是片段和轨道。整条片子的调色和响度设置不在版本里。</span>
+      {diff && diff.length > 0 && !revertable && <span className="meta">把“到”选成“现在”，就能一条一条撤回。</span>}
+      <span className="meta">比的是片段和轨道。整条片子的调色和响度设置不在版本里。撤回一条也能用“撤销”退回来。</span>
       <div className="hr" />
       <span className="name">另一种剪法</span>
       <span className="meta">复制成一条新的时间线去试，这一条不动。两条都留着，哪条好用哪条。</span>
@@ -216,11 +241,12 @@ function BatchExport({ timeline, state }: { timeline: Timeline; state: AppState 
   const action = useAction();
   const waiting = state.exports.filter((e) => e.timelineId === timeline.id && (e.status === "queued" || e.status === "running")).length;
   const empty = timelineDuration(timeline) <= 0;
+  const presets = presetList(state.settings.deliveryPresets);
   return (
     <>
       <span className="meta">时间线是 {timeline.width}×{timeline.height}。选几个就导几个文件，排队一个一个来。</span>
       <div className="stack" style={{ gap: 6 }}>
-        {DELIVERY_PRESETS.map((p) => {
+        {presets.map((p) => {
           const frame = deliveryFrame(timeline, p, reframe);
           const on = picked.includes(p.id);
           return (
@@ -233,6 +259,20 @@ function BatchExport({ timeline, state }: { timeline: Timeline; state: AppState 
                 <span className="meta">{p.note}</span>
                 {on && frame.note && <span className="meta warn-text">{frame.note}</span>}
               </span>
+              {p.custom && (
+                <button
+                  type="button"
+                  className="btn quiet sm"
+                  style={{ marginLeft: "auto" }}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    setPicked(picked.filter((id) => id !== p.id));
+                    void action.run(() => call("DELETE", `/api/settings/delivery-presets/${p.id}`));
+                  }}
+                >
+                  删掉
+                </button>
+              )}
             </label>
           );
         })}
@@ -246,12 +286,196 @@ function BatchExport({ timeline, state }: { timeline: Timeline; state: AppState 
       {!platformLoudness && <span className="meta">不勾就用混音页里给整条片子设的响度{typeof timeline.loudness === "number" ? `（现在是 ${timeline.loudness}）` : "（现在没设，声音原样导出）"}。</span>}
       {!state.ffmpeg.available && <div className="notice warn">这台电脑上没有找到 ffmpeg，导不出来。</div>}
       <ErrorNote error={action.error} />
-      <button type="button" className="btn primary" disabled={!state.ffmpeg.available || action.busy || picked.length === 0 || empty} onClick={() => void action.run(() => call("POST", `/api/timelines/${timeline.id}/deliver`, { presets: DELIVERY_PRESETS.filter((p) => picked.includes(p.id)).map((p) => p.id), reframe, platformLoudness }))}>
-        导出这 <Num>{picked.length}</Num> 个文件
+      <button type="button" className="btn primary" disabled={!state.ffmpeg.available || action.busy || picked.length === 0 || empty} onClick={() => void action.run(() => call("POST", `/api/timelines/${timeline.id}/deliver`, { presets: presets.filter((p) => picked.includes(p.id)).map((p) => p.id), reframe, platformLoudness }))}>
+        导出这 <Num>{picked.filter((id) => presets.some((p) => p.id === id)).length}</Num> 个文件
       </button>
       {waiting > 0 && <span className="meta">还有 {waiting} 个在排队或者正在导。进度在左边。</span>}
       <div className="notice">这些是常用的画幅和清晰度，不是平台的官方要求。各平台对时长、文件大小的上限会变，上传前以平台当时的说明为准。要在别的剪辑软件里接着改，用“工程文件”那一栏。</div>
+      <CustomPreset timeline={timeline} state={state} />
+      <div className="hr" />
+      <PublishPack timeline={timeline} state={state} />
     </>
+  );
+}
+
+/** 自定义：编码、码率、帧率都能调，存成自己的预设，以后和内置的一起勾。 */
+function CustomPreset({ timeline, state }: { timeline: Timeline; state: AppState }) {
+  const [open, setOpen] = useState(false);
+  const [label, setLabel] = useState("");
+  const [sized, setSized] = useState(false);
+  const [width, setWidth] = useState(timeline.width);
+  const [height, setHeight] = useState(timeline.height);
+  const [codec, setCodec] = useState<"h264" | "h265">("h264");
+  const [rate, setRate] = useState<"crf" | "kbps">("crf");
+  const [crf, setCrf] = useState(20);
+  const [kbps, setKbps] = useState(8000);
+  const [fps, setFps] = useState("same");
+  const [audio, setAudio] = useState(192);
+  const [loudness, setLoudness] = useState(-14);
+  const action = useAction();
+  const noH265 = state.ffmpeg.h265 === false;
+  if (!open) {
+    return (
+      <button type="button" className="preset" style={{ textAlign: "left" }} onClick={() => setOpen(true)}>
+        <span className="stack" style={{ gap: 1 }}>
+          <span className="name">自定义</span>
+          <span className="meta">编码、码率、帧率都能调，存成你的预设</span>
+        </span>
+      </button>
+    );
+  }
+  return (
+    <form
+      className="card stack"
+      style={{ gap: 10 }}
+      aria-label="自定义导出预设"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void action.run(async () => {
+          await call("POST", "/api/settings/delivery-presets", { label, width: sized ? width : null, height: sized ? height : null, codec, crf, ...(rate === "kbps" ? { videoKbps: kbps } : {}), fps: fps === "same" ? null : Number(fps), audioKbps: audio, loudness });
+          setOpen(false);
+          setLabel("");
+        });
+      }}
+    >
+      <span className="name">自定义</span>
+      <label className="field">
+        <span>名字</span>
+        <input className="input" value={label} placeholder="比如：客户审片用" onChange={(e) => setLabel(e.target.value)} />
+      </label>
+      <Seg small label="尺寸" value={sized ? "own" : "same"} onChange={(v) => setSized(v === "own")} options={[{ value: "same", label: `跟时间线（${timeline.width}×${timeline.height}）` }, { value: "own", label: "自己定" }]} />
+      {sized && (
+        <div className="row">
+          <label className="field">
+            <span>宽</span>
+            <input className="input sm" type="number" min={160} max={7680} step={2} value={width} onChange={(e) => setWidth(Number(e.target.value))} />
+          </label>
+          <label className="field">
+            <span>高</span>
+            <input className="input sm" type="number" min={160} max={7680} step={2} value={height} onChange={(e) => setHeight(Number(e.target.value))} />
+          </label>
+        </div>
+      )}
+      <Seg small label="编码" value={codec} onChange={setCodec} options={[{ value: "h264", label: "H.264（哪都能放）" }, { value: "h265", label: "H.265（同画质更小）" }]} />
+      {codec === "h265" && <span className={`meta${noH265 ? " warn-text" : ""}`}>{noH265 ? "这台电脑上的 ffmpeg 没带 H.265 编码器，存不了。" : "有些老电脑和网页播放器放不了 H.265。"}</span>}
+      <Seg small label="控制方式" value={rate} onChange={setRate} options={[{ value: "crf", label: "按画质" }, { value: "kbps", label: "按码率" }]} />
+      {rate === "crf" ? (
+        <label className="field">
+          <span>画质（数越小越清楚、文件越大；18 几乎看不出损失，28 明显变糊）</span>
+          <input className="input sm" type="number" min={0} max={40} value={crf} onChange={(e) => setCrf(Number(e.target.value))} />
+        </label>
+      ) : (
+        <label className="field">
+          <span>视频码率（kbps，1080p 常用 6000 到 12000）</span>
+          <input className="input sm" type="number" min={200} max={200000} step={100} value={kbps} onChange={(e) => setKbps(Number(e.target.value))} />
+        </label>
+      )}
+      <div className="row">
+        <label className="field">
+          <span>帧率</span>
+          <select className="input sm" value={fps} onChange={(e) => setFps(e.target.value)}>
+            <option value="same">跟时间线（{timeline.fps}）</option>
+            {[23.976, 24, 25, 29.97, 30, 50, 59.94, 60].map((f) => (
+              <option key={f} value={f}>
+                {f}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="field">
+          <span>声音码率</span>
+          <select className="input sm" value={audio} onChange={(e) => setAudio(Number(e.target.value))}>
+            {[96, 128, 160, 192, 256, 320].map((k) => (
+              <option key={k} value={k}>
+                {k} kbps
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="field">
+          <span>响度（LUFS）</span>
+          <input className="input sm" type="number" min={-30} max={-8} step={0.5} value={loudness} onChange={(e) => setLoudness(Number(e.target.value))} />
+        </label>
+      </div>
+      <ErrorNote error={action.error} />
+      <div className="row">
+        <button type="submit" className="btn primary sm" disabled={action.busy || !label.trim() || (codec === "h265" && noH265)}>
+          把现在的设置存成我的预设
+        </button>
+        <button type="button" className="btn quiet sm" onClick={() => setOpen(false)}>
+          收起
+        </button>
+      </div>
+    </form>
+  );
+}
+
+interface Pack {
+  url: string;
+  name: string;
+  files: string[];
+  size: number;
+  titles: string[];
+  descriptions: string[];
+  note: string;
+  model: string | null;
+}
+
+/** 发布包：最近一批成片、按各自尺寸截的封面、几版标题简介和署名，打成一个包。 */
+function PublishPack({ timeline, state }: { timeline: Timeline; state: AppState }) {
+  const [pack, setPack] = useState<Pack | null>(null);
+  const action = useAction();
+  const done = state.exports.filter((e) => e.timelineId === timeline.id && e.status === "succeeded" && e.batch);
+  const batch = done.filter((e) => e.batch === done[0]?.batch);
+  const hasChat = state.models.some((m) => m.enabled && m.category === "chat");
+  const copy = (value: string) => void navigator.clipboard.writeText(value);
+  return (
+    <div className="stack" style={{ gap: 8 }}>
+      <span className="name">发布包</span>
+      {batch.length === 0 ? (
+        <span className="meta">先按平台导出一批，导成功了这里才能打包。</span>
+      ) : (
+        <>
+          <span className="meta">
+            最近一批：成片 <Num>{batch.length}</Num> 个，封面 <Num>{batch.length}</Num> 张（按各自的尺寸），
+            {hasChat ? "标题和简介各 3 版，等你挑" : "没接对话模型，标题和简介不会写"}，再加一份署名清单。
+          </span>
+          <button type="button" className="btn sm" style={{ alignSelf: "flex-start" }} disabled={action.busy || !state.ffmpeg.available} onClick={() => void action.run(async () => setPack(await call<Pack>("POST", `/api/timelines/${timeline.id}/pack`, { batch: batch[0]!.batch })))}>
+            {action.busy ? "正在打包…" : "打包"}
+          </button>
+        </>
+      )}
+      <ErrorNote error={action.error} />
+      {pack && (
+        <div className="stack" style={{ gap: 8 }}>
+          <a className="btn primary sm" style={{ alignSelf: "flex-start" }} href={pack.url} download={pack.name}>
+            下载 {pack.name}（{(pack.size / 1024 / 1024).toFixed(1)} MB）
+          </a>
+          {pack.note && <span className="meta">{pack.note}</span>}
+          {pack.titles.length > 0 && (
+            <div className="stack" style={{ gap: 4 }}>
+              <span className="meta">标题（{pack.model} 写的，挑一版，点一下复制）</span>
+              {pack.titles.map((t) => (
+                <button key={t} type="button" className="pick-line" onClick={() => copy(t)}>
+                  {t}
+                </button>
+              ))}
+            </div>
+          )}
+          {pack.descriptions.length > 0 && (
+            <div className="stack" style={{ gap: 4 }}>
+              <span className="meta">简介</span>
+              {pack.descriptions.map((d) => (
+                <button key={d} type="button" className="pick-line" onClick={() => copy(d)}>
+                  {d}
+                </button>
+              ))}
+            </div>
+          )}
+          <span className="meta">封面取的是片子三分之一处的那一帧，不合适就自己换。标题简介是模型照着片子里的字幕和片段名写的，发之前自己再看一遍。</span>
+        </div>
+      )}
+    </div>
   );
 }
 
