@@ -62,6 +62,13 @@ export interface CanvasEdge {
   to: string;
 }
 
+export type CanvasBackground = "dots" | "grid" | "blank";
+export const CANVAS_BACKGROUNDS: Array<{ value: CanvasBackground; label: string }> = [
+  { value: "dots", label: "点阵" },
+  { value: "grid", label: "网格" },
+  { value: "blank", label: "空白" },
+];
+
 export interface CanvasDoc {
   id: string;
   projectId: string;
@@ -70,6 +77,8 @@ export interface CanvasDoc {
   revision: number;
   nodes: CanvasNode[];
   edges: CanvasEdge[];
+  /** 画布的底：点阵、网格线，或者空白。老数据里没有，按点阵算。 */
+  background?: CanvasBackground;
   createdAt: string;
   updatedAt: string;
 }
@@ -388,17 +397,96 @@ export function parentsOf(doc: CanvasDoc, id: string): CanvasNode[] {
 }
 
 /**
- * 一个图片节点真正要用的提示词和参考图。
+ * 一个节点真正要用的提示词和参考图。
  * 提示词 = 节点自己写的 + 上游文本节点的内容；上游的图片节点是参考图。
+ *
+ * 提示词里可以写 @ 加上游节点的标题来点名用它：
+ * - @某个文本节点：在这个位置换成那段文字，不再接到最后面；
+ * - @某个图片节点：换成“图 N”，N 是它在参考图里排第几张，这样可以说“把图 1 的人放进图 2 的场景”。
+ * 没连上的节点 @ 了也没用，原样留着。
  */
 export function composeNode(doc: CanvasDoc, node: CanvasNode): { prompt: string; texts: CanvasNode[]; images: CanvasNode[] } {
   const parents = parentsOf(doc, node.id);
   const texts = parents.filter((p) => p.type === "text" && p.text?.trim());
   const images = parents.filter((p) => p.type === "image");
   // 配音节点念的是 text，其余节点用的是 prompt。
-  const own = node.type === "audio" && node.audioKind !== "music" ? node.text : node.prompt;
-  const prompt = [own?.trim(), ...texts.map((t) => t.text!.trim())].filter(Boolean).join("\n\n");
+  let own = (node.type === "audio" && node.audioKind !== "music" ? node.text : node.prompt)?.trim() ?? "";
+  const used = new Set<string>();
+  // 标题长的先换，免得“@角色设定”被“@角色”先吃掉一半。
+  for (const parent of [...texts, ...images].sort((a, b) => b.title.length - a.title.length)) {
+    const mention = `@${parent.title}`;
+    if (!parent.title || !own.includes(mention)) continue;
+    own = own.split(mention).join(parent.type === "text" ? parent.text!.trim() : `图 ${images.indexOf(parent) + 1}`);
+    used.add(parent.id);
+  }
+  const prompt = [own, ...texts.filter((t) => !used.has(t.id)).map((t) => t.text!.trim())].filter(Boolean).join("\n\n");
   return { prompt, texts, images };
+}
+
+/** 复制出来的一小块画布：几个节点，和它们之间的连线。分组不带，节点带出来后不属于任何分组。 */
+export interface CanvasClip {
+  nodes: CanvasNode[];
+  edges: CanvasEdge[];
+}
+
+export function copyNodes(doc: CanvasDoc, ids: string[]): CanvasClip {
+  const nodes = doc.nodes.filter((n) => ids.includes(n.id) && n.type !== "group").map(({ groupId: _group, order: _order, ...rest }) => rest);
+  const kept = new Set(nodes.map((n) => n.id));
+  return { nodes, edges: doc.edges.filter((e) => kept.has(e.from) && kept.has(e.to)) };
+}
+
+/**
+ * 把复制的那一块贴上来：换一批新编号，整体挪到 at（左上角对齐），连线照旧。
+ * 返回的是没整理过的操作，要过 normalizeOps。数据可能来自别的画布或者导入的文件，所以每个字段都重新读一遍。
+ */
+export function pasteOps(clip: unknown, at: { x: number; y: number }, makeId: () => string): unknown[] {
+  const from = (clip ?? {}) as { nodes?: unknown; edges?: unknown };
+  const nodes = (Array.isArray(from.nodes) ? from.nodes : []).filter((n): n is Record<string, unknown> => typeof n === "object" && n !== null && typeof n.id === "string" && typeof n.type === "string" && n.type !== "group").slice(0, 100);
+  if (!nodes.length) throw new CanvasError("没有可以粘贴的节点。");
+  const left = Math.min(...nodes.map((n) => (finite(n.x) ? n.x : 0)));
+  const top = Math.min(...nodes.map((n) => (finite(n.y) ? n.y : 0)));
+  const fresh = new Map(nodes.map((n) => [n.id as string, `${String(n.type)}-${makeId()}`]));
+  const added = nodes.map((n) => {
+    const { groupId: _group, order: _order, ...rest } = n;
+    return { ...rest, type: "add_node", nodeType: n.type, id: fresh.get(n.id as string), x: Math.round(at.x + (finite(n.x) ? n.x : 0) - left), y: Math.round(at.y + (finite(n.y) ? n.y : 0) - top) };
+  });
+  const edges = (Array.isArray(from.edges) ? from.edges : []).filter((e): e is { from: string; to: string } => typeof e?.from === "string" && typeof e?.to === "string" && fresh.has(e.from) && fresh.has(e.to));
+  return [...added, ...edges.map((e) => ({ type: "connect", from: fresh.get(e.from), to: fresh.get(e.to) }))];
+}
+
+/** 导出一张画布：结构和文字都在，图片、视频、声音只是指向本机文件的地址，文件本身不在里面。 */
+export function exportCanvas(doc: CanvasDoc, mediaOf: (node: CanvasNode) => string | undefined = () => undefined): { format: "super-media-canvas"; version: 1; title: string; background: CanvasBackground; nodes: CanvasNode[]; edges: CanvasEdge[] } {
+  return {
+    format: "super-media-canvas",
+    version: 1,
+    title: doc.title,
+    background: doc.background ?? "dots",
+    // 生成任务的编号换一台机器就没意义了，换成结果文件的地址；同一台机器上导回来还能看到图。
+    nodes: doc.nodes.map(({ taskId: _task, ...node }) => ({ ...node, ...(node.src || !mediaOf({ ...node, taskId: _task }) ? {} : { src: mediaOf({ ...node, taskId: _task }) }) })),
+    edges: doc.edges,
+  };
+}
+
+/** 读一个导出的画布文件，换成“在一张空画布上重建它”的操作。分组先建节点再编组。 */
+export function importOps(data: unknown, makeId: () => string): { title: string; background: CanvasBackground; ops: unknown[] } {
+  const file = (data ?? {}) as Record<string, unknown>;
+  if (file.format !== "super-media-canvas" || !Array.isArray(file.nodes)) throw new CanvasError("这不是本程序导出的画布文件。");
+  const nodes = (file.nodes as unknown[]).filter((n): n is Record<string, unknown> => typeof n === "object" && n !== null && typeof (n as { id?: unknown }).id === "string" && typeof (n as { type?: unknown }).type === "string").slice(0, 300);
+  const fresh = new Map(nodes.map((n) => [n.id as string, `${String(n.type)}-${makeId()}`]));
+  const plain = nodes.filter((n) => n.type !== "group");
+  const ops: unknown[] = plain.map((n) => {
+    const { groupId: _group, taskId: _task, ...rest } = n;
+    return { ...rest, type: "add_node", nodeType: n.type, id: fresh.get(n.id as string) };
+  });
+  for (const e of Array.isArray(file.edges) ? (file.edges as Array<{ from?: unknown; to?: unknown }>) : []) {
+    if (typeof e?.from === "string" && typeof e?.to === "string" && fresh.has(e.from) && fresh.has(e.to) && nodes.find((n) => n.id === e.from)?.type !== "group") ops.push({ type: "connect", from: fresh.get(e.from), to: fresh.get(e.to) });
+  }
+  for (const g of nodes.filter((n) => n.type === "group")) {
+    const members = plain.filter((n) => n.groupId === g.id).map((n) => fresh.get(n.id as string));
+    if (members.length) ops.push({ type: "group", id: fresh.get(g.id as string), ids: members, title: typeof g.title === "string" ? g.title : "分组", storyboard: g.storyboard === true });
+  }
+  const background = CANVAS_BACKGROUNDS.find((b) => b.value === file.background)?.value ?? "dots";
+  return { title: typeof file.title === "string" && file.title.trim() ? file.title.trim().slice(0, 80) : "导入的画布", background, ops };
 }
 
 /** 能生成东西的节点。 */

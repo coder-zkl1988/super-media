@@ -3,7 +3,11 @@ import {
   CanvasError,
   applyOps,
   composeNode,
+  CANVAS_BACKGROUNDS,
   emptyCanvas,
+  exportCanvas,
+  importOps,
+  pasteOps,
   isRunnable,
   normalizeOps,
   storyboardMembers,
@@ -70,6 +74,64 @@ export class CanvasManager {
     const doc = this.find(id);
     if (!title.trim()) throw new RequestError("名字不能是空的。");
     doc.title = title.trim().slice(0, 80);
+    this.changed();
+    return doc;
+  }
+
+  setBackground(id: string, background: string): CanvasDoc {
+    const doc = this.find(id);
+    const found = CANVAS_BACKGROUNDS.find((b) => b.value === background);
+    if (!found) throw new RequestError("画布的底只能是点阵、网格或者空白。");
+    doc.background = found.value;
+    this.changed();
+    return doc;
+  }
+
+  /** 把复制的节点贴到这张画布上。可以是从别的画布复制来的。 */
+  paste(id: string, clip: unknown, at: { x: number; y: number }): CanvasDoc {
+    try {
+      return this.apply(id, pasteOps(clip, at, () => randomUUID().slice(0, 6)));
+    } catch (error) {
+      throw error instanceof CanvasError ? new RequestError(error.message) : error;
+    }
+  }
+
+  /** 导出：结构和文字，加上每个节点结果文件的地址。文件本身不在里面。 */
+  export(id: string): ReturnType<typeof exportCanvas> {
+    const doc = this.find(id);
+    return exportCanvas(doc, (node) => this.imageOf(node));
+  }
+
+  /** 导入：新建一张画布，按文件里的内容重建。文件里指向本机没有的素材的地址会被去掉，节点还在。 */
+  import(projectId: string, data: unknown): CanvasDoc {
+    let parsed: ReturnType<typeof importOps>;
+    try {
+      parsed = importOps(data, () => randomUUID().slice(0, 6));
+    } catch (error) {
+      throw error instanceof CanvasError ? new RequestError(error.message) : error;
+    }
+    // 素材文件不在这台机器上的，去掉地址，免得节点显示一张破图。
+    const ops = parsed.ops.map((op) => {
+      const o = op as { src?: unknown };
+      if (typeof o.src !== "string") return op;
+      try {
+        this.tasks.mediaFile(o.src);
+        return op;
+      } catch {
+        const { src: _missing, ...rest } = o;
+        return rest;
+      }
+    });
+    const doc = this.create(projectId, parsed.title);
+    doc.background = parsed.background;
+    try {
+      const next = applyOps(doc, normalizeOps(doc, ops, () => randomUUID().slice(0, 6)), new Date().toISOString());
+      Object.assign(doc, next, { revision: 0 });
+    } catch (error) {
+      this.store.data.canvases = this.store.data.canvases.filter((c) => c.id !== doc.id);
+      this.changed();
+      throw error instanceof CanvasError ? new RequestError(`这个画布文件读不进来：${error.message}`) : error;
+    }
     this.changed();
     return doc;
   }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CanvasError, IMAGE_TOOLS, applyOps, composeNode, describeCanvas, describeOps, emptyCanvas, freeSpot, imageTool, imageToolBlocked, imageToolPrompt, normalizeOps, storyboardMembers, type CanvasDoc } from "../src/index";
+import { CanvasError, copyNodes, exportCanvas, importOps, pasteOps, IMAGE_TOOLS, applyOps, composeNode, describeCanvas, describeOps, emptyCanvas, freeSpot, imageTool, imageToolBlocked, imageToolPrompt, normalizeOps, storyboardMembers, type CanvasDoc } from "../src/index";
 
 const NOW = "2026-01-01T00:00:00.000Z";
 let seq = 0;
@@ -104,4 +104,49 @@ test("找空位：被占了就往下挪，不压着别的节点", () => {
   const spot = freeSpot(doc, 400, 100, 280, 340);
   assert.equal(spot.x, 400);
   assert.ok(spot.y >= 100 + 340, "挪到了原来那个节点的下面");
+});
+
+test("提示词里 @ 上游：文本在原地展开，图片换成图几，没被点名的文本照旧接在后面", () => {
+  const doc = run(blank(), [
+    { type: "add_node", nodeType: "text", id: "who", title: "角色", text: "穿红围巾的阿岳" },
+    { type: "add_node", nodeType: "text", id: "who2", title: "角色设定", text: "三十岁，登山向导" },
+    { type: "add_node", nodeType: "text", id: "mood", title: "氛围", text: "清晨逆光" },
+    { type: "add_node", nodeType: "image", id: "face", title: "人脸", src: "/media/face.png" },
+    { type: "add_node", nodeType: "image", id: "place", title: "场景", src: "/media/place.png" },
+    { type: "add_node", nodeType: "image", id: "out", prompt: "把@人脸 的人放进@场景，他是@角色设定。@没连的 不动" },
+    ...["who", "who2", "mood", "face", "place"].map((from) => ({ type: "connect", from, to: "out" })),
+  ]);
+  const composed = composeNode(doc, doc.nodes.find((n) => n.id === "out")!);
+  assert.equal(composed.prompt, "把图 1 的人放进图 2，他是三十岁，登山向导。@没连的 不动\n\n穿红围巾的阿岳\n\n清晨逆光");
+  assert.deepEqual(composed.images.map((n) => n.id), ["face", "place"]);
+});
+
+test("复制粘贴：换新编号，连线跟着走，不带分组；导出再导入能重建分组", () => {
+  let doc = run(blank(), [
+    { type: "add_node", nodeType: "text", id: "t", text: "雪山", x: 100, y: 100 },
+    { type: "add_node", nodeType: "image", id: "i", prompt: "电影感", x: 500, y: 140 },
+    { type: "add_node", nodeType: "video", id: "n", prompt: "镜头推近", x: 900, y: 100 },
+    { type: "connect", from: "t", to: "i" },
+    { type: "connect", from: "i", to: "n" },
+    { type: "group", id: "g", ids: ["t", "i"], title: "第一场", storyboard: true },
+  ]);
+  const clip = copyNodes(doc, ["t", "i", "g"]);
+  assert.deepEqual([clip.nodes.map((n) => [n.id, n.groupId]), clip.edges.length], [[["t", undefined], ["i", undefined]], 1], "只带选中的节点和它们之间那一条线");
+  doc = run(doc, pasteOps(clip, { x: 2000, y: 50 }, makeId));
+  const pasted = doc.nodes.filter((n) => n.x >= 2000);
+  assert.deepEqual(pasted.map((n) => [n.type, n.x, n.y, n.text ?? n.prompt]), [["text", 2000, 50, "雪山"], ["image", 2400, 90, "电影感"]]);
+  assert.ok(pasted.every((n) => !["t", "i"].includes(n.id)));
+  assert.ok(doc.edges.some((e) => e.from === pasted[0]!.id && e.to === pasted[1]!.id));
+  assert.throws(() => pasteOps({ nodes: [] }, { x: 0, y: 0 }, makeId), /没有可以粘贴的节点/);
+
+  const file = JSON.parse(JSON.stringify(exportCanvas({ ...doc, background: "grid" }, (n) => (n.id === "i" ? "/media/result.png" : undefined))));
+  assert.equal(file.nodes.find((n: any) => n.id === "i").src, "/media/result.png");
+  const back = importOps(file, makeId);
+  assert.deepEqual([back.title, back.background], ["测试", "grid"]);
+  const rebuilt = run(blank(), back.ops);
+  assert.equal(rebuilt.nodes.filter((n) => n.type !== "group").length, doc.nodes.filter((n) => n.type !== "group").length);
+  assert.equal(rebuilt.edges.length, doc.edges.length);
+  const group = rebuilt.nodes.find((n) => n.type === "group")!;
+  assert.deepEqual([group.title, group.storyboard, rebuilt.nodes.filter((n) => n.groupId === group.id).length], ["第一场", true, 2]);
+  assert.throws(() => importOps({ hello: 1 }, makeId), /不是本程序导出的画布文件/);
 });

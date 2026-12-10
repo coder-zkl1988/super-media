@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { Link } from "react-router";
-import { NODE_TYPE_LABEL, composeNode, parentsOf, storyboardMembers, type CanvasDoc, type CanvasNode, type CanvasNodeType, type ChatSession, type Task } from "@super-media/core";
+import { CANVAS_BACKGROUNDS, NODE_TYPE_LABEL, composeNode, copyNodes, parentsOf, type CanvasClip, storyboardMembers, type CanvasDoc, type CanvasNode, type CanvasNodeType, type ChatSession, type Task } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState } from "../api";
-import { ErrorNote, Icon, Media, Num, Seg, StatusTag } from "../ui";
+import { ErrorNote, Icon, Media, Num, Seg, StatusTag, Sticker } from "../ui";
 import { voicesOf } from "./Audio";
 import { Thread } from "./Lab";
 import { ResultCard } from "./QuickGenerate";
@@ -49,12 +49,20 @@ export function Canvas() {
   return <Board key={doc.id} doc={doc} docs={docs} state={state} onPick={setPicked} onCreate={() => void create()} />;
 }
 
+/** 复制的节点放在这里。同一个浏览器标签页里换一张画布也还在，所以能跨画布粘贴。 */
+let clipboard: CanvasClip | null = null;
+
 function Board({ doc, docs, state, onPick, onCreate }: { doc: CanvasDoc; docs: CanvasDoc[]; state: AppState; onPick: (id: string) => void; onCreate: () => void }) {
   const [view, setView] = useState<View>({ x: 40, y: 40, k: 1 });
   const [selected, setSelected] = useState<string[]>([]);
   const [drag, setDrag] = useState<{ ids: string[]; dx: number; dy: number } | null>(null);
   const [link, setLink] = useState<{ from: string; x: number; y: number } | null>(null);
   const [side, setSide] = useState<"props" | "assistant">("props");
+  /** 框选模式：开着的时候在空白处拖是画框选节点，不是平移。按住 Shift 拖也一样。 */
+  const [marqueeMode, setMarqueeMode] = useState(false);
+  const [marquee, setMarquee] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  const [map, setMap] = useState(true);
+  const [copied, setCopied] = useState(clipboard?.nodes.length ?? 0);
   const stage = useRef<HTMLDivElement>(null);
   const files = useRef<HTMLInputElement>(null);
   const action = useAction();
@@ -144,8 +152,58 @@ function Board({ doc, docs, state, onPick, onCreate }: { doc: CanvasDoc; docs: C
     if (items.length) void ops([{ type: "move_nodes", items }]);
   };
 
+  const copy = () => {
+    const clip = copyNodes(doc, selected);
+    if (!clip.nodes.length) return;
+    clipboard = clip;
+    setCopied(clip.nodes.length);
+  };
+  const paste = () => {
+    if (!clipboard) return;
+    const c = centre();
+    const before = new Set(doc.nodes.map((n) => n.id));
+    void action.run(async () => {
+      const next = await call<CanvasDoc>("POST", `/api/canvases/${doc.id}/paste`, { clip: clipboard, x: Math.round(c.x - 140), y: Math.round(c.y - 120) });
+      setSelected(next.nodes.filter((n) => !before.has(n.id)).map((n) => n.id));
+    });
+  };
+  const duplicate = () => {
+    const clip = copyNodes(doc, selected);
+    if (!clip.nodes.length) return;
+    const left = Math.min(...clip.nodes.map((n) => n.x));
+    const top = Math.min(...clip.nodes.map((n) => n.y));
+    const before = new Set(doc.nodes.map((n) => n.id));
+    void action.run(async () => {
+      const next = await call<CanvasDoc>("POST", `/api/canvases/${doc.id}/paste`, { clip, x: left + 40, y: top + 40 });
+      setSelected(next.nodes.filter((n) => !before.has(n.id)).map((n) => n.id));
+    });
+  };
+
+  /** 在空白处拖出一个框，框到的节点都选中。按住 Shift 是在原来选中的基础上加。 */
+  const startMarquee = (e: ReactPointerEvent) => {
+    const from = toWorld(e.clientX, e.clientY);
+    const keep = e.shiftKey && marqueeMode ? selected : [];
+    let box = { x: from.x, y: from.y, w: 0, h: 0 };
+    const move = (m: PointerEvent) => {
+      const to = toWorld(m.clientX, m.clientY);
+      box = { x: Math.min(from.x, to.x), y: Math.min(from.y, to.y), w: Math.abs(to.x - from.x), h: Math.abs(to.y - from.y) };
+      setMarquee(box);
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      setMarquee(null);
+      if (box.w < 4 && box.h < 4) return setSelected(keep);
+      const hit = doc.nodes.filter((n) => n.type !== "group" && n.x < box.x + box.w && n.x + n.w > box.x && n.y < box.y + box.h && n.y + n.h > box.y).map((n) => n.id);
+      setSelected([...new Set([...keep, ...hit])]);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
+
   const startPan = (e: ReactPointerEvent) => {
     if (e.target !== e.currentTarget && !(e.target as HTMLElement).classList.contains("world")) return;
+    if (e.button === 0 && (marqueeMode || e.shiftKey)) return startMarquee(e);
     setSelected([]);
     const from = { x: e.clientX, y: e.clientY, vx: view.x, vy: view.y };
     const move = (m: PointerEvent) => setView((v) => ({ ...v, x: from.vx + m.clientX - from.x, y: from.vy + m.clientY - from.y }));
@@ -209,6 +267,20 @@ function Board({ doc, docs, state, onPick, onCreate }: { doc: CanvasDoc; docs: C
       e.preventDefault();
       void post("/undo");
     }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
+      e.preventDefault();
+      setSelected(doc.nodes.filter((n) => n.type !== "group").map((n) => n.id));
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c" && selected.length) copy();
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v" && clipboard) {
+      e.preventDefault();
+      paste();
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d" && selected.length) {
+      e.preventDefault();
+      duplicate();
+    }
+    if (e.key === "Escape") setSelected([]);
   };
 
   const groupable = selected.length >= 1 && selected.every((id) => doc.nodes.find((n) => n.id === id)?.type !== "group");
@@ -268,7 +340,7 @@ function Board({ doc, docs, state, onPick, onCreate }: { doc: CanvasDoc; docs: C
             }}
           />
         </div>
-        <span className="meta">剧本节点可以把一段文字拆成一个分镜组。3D 节点在第 10 阶段加。</span>
+        <span className="meta">剧本节点可以把一段文字拆成一个分镜组。</span>
         <CanvasMenu doc={doc} />
       </aside>
 
@@ -283,6 +355,15 @@ function Board({ doc, docs, state, onPick, onCreate }: { doc: CanvasDoc; docs: C
           <div className="row" style={{ gap: 6 }}>
             <button type="button" className="btn sm" disabled={!state.canvasUndo.includes(doc.id) || action.busy} onClick={() => void post("/undo")}>
               撤销
+            </button>
+            <button type="button" className={`btn sm${marqueeMode ? " primary" : ""}`} aria-pressed={marqueeMode} title="开着的时候，在空白处拖是画框选节点。不开也可以按住 Shift 拖。" onClick={() => setMarqueeMode(!marqueeMode)}>
+              框选
+            </button>
+            <button type="button" className="btn sm" disabled={!selected.length} title="快捷键 Ctrl/⌘ + C。原地复制一份用 Ctrl/⌘ + D" onClick={copy}>
+              复制
+            </button>
+            <button type="button" className="btn sm" disabled={!copied || action.busy} title="贴到画面中间。可以换一张画布再贴。快捷键 Ctrl/⌘ + V" onClick={paste}>
+              粘贴{copied ? ` ${copied}` : ""}
             </button>
             <button type="button" className="btn sm" disabled={doc.nodes.length === 0} onClick={tidy}>
               整理
@@ -315,9 +396,9 @@ function Board({ doc, docs, state, onPick, onCreate }: { doc: CanvasDoc; docs: C
         <ErrorNote error={action.error} />
         <div
           ref={stage}
-          className="stage"
+          className={`stage bg-${doc.background ?? "dots"}${marqueeMode ? " marquee" : ""}`}
           tabIndex={0}
-          aria-label="画布，拖空白处平移"
+          aria-label={marqueeMode ? "画布，拖空白处框选" : "画布，拖空白处平移，按住 Shift 拖是框选"}
           onPointerDown={startPan}
           onWheel={(e) => {
             if (e.ctrlKey || e.metaKey) zoom(view.k - e.deltaY * 0.002);
@@ -347,6 +428,8 @@ function Board({ doc, docs, state, onPick, onCreate }: { doc: CanvasDoc; docs: C
               />
             ))}
           </div>
+          {marquee && <div className="marquee-box" style={{ left: marquee.x * view.k + view.x, top: marquee.y * view.k + view.y, width: marquee.w * view.k, height: marquee.h * view.k }} aria-hidden="true" />}
+          {doc.nodes.length > 0 && (map ? <Minimap nodes={shown} view={view} stage={stage.current} selected={selected} onJump={(x, y) => setView((v) => ({ ...v, x, y }))} onHide={() => setMap(false)} /> : <button type="button" className="btn sm minimap-show" onPointerDown={(e) => e.stopPropagation()} onClick={() => setMap(true)}>小地图</button>)}
           {doc.nodes.length === 0 && <p className="stage-empty">画布是空的。从左边加一个文本和一个图片节点，把文本右边的圆点拖到图片上连起来；或者让右边的助手帮你搭。</p>}
         </div>
       </section>
@@ -537,6 +620,7 @@ function Inspector({ node, doc, state, ops }: { node: CanvasNode; doc: CanvasDoc
             <label htmlFor="n-prompt2">{node.type === "video" ? "画面里发生什么" : "风格、乐器、情绪"}</label>
             <textarea id="n-prompt2" className="input" style={{ height: 96, padding: "8px 12px" }} value={prompt} onChange={(e) => setPrompt(e.target.value)} onBlur={() => prompt !== (node.prompt ?? "") && patch({ prompt })} />
           </div>
+          <Mentions parents={parents} prompt={prompt} onInsert={(next) => (setPrompt(next), patch({ prompt: next }))} />
           <div className="row">
             {node.type === "video" && (
               <label className="pill">
@@ -580,6 +664,7 @@ function Inspector({ node, doc, state, ops }: { node: CanvasNode; doc: CanvasDoc
             <label htmlFor="n-prompt">提示词</label>
             <textarea id="n-prompt" className="input" style={{ height: 96, padding: "8px 12px" }} value={prompt} onChange={(e) => setPrompt(e.target.value)} onBlur={() => prompt !== (node.prompt ?? "") && patch({ prompt })} />
           </div>
+          <Mentions parents={parents} prompt={prompt} onInsert={(next) => (setPrompt(next), patch({ prompt: next }))} />
           <div className="row">
             <label className="pill">
               比例
@@ -772,9 +857,79 @@ function Assistant({ doc, state, selected }: { doc: CanvasDoc; state: AppState; 
   );
 }
 
+/** 提示词下面的一排小按钮：点一下把“@上游节点的标题”加到提示词末尾。 */
+function Mentions({ parents, prompt, onInsert }: { parents: CanvasNode[]; prompt: string; onInsert: (next: string) => void }) {
+  const usable = parents.filter((p) => (p.type === "text" && p.text?.trim()) || p.type === "image");
+  if (!usable.length) return null;
+  return (
+    <div className="row" style={{ gap: 4 }}>
+      <span className="meta">点名用上游：</span>
+      {usable.map((p) => (
+        <button key={p.id} type="button" className={`pill${prompt.includes(`@${p.title}`) ? " on" : ""}`} title={p.type === "text" ? "在提示词里写 @标题，那段文字就在那个位置展开，不再接到最后" : "在提示词里写 @标题，会换成“图 几”，可以说清楚哪张图干什么"} disabled={prompt.includes(`@${p.title}`)} onClick={() => onInsert(`${prompt}${prompt && !prompt.endsWith(" ") ? " " : ""}@${p.title} `)}>
+          @{p.title}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** 小地图：整张画布缩在一个角上，方框是现在看到的范围。点哪里就把那里挪到画面中间。 */
+function Minimap({ nodes, view, stage, selected, onJump, onHide }: { nodes: CanvasNode[]; view: View; stage: HTMLDivElement | null; selected: string[]; onJump: (x: number, y: number) => void; onHide: () => void }) {
+  const W = 168;
+  const H = 112;
+  const box = stage?.getBoundingClientRect();
+  const seen = box ? { x: -view.x / view.k, y: -view.y / view.k, w: box.width / view.k, h: box.height / view.k } : null;
+  const left = Math.min(...nodes.map((n) => n.x), seen?.x ?? Infinity);
+  const top = Math.min(...nodes.map((n) => n.y), seen?.y ?? Infinity);
+  const right = Math.max(...nodes.map((n) => n.x + n.w), seen ? seen.x + seen.w : -Infinity);
+  const bottom = Math.max(...nodes.map((n) => n.y + n.h), seen ? seen.y + seen.h : -Infinity);
+  const k = Math.min(W / Math.max(1, right - left), H / Math.max(1, bottom - top));
+  const jump = (e: ReactPointerEvent<SVGSVGElement>) => {
+    e.stopPropagation();
+    if (!box) return;
+    const at = e.currentTarget.getBoundingClientRect();
+    const wx = left + (e.clientX - at.left) / k;
+    const wy = top + (e.clientY - at.top) / k;
+    onJump(box.width / 2 - wx * view.k, box.height / 2 - wy * view.k);
+  };
+  return (
+    <div className="minimap" onPointerDown={(e) => e.stopPropagation()}>
+      <svg width={W} height={H} role="img" aria-label="小地图，点一下跳到那里" onPointerDown={jump}>
+        {nodes.map((n) => (
+          <rect key={n.id} x={(n.x - left) * k} y={(n.y - top) * k} width={Math.max(2, n.w * k)} height={Math.max(2, n.h * k)} className={n.type === "group" ? "group" : selected.includes(n.id) ? "on" : ""} rx={1} />
+        ))}
+        {seen && <rect className="seen" x={(seen.x - left) * k} y={(seen.y - top) * k} width={seen.w * k} height={seen.h * k} />}
+      </svg>
+      <button type="button" className="mini" title="收起小地图" aria-label="收起小地图" onClick={onHide}>
+        <Sticker name="cross" size={18} />
+      </button>
+    </div>
+  );
+}
+
 function CanvasMenu({ doc }: { doc: CanvasDoc }) {
   const [title, setTitle] = useState(doc.title);
   const action = useAction();
+  const picker = useRef<HTMLInputElement>(null);
+  const download = () =>
+    action.run(async () => {
+      const data = await call("GET", `/api/canvases/${doc.id}/export`);
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
+      link.download = `${doc.title}.canvas.json`;
+      link.click();
+      URL.revokeObjectURL(link.href);
+    });
+  const load = (file: File) =>
+    action.run(async () => {
+      let data: unknown;
+      try {
+        data = JSON.parse(await file.text());
+      } catch {
+        throw new Error("这个文件不是 JSON，读不了。要选之前从这里导出的 .canvas.json 文件。");
+      }
+      await call("POST", "/api/canvases/import", { projectId: doc.projectId, data });
+    });
   useEffect(() => setTitle(doc.title), [doc.title]);
   return (
     <div className="stack" style={{ marginTop: "auto" }}>
@@ -782,6 +937,37 @@ function CanvasMenu({ doc }: { doc: CanvasDoc }) {
         这张画布的名字
       </label>
       <input id="c-title" className="input" value={title} onChange={(e) => setTitle(e.target.value)} onBlur={() => title.trim() && title !== doc.title && void action.run(() => call("PATCH", `/api/canvases/${doc.id}`, { title }))} />
+      <label className="pill" style={{ alignSelf: "flex-start" }}>
+        画布的底
+        <select value={doc.background ?? "dots"} onChange={(e) => void action.run(() => call("PATCH", `/api/canvases/${doc.id}`, { background: e.target.value }))}>
+          {CANVAS_BACKGROUNDS.map((b) => (
+            <option key={b.value} value={b.value}>
+              {b.label}
+            </option>
+          ))}
+        </select>
+      </label>
+      <div className="row" style={{ gap: 6 }}>
+        <button type="button" className="btn sm" disabled={action.busy} title="存成一个文件：节点、连线和文字都在；图片和视频只记了地址，文件本身不在里面" onClick={() => void download()}>
+          <Sticker name="download" size={18} />
+          导出
+        </button>
+        <button type="button" className="btn sm" disabled={action.busy} title="选一个之前导出的画布文件，建成一张新画布" onClick={() => picker.current?.click()}>
+          <Sticker name="upload" size={18} />
+          导入
+        </button>
+        <input
+          ref={picker}
+          type="file"
+          accept=".json,application/json"
+          hidden
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = "";
+            if (file) void load(file);
+          }}
+        />
+      </div>
       <button
         type="button"
         className="btn quiet sm"

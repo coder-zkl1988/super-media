@@ -301,3 +301,43 @@ test("放手程度是“尽量自己做”时，画布助手的改动直接执�
     t.close();
   }
 });
+
+test("画布：换底、复制粘贴到另一张画布、导出再导入；本机没有的素材地址会去掉", async () => {
+  const t = await boot();
+  try {
+    const picture = (await t.upload(solidPng(8, 8, [200, 30, 30]))).data.url as string;
+    await t.ops([
+      { type: "add_node", nodeType: "text", id: "t1", title: "角色", text: "穿红围巾的阿岳", x: 100, y: 100 },
+      { type: "add_node", nodeType: "image", id: "ref", title: "人脸", src: picture, x: 100, y: 320 },
+      { type: "add_node", nodeType: "image", id: "i1", prompt: "@人脸 站在雪山顶，他是@角色", x: 520, y: 200 },
+      { type: "connect", from: "t1", to: "i1" },
+      { type: "connect", from: "ref", to: "i1" },
+      { type: "group", id: "g1", ids: ["t1", "i1"], title: "第一场" },
+    ]);
+    assert.equal((await t.api("PATCH", `/api/canvases/${t.canvas.id}`, { background: "grid" })).data.background, "grid");
+    assert.match((await t.api("PATCH", `/api/canvases/${t.canvas.id}`, { background: "stars" })).data.error, /点阵、网格或者空白/);
+
+    // 贴到另一张画布：新编号，连线还在。
+    const other = (await t.api("POST", "/api/canvases", { projectId: t.projectId, title: "另一张" })).data as CanvasDoc;
+    const source = await t.doc();
+    const clip = { nodes: source.nodes.filter((n) => ["t1", "i1"].includes(n.id)), edges: source.edges };
+    const pasted = (await t.api("POST", `/api/canvases/${other.id}/paste`, { clip, x: 40, y: 60 })).data as CanvasDoc;
+    assert.deepEqual(pasted.nodes.map((n) => [n.type, n.x, n.y, n.groupId]), [["text", 40, 60, undefined], ["image", 460, 160, undefined]]);
+    assert.deepEqual([pasted.edges.length, pasted.nodes.some((n) => n.id === "t1")], [1, false]);
+    assert.match((await t.api("POST", `/api/canvases/${other.id}/paste`, { clip: { nodes: [] } })).data.error, /没有可以粘贴的节点/);
+
+    // 导出再导入：节点、连线、分组、底都回来了。
+    const file = (await t.api("GET", `/api/canvases/${t.canvas.id}/export`)).data;
+    assert.deepEqual([file.format, file.background, file.nodes.length, file.edges.length], ["super-media-canvas", "grid", 4, 2]);
+    file.nodes.push({ id: "gone", type: "image", title: "别的机器上的图", src: "/media/not-here.png", x: 900, y: 100, w: 280, h: 340 });
+    const back = (await t.api("POST", "/api/canvases/import", { projectId: t.projectId, data: file })).data as CanvasDoc;
+    assert.deepEqual([back.title, back.background, back.edges.length], [source.title, "grid", 2]);
+    assert.deepEqual(back.nodes.filter((n) => n.type === "image").map((n) => [n.title, n.src]).sort(), [["人脸", picture], ["别的机器上的图", undefined], ["图片", undefined]].sort());
+    const group = back.nodes.find((n) => n.type === "group")!;
+    assert.deepEqual([group.title, back.nodes.filter((n) => n.groupId === group.id).length], ["第一场", 2]);
+    assert.match((await t.api("POST", "/api/canvases/import", { projectId: t.projectId, data: { nodes: [] } })).data.error, /不是本程序导出的画布文件/);
+    assert.equal(((await t.state()).canvases as CanvasDoc[]).length, 3, "读不进来的文件不会留下一张空画布");
+  } finally {
+    t.close();
+  }
+});
