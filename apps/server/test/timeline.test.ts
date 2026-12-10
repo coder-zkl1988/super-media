@@ -259,6 +259,13 @@ test("导出：变速曲线、调整层、绿幕抠像、会动的蒙版，ffmpe
       const raw = execFileSync("ffmpeg", ["-loglevel", "error", "-ss", String(at), "-i", join(t.dataDir, "media", done.url!.slice(7)), "-frames:v", "1", "-vf", "crop=8:8:20:20,scale=1:1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
       return [raw[0]!, raw[1]!, raw[2]!];
     };
+    // 蒙版里面、红方块左边的绿幕：蒙版是在小图上算再乘上去的，抠像抠出来的透明不能被它冲掉。
+    // 抠掉了就看得到下面测试图的颜色；透明被冲掉的话，看到的是去溢色以后发黑的绿幕。
+    const inside = (() => {
+      const raw = execFileSync("ffmpeg", ["-loglevel", "error", "-ss", "0.2", "-i", join(t.dataDir, "media", done.url!.slice(7)), "-frames:v", "1", "-vf", "crop=8:6:302:236,scale=1:1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
+      return [raw[0]!, raw[1]!, raw[2]!];
+    })();
+    assert.ok(Math.max(...inside) > 120, `蒙版里的绿幕也该抠掉，露出下面的画面：${inside}`);
     const early = pixel(0.2);
     const late = pixel(1);
     assert.ok(!(early[1]! > 200 && early[0]! < 80 && early[2]! < 80), `0.2 秒左上角不该还是绿幕的绿：${early}`);
@@ -364,6 +371,56 @@ test("节拍、轻量副本、嵌套：都真的跑一遍 ffmpeg", { skip: !hasF
     const refreshed = (await t.api("POST", `/api/timelines/${outer.id}/nest/${clip.id}/refresh`)).data as Timeline;
     assert.notEqual(refreshed.clips[0]!.src, clip.src);
     assert.deepEqual([refreshed.clips[0]!.duration, refreshed.clips[0]!.nest!.revision], [5, (await t.get()).revision]);
+  } finally {
+    t.close();
+  }
+});
+
+test("蒙版跟踪、多点变速曲线、导出前自动更新嵌套：都真的跑一遍 ffmpeg", { skip: !hasFfmpeg && "这台机器没有 ffmpeg" }, async () => {
+  const t = await boot();
+  try {
+    const path = `/api/timelines/${t.timeline.id}`;
+    const work = mkdtempSync(join(tmpdir(), "sm-src-"));
+    // 深灰底上一块带花纹的小方块，3 秒里从左往右走：中心从 (60, 90) 走到大约 (237, 90)。
+    execFileSync("ffmpeg", ["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=0x202020:s=320x180:r=24:d=3", "-f", "lavfi", "-i", "testsrc2=s=40x40:r=24:d=3", "-filter_complex", "[0][1]overlay=x='40+t*60':y=70", "-pix_fmt", "yuv420p", join(work, "box.mp4")]);
+    const box = await t.upload(readFileSync(join(work, "box.mp4")));
+    rmSync(work, { recursive: true, force: true });
+    await t.ops([{ type: "add_clip", kind: "video", id: "box", src: box.url, sourceDuration: 3, duration: 3, trackId: "v1", start: 0 }]);
+    assert.match((await t.api("POST", `${path}/clips/box/track`, {})).data.error, /先给这个片段加一个蒙版/);
+    await t.ops([{ type: "update_clip", id: "box", mask: { shape: "ellipse", size: 0.5, feather: 0.1, x: 60 / 320, y: 0.5 } }]);
+    const tracked = (await t.api("POST", `${path}/clips/box/track`, { from: 0 })).data;
+    assert.equal(tracked.lostAt, undefined, JSON.stringify(tracked).slice(0, 300));
+    assert.ok(tracked.seconds > 2.6, `跟了 ${tracked.seconds} 秒`);
+    const keys = tracked.timeline.clips[0].keys;
+    const lastX = keys.maskX.at(-1);
+    assert.ok(Math.abs(lastX.v - (40 + lastX.t * 60 + 20) / 320) < 0.03, `第 ${lastX.t} 秒蒙版中心在 ${lastX.v}`);
+    assert.ok(keys.maskY.every((k: { v: number }) => Math.abs(k.v - 0.5) < 0.04), "上下没怎么动");
+    // 从中间再跟一次：前面的关键帧留着，后面的换掉。
+    const again = (await t.api("POST", `${path}/clips/box/track`, { from: 1.5 })).data;
+    const xs = again.timeline.clips[0].keys.maskX as Array<{ t: number }>;
+    assert.ok(xs.some((k) => k.t < 1.5) && xs.filter((k) => k.t < 1.5).length === keys.maskX.filter((k: { t: number }) => k.t < 1.5).length);
+
+    // 多点变速曲线导出：ffmpeg 认这个表达式，成片长度对得上。
+    await t.ops([{ type: "set_speed", id: "box", speed: 1, to: 1, mid: [{ at: 0.4, speed: 1 }, { at: 0.5, speed: 3 }, { at: 0.6, speed: 1 }] }]);
+    const ramped = (await t.get()).clips[0]!;
+    const exported = await t.api("POST", `${path}/export`, { short: 480 });
+    const done = await t.until(async () => ((await t.state()).exports as ExportRecord[]).find((e) => e.id === exported.data.id && e.status !== "running"), 4000);
+    assert.equal(done.status, "succeeded", JSON.stringify(done.error));
+    assert.ok(Math.abs(done.check!.seconds - ramped.duration) < 0.15, `成片 ${done.check!.seconds} 秒，时间线 ${ramped.duration} 秒`);
+
+    // 嵌套：外面那条导出前，里面那条改过了，先自动更新再导出。
+    const outer = (await t.api("POST", "/api/timelines", { projectId: t.projectId, title: "外面" })).data as Timeline;
+    const nested = (await t.api("POST", `/api/timelines/${outer.id}/nest`, { timelineId: t.timeline.id })).data as Timeline;
+    await t.ops([{ type: "set_speed", id: "box", speed: 2 }]);
+    const out = await t.api("POST", `/api/timelines/${outer.id}/export`, { short: 480 });
+    // 要先把里面那条按 1080 渲染一遍，再导外面这条，给它多一点时间。
+    const finished = await t.until(async () => ((await t.state()).exports as ExportRecord[]).find((e) => e.id === out.data.id && e.status !== "running"), 4000);
+    assert.equal(finished.status, "succeeded", JSON.stringify(finished.error));
+    assert.ok(finished.notes.includes("导出前先更新了 1 个嵌套片段（那边改过了）。"), JSON.stringify(finished.notes));
+    const after = ((await t.state()).timelines as Timeline[]).find((x) => x.id === outer.id)!.clips[0]!;
+    assert.notEqual(after.src, nested.clips[0]!.src);
+    assert.equal(after.nest!.revision, (await t.get()).revision);
+    assert.ok(Math.abs(finished.check!.seconds - 1.5) < 0.15, `里面那条 2 倍速后 1.5 秒，成片 ${finished.check!.seconds} 秒`);
   } finally {
     t.close();
   }

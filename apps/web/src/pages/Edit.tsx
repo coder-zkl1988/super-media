@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react";
 import { Link } from "react-router";
-import { GRADE_KEYS, GRADE_LABEL, KEY_LABEL, KEY_PROPS, NO_GRADE, TONE_KEYS, TRANSITION_LABEL, beatTimes, toneCurve, adjustmentsAt, isGraded, maskSizeAt, sourceAt, speedAt, speedOf, timelineDuration, valueAt, visibleAt, type ChatSession, type Grade, type Clip, type KeyProp, type Marker, type Timeline, type Track } from "@super-media/core";
+import { GRADE_KEYS, GRADE_LABEL, KEY_LABEL, KEY_PROPS, NO_GRADE, RAMP_PRESETS, TONE_KEYS, TRANSITION_LABEL, beatTimes, toneCurve, adjustmentsAt, isGraded, maskCenterAt, maskSizeAt, sourceAt, sourceUsed, speedAt, speedAtSource, speedOf, timelineDuration, valueAt, visibleAt, type ChatSession, type Grade, type Clip, type KeyProp, type Marker, type Timeline, type Track } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState, type ExportRecord } from "../api";
 import { ErrorNote, Icon, Num, Seg, Sticker } from "../ui";
 import { Thread } from "./Lab";
@@ -572,8 +572,9 @@ export function Preview({ timeline, time, playing }: { timeline: Timeline; time:
       {visuals.map((clip) => {
         const t = time - clip.start;
         const size = maskSizeAt(clip, t);
-        const mask = clip.mask.shape === "ellipse" ? `radial-gradient(ellipse ${size * 50}% ${size * 50}% at center, #000 ${(1 - clip.mask.feather) * 100}%, transparent 100%)` : undefined;
-        const inset = clip.mask.shape === "rect" ? `inset(${((1 - size) / 2) * 100}%)` : undefined;
+        const c = maskCenterAt(clip, t);
+        const mask = clip.mask.shape === "ellipse" ? `radial-gradient(ellipse ${size * 50}% ${size * 50}% at ${c.x * 100}% ${c.y * 100}%, #000 ${(1 - clip.mask.feather) * 100}%, transparent 100%)` : undefined;
+        const inset = clip.mask.shape === "rect" ? `inset(${(c.y - size / 2) * 100}% ${(1 - c.x - size / 2) * 100}% ${(1 - c.y - size / 2) * 100}% ${(c.x - size / 2) * 100}%)` : undefined;
         // 先抠像，再过片段自己的调色，最后过压在它上面的调整层（预览里是一层层分别调，导出是叠好了一起调，不透明的画面两者一样）。
         const level = order.indexOf(clip.trackId);
         const filters = [clip.chroma && chromaMatrix(clip.chroma) ? `url(#chroma-${clip.id})` : "", isGraded(clip.color) ? `url(#grade-${clip.id})` : "", ...adjusts.filter((a) => a.level < level).map((a) => `url(#grade-${a.clip.id})`)].filter(Boolean);
@@ -731,7 +732,7 @@ function Tracks({ timeline, time, pps, tool, selected, onSelect, onSeek, ops }: 
                       <span className="label">
                         {c.transition.type !== "none" && <b>{TRANSITION_LABEL[c.transition.type]} · </b>}
                         {c.kind === "text" ? c.text?.content : c.name}
-                        {c.ramp && ` · ${speedOf(c)}→${c.ramp.to}×`}
+                        {c.ramp && ` · ${[speedOf(c), ...(c.ramp.mid ?? []).map((p) => p.speed), c.ramp.to].join("→")}×`}
                         {c.nest && " ⧉"}
                         {Object.keys(c.keys).length > 0 && " ◆"}
                       </span>
@@ -766,6 +767,119 @@ function TrackHead({ track, empty, ops }: { track: Track; empty: boolean; ops: O
           <Sticker name="trash" size={22} />
         </button>
       )}
+    </div>
+  );
+}
+
+/** 变速：开头、结尾的速度，中间可以加几个点；几种现成的曲线；下面画一条速度随时间变的线。 */
+function SpeedCurve({ clip, ops }: { clip: Clip; ops: Ops }) {
+  const a = speedOf(clip);
+  const to = clip.ramp?.to ?? a;
+  const mid = clip.ramp?.mid ?? [];
+  const set = (speed: number, end: number, points: Array<{ at: number; speed: number }>) => void ops([{ type: "set_speed", id: clip.id, speed, ...(end !== speed || points.length ? { to: end } : {}), ...(points.length ? { mid: points } : {}) }]);
+  const pick = (value: number, onPick: (v: number) => void, label: string) => (
+    <label className="pill">
+      {label}
+      <select value={value} onChange={(e) => onPick(Number(e.target.value))}>
+        {[...new Set([...SPEEDS, 0.3, value])].sort((x, y) => x - y).map((v) => (
+          <option key={v} value={v}>
+            {v}×
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+  // 速度曲线：横轴是片段里的时间，纵轴是速度（0 到 4 倍）。
+  const samples = Array.from({ length: 49 }, (_, i) => (clip.duration * i) / 48);
+  const line = samples.map((t, i) => `${(i / 48) * 200},${48 - (speedAt(clip, t) / 4) * 44}`).join(" ");
+  return (
+    <div className="stack" style={{ gap: 6 }}>
+      <div className="row">
+        {pick(a, (v) => set(v, clip.ramp ? to : v, mid), clip.ramp ? "开头速度" : "速度")}
+        {pick(to, (v) => set(a, v, mid), "结尾速度")}
+        <label className="pill">
+          现成的曲线
+          <select
+            value=""
+            onChange={(e) => {
+              const preset = RAMP_PRESETS.find((p) => p.id === e.target.value);
+              if (preset) set(preset.speed, preset.to, preset.mid);
+            }}
+          >
+            <option value="">选一个</option>
+            {RAMP_PRESETS.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      {mid.map((p, i) => (
+        <div key={`${p.at}-${i}`} className="row" style={{ gap: 6 }}>
+          <Field label={`中间第 ${i + 1} 个点在`} value={Math.round(p.at * 100)} step={1} min={2} unit="%" onCommit={(v) => set(a, to, mid.map((q, k) => (k === i ? { ...q, at: Math.min(98, v) / 100 } : q)))} />
+          {pick(p.speed, (v) => set(a, to, mid.map((q, k) => (k === i ? { ...q, speed: v } : q))), "速度")}
+          <button type="button" className="btn quiet sm" onClick={() => set(a, to, mid.filter((_, k) => k !== i))}>
+            去掉这个点
+          </button>
+        </div>
+      ))}
+      <div className="row" style={{ gap: 6 }}>
+        <button
+          type="button"
+          className="btn sm"
+          disabled={mid.length >= 6}
+          onClick={() => {
+            // 加在最大的空档中间，速度取那里现在的速度。
+            const stops = [0, ...mid.map((p) => p.at), 1];
+            let gap = 0;
+            for (let k = 1; k < stops.length; k += 1) if (stops[k]! - stops[k - 1]! > stops[gap + 1]! - stops[gap]!) gap = k - 1;
+            const at = Math.round(((stops[gap]! + stops[gap + 1]!) / 2) * 100) / 100;
+            set(a, to, [...mid, { at, speed: Math.round(speedAtSource(clip, at * sourceUsed(clip)) * 100) / 100 }].sort((x, y) => x.at - y.at));
+          }}
+        >
+          中间加一个点
+        </button>
+        {clip.ramp && (
+          <button type="button" className="btn quiet sm" onClick={() => set(a, a, [])}>
+            去掉变速曲线
+          </button>
+        )}
+      </div>
+      {clip.ramp && (
+        <svg viewBox="0 0 200 50" style={{ width: "100%", maxWidth: 320, height: 60, background: "var(--surface)", borderRadius: 6 }} role="img" aria-label="速度随时间变化的曲线">
+          <line x1="0" x2="200" y1={48 - 11} y2={48 - 11} stroke="var(--divider)" strokeDasharray="3 3" />
+          <polyline points={line} fill="none" stroke="var(--ink)" strokeWidth="1.5" />
+        </svg>
+      )}
+      {clip.ramp && <span className="meta">变速曲线：点和点之间速度匀着变（虚线是原速）。中间点的位置按用到的素材算。做了曲线的片段不能剪、不能切，要改长度先“去掉变速曲线”。声音是分段台阶式变速的，不是连续的。</span>}
+    </div>
+  );
+}
+
+/** 蒙版跟踪：从播放头那一刻开始，让蒙版跟着下面那块画面走。 */
+function MaskTrack({ clip, timeline, local, inside }: { clip: Clip; timeline: Timeline; local: number; inside: boolean }) {
+  const action = useAction();
+  const [said, setSaid] = useState("");
+  return (
+    <div className="stack" style={{ gap: 4 }}>
+      <button
+        type="button"
+        className="btn sm"
+        style={{ alignSelf: "flex-start" }}
+        disabled={action.busy}
+        onClick={() =>
+          void action.run(async () => {
+            const r = await call<{ seconds: number; lostAt?: number; flat?: boolean }>("POST", `/api/timelines/${timeline.id}/clips/${clip.id}/track`, { from: inside ? local : 0 });
+            setSaid(r.flat ? "蒙版下面那块太平了（没有花纹、没有边），没法跟。把蒙版挪到要跟的东西上再试。" : `跟了 ${r.seconds} 秒${r.lostAt !== undefined ? `，到片段第 ${r.lostAt} 秒跟丢了（可能被挡住、出画或者动太快）。后面的位置没有改，可以从那里手动打帧` : "，一直跟到片段结尾"}。`);
+          })
+        }
+      >
+        {action.busy ? "在跟踪…" : `从${inside ? `片段第 ${Math.round(local * 10) / 10} 秒` : "片段开头"}开始跟踪`}
+      </button>
+      <span className="meta">先把蒙版挪到要跟的东西上。程序逐帧找这一块画面去了哪，把蒙版的位置记成关键帧。只跟位置，不跟大小和转动；被挡住、出画、动太快、和背景很像时会跟丢。</span>
+      {said && <span className="meta">{said}</span>}
+      <ErrorNote error={action.error} />
     </div>
   );
 }
@@ -850,30 +964,7 @@ function Inspector({ clip, timeline, time, ops }: { clip: Clip; timeline: Timeli
           <>
             <Field label="素材起点" value={clip.offset} onCommit={(v) => void ops([{ type: "slip_clip", id: clip.id, offset: v }])} />
             <span className="meta">素材一共 {clip.sourceDuration} 秒。改“素材起点”是错位：片段的位置和长度不变，换一段内容。</span>
-            <div className="row">
-              <label className="pill">
-                {clip.ramp ? "开头速度" : "速度"}
-                <select value={speedOf(clip)} onChange={(e) => void ops([{ type: "set_speed", id: clip.id, speed: Number(e.target.value), ...(clip.ramp ? { to: clip.ramp.to } : {}) }])}>
-                  {[...new Set([...SPEEDS, speedOf(clip)])].sort((a, b) => a - b).map((v) => (
-                    <option key={v} value={v}>
-                      {v}×
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="pill">
-                结尾速度
-                <select value={clip.ramp?.to ?? "same"} onChange={(e) => void ops([{ type: "set_speed", id: clip.id, speed: speedOf(clip), ...(e.target.value === "same" ? {} : { to: Number(e.target.value) }) }])}>
-                  <option value="same">和开头一样</option>
-                  {[...new Set([...SPEEDS, ...(clip.ramp ? [clip.ramp.to] : [])])].filter((v) => v !== speedOf(clip)).sort((a, b) => a - b).map((v) => (
-                    <option key={v} value={v}>
-                      {v}×
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-            {clip.ramp && <span className="meta">变速曲线：速度从开头匀速变到结尾。做了曲线的片段不能剪、不能切，要改长度先把结尾速度设回“和开头一样”。声音是分 8 段台阶式变速的，不是连续的。</span>}
+            <SpeedCurve clip={clip} ops={ops} />
             <span className="meta">变速不改用到哪段素材，片段在时间线上变长或变短。声音跟着变快变慢，音调不变。</span>
           </>
         )}
@@ -914,13 +1005,13 @@ function Inspector({ clip, timeline, time, ops }: { clip: Clip; timeline: Timeli
 
           <div className="stack">
             <span className="meta">关键帧：把播放头停在片段里的某一刻，设一个值。两帧之间直线过渡。</span>
-            {KEY_PROPS.filter((prop) => prop !== "volume" && (prop !== "mask" || clip.mask.shape !== "none")).map((prop) => (
+            {KEY_PROPS.filter((prop) => prop !== "volume" && (!prop.startsWith("mask") || clip.mask.shape !== "none")).map((prop) => (
               <KeyRow key={prop} prop={prop} clip={clip} local={local} inside={inside} ops={ops} />
             ))}
           </div>
 
           <div className="stack">
-            <span className="meta">蒙版：只露出中间的一块</span>
+            <span className="meta">蒙版：只露出画面里的一块</span>
             <div className="row">
               <label className="pill">
                 <span className="sr">蒙版形状</span>
@@ -935,7 +1026,10 @@ function Inspector({ clip, timeline, time, ops }: { clip: Clip; timeline: Timeli
               <>
                 <Field label="大小" value={Math.round(clip.mask.size * 100)} step={5} min={5} unit="%" onCommit={(v) => update({ mask: { ...clip.mask, size: v / 100 } })} />
                 <Field label="羽化" value={Math.round(clip.mask.feather * 100)} step={1} unit="%" onCommit={(v) => update({ mask: { ...clip.mask, feather: v / 100 } })} />
-                <span className="meta">想让蒙版放大缩小，在上面“关键帧”里给“蒙版大小”打帧。蒙版的位置不能动，也不能跟着画面里的东西走。</span>
+                <Field label="中心左右" value={Math.round((clip.mask.x ?? 0.5) * 100)} step={1} unit="%" onCommit={(v) => update({ mask: { ...clip.mask, x: Math.min(100, v) / 100 } })} />
+                <Field label="中心上下" value={Math.round((clip.mask.y ?? 0.5) * 100)} step={1} unit="%" onCommit={(v) => update({ mask: { ...clip.mask, y: Math.min(100, v) / 100 } })} />
+                <span className="meta">想让蒙版放大缩小、挪来挪去，在上面“关键帧”里给“蒙版大小”“蒙版左右”“蒙版上下”打帧（打了帧以后上面两个“中心”就不起作用了）。</span>
+                {clip.kind === "video" && <MaskTrack clip={clip} timeline={timeline} local={local} inside={inside} />}
               </>
             )}
           </div>
@@ -1164,7 +1258,7 @@ export function ExportRow({ record }: { record: ExportRecord }) {
           {record.preset ? `${record.preset} · ` : ""}
           {record.width}×{record.height}
         </span>
-        <span className={`tag ${record.status === "succeeded" ? "ok" : record.status === "failed" ? "bad" : record.status === "running" ? "ink" : ""}`}>{{ queued: "排队中", running: `导出中 ${record.progress}%`, succeeded: "导好了", failed: "没成功", cancelled: "已取消" }[record.status]}</span>
+        <span className={`tag ${record.status === "succeeded" ? "ok" : record.status === "failed" ? "bad" : record.status === "running" ? "ink" : ""}`}>{{ queued: "排队中", running: record.step ?? `导出中 ${record.progress}%`, succeeded: "导好了", failed: "没成功", cancelled: "已取消" }[record.status]}</span>
       </div>
       {record.status === "running" && (
         <div className="bar" aria-hidden="true">

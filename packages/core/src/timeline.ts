@@ -101,11 +101,11 @@ export type ClipKind = "video" | "image" | "audio" | "text" | "adjust";
 
 /** 可以做关键帧的属性。x、y 是相对画面宽高的偏移（0 是居中，0.5 是往右或往下半个画面）；scale 1 是刚好放进画面；opacity 0 到 1。 */
 /** volume 是声音的：片段里音量随时间的变化（音量线），1 是这个片段设的音量。其余是画面的。 */
-export type KeyProp = "x" | "y" | "scale" | "opacity" | "mask" | "volume";
-export const KEY_PROPS: KeyProp[] = ["x", "y", "scale", "opacity", "mask", "volume"];
-export const KEY_LABEL: Record<KeyProp, string> = { x: "左右", y: "上下", scale: "缩放", opacity: "不透明度", mask: "蒙版大小", volume: "音量线" };
-const KEY_DEFAULT: Record<KeyProp, number> = { x: 0, y: 0, scale: 1, opacity: 1, mask: 0.8, volume: 1 };
-const KEY_RANGE: Record<KeyProp, [number, number]> = { x: [-2, 2], y: [-2, 2], scale: [0.05, 8], opacity: [0, 1], mask: [0.05, 1], volume: [0, 2] };
+export type KeyProp = "x" | "y" | "scale" | "opacity" | "mask" | "maskX" | "maskY" | "volume";
+export const KEY_PROPS: KeyProp[] = ["x", "y", "scale", "opacity", "mask", "maskX", "maskY", "volume"];
+export const KEY_LABEL: Record<KeyProp, string> = { x: "左右", y: "上下", scale: "缩放", opacity: "不透明度", mask: "蒙版大小", maskX: "蒙版左右", maskY: "蒙版上下", volume: "音量线" };
+const KEY_DEFAULT: Record<KeyProp, number> = { x: 0, y: 0, scale: 1, opacity: 1, mask: 0.8, maskX: 0.5, maskY: 0.5, volume: 1 };
+const KEY_RANGE: Record<KeyProp, [number, number]> = { x: [-2, 2], y: [-2, 2], scale: [0.05, 8], opacity: [0, 1], mask: [0.05, 1], maskX: [0, 1], maskY: [0, 1], volume: [0, 2] };
 
 /** t 是从片段开头算起的秒数。 */
 export interface Keyframe {
@@ -142,12 +142,18 @@ export interface Clip {
   transition: { type: TransitionType; duration: number };
   /** 每个属性一组关键帧，按时间排好。没有关键帧的属性用默认值。 */
   keys: Partial<Record<KeyProp, Keyframe[]>>;
-  /** 蒙版：只露出中间的一块。size 是露出的部分占画面短边的比例，feather 是边缘虚化的比例。 */
-  mask: { shape: MaskShape; size: number; feather: number };
+  /**
+   * 蒙版：只露出一块。size 是露出的部分占画面的比例，feather 是边缘虚化的比例。
+   * x、y 是这一块的中心在画面里的位置（0 到 1，老数据没有，按 0.5 算）；做了关键帧就跟着时间动。
+   */
+  mask: { shape: MaskShape; size: number; feather: number; x?: number; y?: number };
   /** 播放速度，1 是原速。老数据里没有，按 1 算。片段在时间线上的长度 = 用到的素材长度 ÷ 速度。 */
   speed?: number;
-  /** 变速曲线：速度从 speed 匀速变到 to。used 是这段一共用掉多少秒素材（变速曲线下它和时间线上的长度不再是简单的倍数关系）。 */
-  ramp?: { to: number; used: number };
+  /**
+   * 变速曲线：开头是 speed，结尾是 to，中间可以再加几个点（mid，at 是这一点在用到的素材里的位置，0 到 1）。
+   * 点和点之间速度随素材匀着变。used 是这段一共用掉多少秒素材（变速曲线下它和时间线上的长度不再是简单的倍数关系）。
+   */
+  ramp?: { to: number; used: number; mid?: RampPoint[] };
   /** 抠像：把接近这个颜色的地方变透明（绿幕、蓝幕）。similarity 越大抠得越多，blend 是边缘过渡。 */
   chroma?: { color: string; similarity: number; blend: number };
   /** 这个片段的调色。调整层的调色作用在它下面的所有画面上。 */
@@ -220,7 +226,7 @@ export type TimelineOp =
   | { type: "add_bus"; bus: Bus }
   | { type: "update_bus"; id: string; patch: Partial<Pick<Bus, "name" | "volume" | "fx">> }
   | { type: "remove_bus"; id: string }
-  | { type: "set_speed"; id: string; speed: number; to?: number }
+  | { type: "set_speed"; id: string; speed: number; to?: number; mid?: RampPoint[] }
   | { type: "set_master"; grade?: Grade; loudness?: number | null }
   | { type: "remove_track"; id: string }
   | { type: "add_clip"; clip: Clip }
@@ -296,10 +302,27 @@ function readTransition(v: unknown): Clip["transition"] | undefined {
   return { type: o.type, duration: finite(o.duration) ? clamp(o.duration, 0.1, 5) : 0.5 };
 }
 
+/** 变速曲线中间的点：位置在 2% 到 98% 之间，速度在 0.25 到 4 之间，按位置排好，挨得太近的只留后一个，最多 6 个。 */
+function readMid(list: unknown[]): RampPoint[] {
+  if (list.length > 6) throw new TimelineError("变速曲线中间最多 6 个点。");
+  const pts = list.map((p, i) => {
+    const o = (p ?? {}) as Record<string, unknown>;
+    if (!finite(o.at) || o.at <= 0 || o.at >= 1) throw new TimelineError(`变速曲线中间第 ${i + 1} 个点的位置 at 要在 0 到 1 之间（不含头尾）。`);
+    if (!finite(o.speed) || o.speed < 0.25 || o.speed > 4) throw new TimelineError(`变速曲线中间第 ${i + 1} 个点的速度要在 0.25 到 4 之间。`);
+    return { at: Math.round(clamp(o.at, 0.02, 0.98) * 1000) / 1000, speed: Math.round(o.speed * 100) / 100 };
+  });
+  pts.sort((a, b) => a.at - b.at);
+  return pts.filter((p, i) => i === pts.length - 1 || pts[i + 1]!.at - p.at >= 0.02);
+}
+
 function readMask(v: unknown): Clip["mask"] | undefined {
   const o = (v ?? {}) as Record<string, unknown>;
   if (o.shape !== "none" && o.shape !== "ellipse" && o.shape !== "rect") return undefined;
-  return { shape: o.shape, size: finite(o.size) ? clamp(o.size, 0.05, 1) : 0.8, feather: finite(o.feather) ? clamp(o.feather, 0, 0.5) : 0.05 };
+  const out: Clip["mask"] = { shape: o.shape, size: finite(o.size) ? clamp(o.size, 0.05, 1) : 0.8, feather: finite(o.feather) ? clamp(o.feather, 0, 0.5) : 0.05 };
+  // 中心不在正中才存下来，老数据和不挪的蒙版保持原样。
+  if (finite(o.x) && Math.abs(o.x - 0.5) > 1e-6) out.x = round(clamp(o.x, 0, 1));
+  if (finite(o.y) && Math.abs(o.y - 0.5) > 1e-6) out.y = round(clamp(o.y, 0, 1));
+  return out;
 }
 
 function readMotion(v: unknown): MotionSpec | undefined {
@@ -348,37 +371,114 @@ export function speedOf(clip: Pick<Clip, "speed">): number {
   return clip.speed && clip.speed > 0 ? clip.speed : 1;
 }
 
+/** 变速曲线中间的一个点：在用到的素材的什么位置（0 到 1），那一刻的速度。 */
+export interface RampPoint {
+  at: number;
+  speed: number;
+}
+
 type Timed = Pick<Clip, "speed" | "ramp" | "duration">;
 /** 这个片段一共用掉多少秒素材。 */
 export function sourceUsed(clip: Timed): number {
   return clip.ramp ? clip.ramp.used : clip.duration * speedOf(clip);
 }
-/** 变速曲线下，用掉 used 秒素材、速度从 a 匀速变到 b，在时间线上占多长。 */
-export function rampDuration(used: number, a: number, b: number): number {
-  return Math.abs(b - a) < 1e-6 ? used / a : (used / (b - a)) * Math.log(b / a);
+
+/** 变速曲线上的每个点：素材的第几秒（u），那一刻的速度（s）。没有曲线就是头尾两个一样快的点。 */
+export function rampPoints(clip: Timed): Array<{ u: number; s: number }> {
+  const a = speedOf(clip);
+  if (!clip.ramp) return [{ u: 0, s: a }, { u: clip.duration * a, s: a }];
+  const used = clip.ramp.used;
+  return [{ u: 0, s: a }, ...(clip.ramp.mid ?? []).map((p) => ({ u: p.at * used, s: p.speed })), { u: used, s: clip.ramp.to }];
 }
+
+/** 一段素材长 L，速度从 a 匀着变到 b，在时间线上占多长。 */
+function stretch(L: number, a: number, b: number): number {
+  return Math.abs(b - a) < 1e-9 ? L / a : (L / (b - a)) * Math.log(b / a);
+}
+
+/** 变速曲线下，用掉 used 秒素材、速度从 a 经过中间几个点变到 b，在时间线上占多长。 */
+export function rampDuration(used: number, a: number, b: number, mid: RampPoint[] = []): number {
+  const pts = [{ u: 0, s: a }, ...mid.map((p) => ({ u: p.at * used, s: p.speed })), { u: used, s: b }];
+  let total = 0;
+  for (let i = 1; i < pts.length; i += 1) total += stretch(pts[i]!.u - pts[i - 1]!.u, pts[i - 1]!.s, pts[i]!.s);
+  return total;
+}
+
+/** 一段里走了 t 秒，在素材上走了多远。 */
+function walked(L: number, a: number, b: number, t: number): number {
+  if (Math.abs(b - a) < 1e-9) return t * a;
+  const k = (b - a) / L;
+  return (a / k) * (Math.exp(k * t) - 1);
+}
+
 /** 片段播到第 local 秒时，放到了素材的第几秒（从片段用到的那段素材的开头算）。 */
 export function sourceAt(clip: Timed, local: number): number {
-  const a = speedOf(clip);
-  if (!clip.ramp || Math.abs(clip.ramp.to - a) < 1e-6) return local * a;
-  const k = (clip.ramp.to - a) / clip.ramp.used;
-  return Math.min(clip.ramp.used, (a / k) * (Math.exp(k * local) - 1));
+  if (!clip.ramp) return local * speedOf(clip);
+  const pts = rampPoints(clip);
+  let spent = 0;
+  for (let i = 1; i < pts.length; i += 1) {
+    const [p, q] = [pts[i - 1]!, pts[i]!];
+    const L = q.u - p.u;
+    const d = stretch(L, p.s, q.s);
+    if (local <= spent + d || i === pts.length - 1) return Math.min(clip.ramp.used, p.u + Math.min(L, walked(L, p.s, q.s, Math.max(0, local - spent))));
+    spent += d;
+  }
+  return clip.ramp.used;
 }
+
 /** 反过来：素材的第 used 秒落在片段的第几秒。 */
 export function localAt(clip: Timed, used: number): number {
-  const a = speedOf(clip);
-  if (!clip.ramp || Math.abs(clip.ramp.to - a) < 1e-6) return used / a;
-  const k = (clip.ramp.to - a) / clip.ramp.used;
-  return Math.log(1 + (k * used) / a) / k;
+  if (!clip.ramp) return used / speedOf(clip);
+  const pts = rampPoints(clip);
+  let spent = 0;
+  for (let i = 1; i < pts.length; i += 1) {
+    const [p, q] = [pts[i - 1]!, pts[i]!];
+    const L = q.u - p.u;
+    if (used <= q.u || i === pts.length - 1) {
+      const x = Math.max(0, used - p.u);
+      if (Math.abs(q.s - p.s) < 1e-9) return spent + x / p.s;
+      const k = (q.s - p.s) / L;
+      return spent + Math.log(1 + (k * x) / p.s) / k;
+    }
+    spent += stretch(L, p.s, q.s);
+  }
+  return spent;
 }
+
+/** 放到素材第 u 秒时的速度。 */
+export function speedAtSource(clip: Timed, u: number): number {
+  const pts = rampPoints(clip);
+  for (let i = 1; i < pts.length; i += 1) {
+    const [p, q] = [pts[i - 1]!, pts[i]!];
+    if (u <= q.u || i === pts.length - 1) return q.u - p.u < 1e-9 ? q.s : p.s + ((q.s - p.s) * Math.min(1, Math.max(0, (u - p.u) / (q.u - p.u))));
+  }
+  return speedOf(clip);
+}
+
 /** 片段播到第 local 秒那一刻的速度。 */
 export function speedAt(clip: Timed, local: number): number {
-  const a = speedOf(clip);
-  return clip.ramp ? a + ((clip.ramp.to - a) * sourceAt(clip, local)) / clip.ramp.used : a;
+  return clip.ramp ? speedAtSource(clip, sourceAt(clip, local)) : speedOf(clip);
 }
+
+/** 几种现成的变速曲线：开头、中间几个点、结尾的速度。 */
+export const RAMP_PRESETS: Array<{ id: string; label: string; speed: number; to: number; mid: RampPoint[] }> = [
+  { id: "speed-up", label: "越来越快", speed: 1, to: 3, mid: [] },
+  { id: "slow-down", label: "越来越慢", speed: 3, to: 1, mid: [] },
+  { id: "burst", label: "中间冲一下", speed: 1, to: 1, mid: [{ at: 0.35, speed: 1 }, { at: 0.5, speed: 3 }, { at: 0.65, speed: 1 }] },
+  { id: "slowmo", label: "中间放慢", speed: 1, to: 1, mid: [{ at: 0.4, speed: 1 }, { at: 0.5, speed: 0.3 }, { at: 0.6, speed: 1 }] },
+  { id: "ramp-in", label: "冲进来再放慢", speed: 3, to: 0.5, mid: [{ at: 0.5, speed: 1 }] },
+];
+
 /** 蒙版在片段第 t 秒的大小：做了关键帧就按关键帧，没做就是固定的那个值。 */
 export function maskSizeAt(clip: Pick<Clip, "keys" | "mask">, t: number): number {
   return clip.keys.mask?.length ? valueAt(clip, "mask", t) : clip.mask.size;
+}
+/** 蒙版在片段第 t 秒的中心（画面里的比例位置）。 */
+export function maskCenterAt(clip: Pick<Clip, "keys" | "mask">, t: number): { x: number; y: number } {
+  return {
+    x: clip.keys.maskX?.length ? valueAt(clip, "maskX", t) : (clip.mask.x ?? 0.5),
+    y: clip.keys.maskY?.length ? valueAt(clip, "maskY", t) : (clip.mask.y ?? 0.5),
+  };
 }
 
 function readChroma(v: unknown): Clip["chroma"] | undefined {
@@ -449,6 +549,7 @@ export function normalizeTimelineOps(timeline: Timeline, input: unknown, makeId:
           id: id(),
           speed: finite(op.speed) && op.speed >= 0.25 && op.speed <= 4 ? Math.round(op.speed * 100) / 100 : fail("速度在 0.25 到 4 之间。"),
           ...(op.to === undefined || op.to === null ? {} : { to: finite(op.to) && op.to >= 0.25 && op.to <= 4 ? Math.round(op.to * 100) / 100 : fail("变速曲线结尾的速度 to 也在 0.25 到 4 之间。") }),
+          ...(Array.isArray(op.mid) && op.mid.length ? { mid: readMid(op.mid) } : {}),
         };
       case "set_master": {
         const out: Extract<TimelineOp, { type: "set_master" }> = { type: "set_master" };
@@ -839,14 +940,16 @@ export function applyTimelineOps(timeline: Timeline, ops: TimelineOp[], now: str
         if (!clip.sourceDuration) fail(`“${clip.name}”是图片或文字，没有速度可以改。直接改它的长度就行。`);
         // 用到的那段素材不变，变的是它在时间线上占多长。
         const used = sourceUsed(clip);
-        const ramped = op.to !== undefined && Math.abs(op.to - op.speed) > 1e-6;
-        const duration = round(ramped ? rampDuration(used, op.speed, op.to!) : used / op.speed);
+        const to = op.to ?? op.speed;
+        const mid = op.mid ?? [];
+        const ramped = Math.abs(to - op.speed) > 1e-6 || mid.some((p) => Math.abs(p.speed - op.speed) > 1e-6);
+        const duration = round(ramped ? rampDuration(used, op.speed, to, mid) : used / op.speed);
         if (duration < MIN) fail(`“${clip.name}”这样变速后比 ${MIN} 秒还短。`);
         const ratio = duration / clip.duration;
         const keys: Clip["keys"] = {};
         for (const prop of KEY_PROPS) if (clip.keys[prop]) keys[prop] = clip.keys[prop]!.map((k) => ({ t: round(k.t * ratio), v: k.v }));
         const next: Clip = { ...clip, speed: op.speed === 1 ? undefined : op.speed, duration, keys };
-        if (ramped) next.ramp = { to: op.to!, used: round(used) };
+        if (ramped) next.ramp = { to, used: round(used), ...(mid.length ? { mid } : {}) };
         else delete next.ramp;
         put(next);
         break;
@@ -963,7 +1066,7 @@ export function describeTimeline(t: Timeline): string {
     const mine = t.clips.filter((c) => c.trackId === track.id).sort((a, b) => a.start - b.start);
     lines.push(`- 轨 ${track.id}「${track.name}」（${track.kind === "video" ? "画面" : "声音"}${track.locked ? "，锁住了，不能改" : ""}${track.off ? "，已停用" : ""}）${mine.length ? "" : "：空"}`);
     for (const c of mine) {
-      const extra = [c.ramp ? `变速曲线 ${speedOf(c)}→${c.ramp.to} 倍速` : speedOf(c) !== 1 ? `${speedOf(c)} 倍速` : "", c.kind === "adjust" ? "调整层，调色作用在它下面的画面上" : "", c.chroma ? `抠掉 ${c.chroma.color}` : "", c.kind === "text" ? `文字“${clip(c.text?.content ?? "", 30)}”` : "", c.sourceDuration ? `素材长 ${c.sourceDuration} 秒，从第 ${c.offset} 秒用起` : "", c.transition.type !== "none" ? `入场${TRANSITION_LABEL[c.transition.type]} ${c.transition.duration} 秒` : "", Object.keys(c.keys).length ? `有关键帧：${Object.keys(c.keys).join("、")}` : ""].filter(Boolean);
+      const extra = [c.ramp ? `变速曲线 ${[speedOf(c), ...(c.ramp.mid ?? []).map((p) => p.speed), c.ramp.to].join("→")} 倍速` : speedOf(c) !== 1 ? `${speedOf(c)} 倍速` : "", c.kind === "adjust" ? "调整层，调色作用在它下面的画面上" : "", c.chroma ? `抠掉 ${c.chroma.color}` : "", c.kind === "text" ? `文字“${clip(c.text?.content ?? "", 30)}”` : "", c.sourceDuration ? `素材长 ${c.sourceDuration} 秒，从第 ${c.offset} 秒用起` : "", c.transition.type !== "none" ? `入场${TRANSITION_LABEL[c.transition.type]} ${c.transition.duration} 秒` : "", Object.keys(c.keys).length ? `有关键帧：${Object.keys(c.keys).join("、")}` : ""].filter(Boolean);
       lines.push(`  - ${c.id} | ${c.kind} | 「${clip(c.name, 30)}」 | ${c.start} 到 ${round(c.start + c.duration)} 秒${extra.length ? ` | ${extra.join("，")}` : ""}`);
     }
   }
@@ -1022,7 +1125,7 @@ export function describeTimelineOps(t: Timeline, ops: TimelineOp[]): string[] {
       case "split_clip":
         return `在第 ${op.at} 秒把${name(op.id)}切成两段`;
       case "set_speed":
-        return op.to !== undefined && op.to !== op.speed ? `把${name(op.id)}做成变速曲线：从 ${op.speed} 倍速匀速变到 ${op.to} 倍速` : `把${name(op.id)}改成 ${op.speed} 倍速`;
+        return op.mid?.length ? `把${name(op.id)}做成变速曲线：${[op.speed, ...op.mid.map((p) => p.speed), op.to ?? op.speed].join("→")} 倍速` : op.to !== undefined && op.to !== op.speed ? `把${name(op.id)}做成变速曲线：从 ${op.speed} 倍速匀速变到 ${op.to} 倍速` : `把${name(op.id)}改成 ${op.speed} 倍速`;
       case "set_master":
         return `整条片子：${[op.grade ? "改整体调色" : "", op.loudness === undefined ? "" : op.loudness === null ? "不再统一响度" : `导出时把响度拉到 ${op.loudness} LUFS`].filter(Boolean).join("，")}`;
       case "delete_clips":

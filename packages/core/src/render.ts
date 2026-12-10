@@ -5,7 +5,7 @@
  * 声音全部混在一起。导出的结果和预览用的是同一份时间线数据，但预览是浏览器实时摆的，
  * 两边不保证逐像素一样，以导出为准。
  */
-import { isGraded, sourceUsed, speedOf, timelineDuration, toneCurve, type Clip, type Grade, type Keyframe, type Timeline, type Track } from "./timeline";
+import { isGraded, rampPoints, sourceUsed, speedAtSource, speedOf, timelineDuration, toneCurve, type Clip, type Grade, type Keyframe, type Timeline, type Track } from "./timeline";
 
 export interface RenderOptions {
   /** 只量混好的声音有多响，不出文件。 */
@@ -38,6 +38,21 @@ const n = (value: number) => String(Math.round(value * 1000) / 1000);
 export function keyExpr(keys: Keyframe[] | undefined, fallback: number, T: string): string {
   if (!keys?.length) return n(fallback);
   if (keys.length === 1) return n(keys[0]!.v);
+  // 帧多的时候（比如跟踪出来的）按二分排成一棵树：每个像素、每一帧只比几次，不是从头比到尾。
+  if (keys.length > 6) {
+    const lerp = (i: number) => {
+      const a = keys[i - 1]!;
+      const b = keys[i]!;
+      return `${n(a.v)}+(${n(b.v - a.v)})*(${T}-${n(a.t)})/${n(Math.max(0.001, b.t - a.t))}`;
+    };
+    // 第 lo 到 hi 段（第 i 段在 keys[i-1] 和 keys[i] 之间）。
+    const tree = (lo: number, hi: number): string => {
+      if (lo === hi) return lerp(lo);
+      const mid = Math.floor((lo + hi) / 2);
+      return `if(lt(${T},${n(keys[mid]!.t)}),${tree(lo, mid)},${tree(mid + 1, hi)})`;
+    };
+    return `if(lt(${T},${n(keys[0]!.t)}),${n(keys[0]!.v)},if(gte(${T},${n(keys[keys.length - 1]!.t)}),${n(keys[keys.length - 1]!.v)},${tree(1, keys.length - 1)}))`;
+  }
   let expr = n(keys[keys.length - 1]!.v);
   for (let i = keys.length - 1; i >= 1; i -= 1) {
     const a = keys[i - 1]!;
@@ -113,21 +128,39 @@ export function renderPlan(timeline: Timeline, resolve: (src: string) => string,
 
     // 片段里的第几秒：滤镜里的 t 从这一路输入的 0 开始，要减掉提前进来的那一段。
     const local = lead ? `(t-${n(lead)})` : "t";
-    const chain = [...(clip.ramp ? [rampPts(speed, clip.ramp.to, clip.ramp.used)] : speed !== 1 ? [`setpts=(PTS-STARTPTS)/${n(speed)}`] : []), `fps=${fps}`, `scale=${W}:${H}:force_original_aspect_ratio=decrease`, "setsar=1", ...chromaFilters(clip.chroma), ...gradeFilters(clip.color), "format=rgba"];
+    const chain = [...(clip.ramp ? [rampPts(rampPoints(clip))] : speed !== 1 ? [`setpts=(PTS-STARTPTS)/${n(speed)}`] : []), `fps=${fps}`, `scale=${W}:${H}:force_original_aspect_ratio=decrease`, "setsar=1", ...chromaFilters(clip.chroma), ...gradeFilters(clip.color), "format=rgba"];
     // 不透明度和蒙版要在缩放动画之前做：缩放动画会让每一帧的尺寸都不一样，逐像素的滤镜接在它后面会把 ffmpeg 弄崩。
     const hasOpacity = !!clip.keys.opacity?.length;
+    let source = `[${index}:v]`;
     if (hasOpacity || clip.mask.shape !== "none") {
       const opacity = hasOpacity ? keyExpr(clip.keys.opacity, 1, lead ? `(T-${n(lead)})` : "T") : "1";
       const f = Math.max(0.002, clip.mask.feather);
       // 蒙版大小做了关键帧就跟着时间变。
-      const size = clip.keys.mask?.length ? `(${keyExpr(clip.keys.mask, clip.mask.size, lead ? `(T-${n(lead)})` : "T")})` : n(clip.mask.size);
+      const T = lead ? `(T-${n(lead)})` : "T";
+      const size = clip.keys.mask?.length ? `(${keyExpr(clip.keys.mask, clip.mask.size, T)})` : n(clip.mask.size);
+      // 蒙版中心：挪过或者做了关键帧（包括跟踪出来的）就跟着走，不然在正中。
+      const cx = clip.keys.maskX?.length ? `(${keyExpr(clip.keys.maskX, clip.mask.x ?? 0.5, T)})*W` : clip.mask.x === undefined ? "W/2" : `${n(clip.mask.x)}*W`;
+      const cy = clip.keys.maskY?.length ? `(${keyExpr(clip.keys.maskY, clip.mask.y ?? 0.5, T)})*H` : clip.mask.y === undefined ? "H/2" : `${n(clip.mask.y)}*H`;
       const mask =
         clip.mask.shape === "ellipse"
-          ? `clip((1-hypot((X-W/2)/(${size}*W/2),(Y-H/2)/(${size}*H/2)))/${n(f)},0,1)`
+          ? `clip((1-hypot((X-${cx})/(${size}*W/2),(Y-${cy})/(${size}*H/2)))/${n(f)},0,1)`
           : clip.mask.shape === "rect"
-            ? `clip(min(${size}*W/2-abs(X-W/2),${size}*H/2-abs(Y-H/2))/(${n(f)}*min(W,H)),0,1)`
+            ? `clip(min(${size}*W/2-abs(X-${cx}),${size}*H/2-abs(Y-${cy}))/(${n(f)}*min(W,H)),0,1)`
             : "1";
-      chain.push(`geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*(${opacity})*${mask}'`);
+      // 逐像素算的滤镜（geq）在大画面上很慢，所以蒙版在缩小 8 倍的画面上算，再放大回来，
+      // 和原来的透明度（比如抠像抠出来的）相乘后换上去。画面尺寸要能被 8 整除，缩放时顺手对齐。
+      const k = (label: string) => `[p${index}_${label}]`;
+      const sized = chain.findIndex((f) => f.startsWith(`scale=${W}:${H}:`));
+      chain[sized] = `${chain[sized]}:force_divisible_by=8`;
+      pictures.push(
+        `${source}${chain.join(",")},split=3${k("0")}${k("1")}${k("2")}`,
+        `${k("1")}alphaextract${k("a")}`,
+        `${k("2")}scale=iw/8:ih/8,format=gray,geq=lum='255*(${opacity})*${mask}',scale=iw*8:ih*8,format=gray${k("m")}`,
+        `${k("a")}${k("m")}blend=all_mode=multiply${k("k")}`,
+      );
+      source = `${k("0")}${k("k")}`;
+      chain.length = 0;
+      chain.push("alphamerge", "format=rgba");
     }
     const scaleKeys = clip.keys.scale;
     if (scaleKeys?.length) {
@@ -143,7 +176,7 @@ export function renderPlan(timeline: Timeline, resolve: (src: string) => string,
       chain.push(`fade=t=out:st=${n(length - out)}:d=${n(out)}`);
     }
     chain.push(`setpts=PTS-STARTPTS+${n(start)}/TB`);
-    pictures.push(`[${index}:v]${chain.join(",")}[v${index}]`);
+    pictures.push(`${source}${chain.join(",")}[v${index}]`);
 
     const T = `(t-${n(clip.start)})`;
     const x = `(W-w)/2+W*(${keyExpr(clip.keys.x, 0, T)})`;
@@ -283,24 +316,40 @@ function tempo(speed: number): string[] {
 }
 
 /**
- * 变速曲线的画面：把每一帧的时间按曲线重排。速度在素材时间上匀速从 a 变到 b，
- * 素材的第 u 秒落在输出的 used/(b−a)·ln(1+(b−a)·u/(a·used)) 秒。
+ * 变速曲线的画面：把每一帧的时间按曲线重排。曲线分成几段，每段里速度在素材时间上从 a 匀速变到 b，
+ * 素材在这一段里走了 x 秒，就落在输出的 段起点 + L/(b−a)·ln(1+(b−a)·x/(a·L)) 秒。几段用 if 接起来。
  */
-function rampPts(a: number, b: number, used: number): string {
-  return `setpts='(${n(used)}/${n(b - a)})*log(1+${n(b - a)}*(PTS-STARTPTS)*TB/${n(a * used)})/TB'`;
+function rampPts(points: Array<{ u: number; s: number }>): string {
+  const U = "(PTS-STARTPTS)*TB";
+  let at = 0;
+  const parts: string[] = [];
+  for (let i = 1; i < points.length; i += 1) {
+    const [p, q] = [points[i - 1]!, points[i]!];
+    const L = q.u - p.u;
+    const x = p.u === 0 ? U : `(${U}-${n(p.u)})`;
+    const lead = at ? `${n(at)}+` : "";
+    parts.push(Math.abs(q.s - p.s) < 1e-9 ? `${lead}${x}/${n(p.s)}` : `${lead}(${n(L)}/${n(q.s - p.s)})*log(1+${n(q.s - p.s)}*${x}/${n(p.s * L)})`);
+    at += Math.abs(q.s - p.s) < 1e-9 ? L / p.s : (L / (q.s - p.s)) * Math.log(q.s / p.s);
+  }
+  // 从最后一段往前套：if(lt(U,第 2 个点), 第 1 段, if(lt(U,第 3 个点), 第 2 段, …最后一段))
+  let expr = parts[parts.length - 1]!;
+  for (let i = parts.length - 2; i >= 0; i -= 1) expr = `if(lt(${U},${n(points[i + 1]!.u)}),${parts[i]},${expr})`;
+  return `setpts='${expr}/TB'`;
 }
 
-/** 变速曲线的声音：atempo 不能连续变，所以切成 8 段，每段用那一段中间的速度，再接起来。听起来是台阶式地变快变慢。 */
-const RAMP_STEPS = 8;
+/**
+ * 变速曲线的声音：atempo 不能连续变，所以按素材切成几段（至少 8 段，曲线越复杂段越多，最多 24 段），
+ * 每段用那一段中间的速度，再接起来。听起来是台阶式地变快变慢。
+ */
 function rampSound(clip: Clip, id: number): string {
-  const a = speedOf(clip);
-  const { to: b, used } = clip.ramp!;
-  const step = used / RAMP_STEPS;
-  const split = Array.from({ length: RAMP_STEPS }, (_, i) => `[r${id}_${i}]`).join("");
-  const parts = Array.from({ length: RAMP_STEPS }, (_, i) => `[r${id}_${i}]${[`atrim=start=${n(i * step)}:end=${n((i + 1) * step)}`, "asetpts=PTS-STARTPTS", ...tempo(Math.round((a + ((b - a) * (i + 0.5)) / RAMP_STEPS) * 1000) / 1000)].join(",")}[s${id}_${i}]`);
-  const joined = Array.from({ length: RAMP_STEPS }, (_, i) => `[s${id}_${i}]`).join("");
+  const used = clip.ramp!.used;
+  const steps = Math.min(24, Math.max(8, 4 * ((clip.ramp!.mid?.length ?? 0) + 1)));
+  const step = used / steps;
+  const split = Array.from({ length: steps }, (_, i) => `[r${id}_${i}]`).join("");
+  const parts = Array.from({ length: steps }, (_, i) => `[r${id}_${i}]${[`atrim=start=${n(i * step)}:end=${n((i + 1) * step)}`, "asetpts=PTS-STARTPTS", ...tempo(Math.round(speedAtSource(clip, (i + 0.5) * step) * 1000) / 1000)].join(",")}[s${id}_${i}]`);
+  const joined = Array.from({ length: steps }, (_, i) => `[s${id}_${i}]`).join("");
   // 分段取整后总长会差一点点，补上或截到和画面一样长。
-  return `asplit=${RAMP_STEPS}${split};${parts.join(";")};${joined}concat=n=${RAMP_STEPS}:v=0:a=1,apad,atrim=end=${n(clip.duration)}`;
+  return `asplit=${steps}${split};${parts.join(";")};${joined}concat=n=${steps}:v=0:a=1,apad,atrim=end=${n(clip.duration)}`;
 }
 
 /** 抠像：先把接近那个颜色的地方变透明，再把边缘沾上的那点颜色压掉（只有绿和蓝有现成的去溢色）。 */

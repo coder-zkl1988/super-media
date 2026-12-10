@@ -726,6 +726,10 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     return timelines.deliver(params.id!, { presets: Array.isArray(input.presets) ? input.presets.filter((p): p is string => typeof p === "string").slice(0, 12) : [], reframe: input.reframe === "fit" ? "fit" : "fill", platformLoudness: input.platformLoudness === true });
   });
   on("POST", "/api/timelines/:id/duplicate", ({ params }) => timelines.duplicate(params.id!));
+  on("POST", "/api/timelines/:id/clips/:clip/track", ({ params, body }) => {
+    const from = asObject(body).from;
+    return timelines.trackMask(params.id!, params.clip!, typeof from === "number" && Number.isFinite(from) ? from : 0);
+  });
   on("POST", "/api/timelines/:id/beats", ({ params, body }) => timelines.detectBeats(params.id!, text(asObject(body).clipId)));
   on("POST", "/api/timelines/:id/proxies", ({ params }) => ({ proxies: timelines.makeProxies(params.id!) }));
   on("DELETE", "/api/proxies", () => (timelines.removeProxies(), { ok: true }));

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { LOOKS, TimelineError, applyTimelineOps, cutOps, findFillers, findPauses, gradeFilters, readTranscription, subtitleLines, toSrt, trackFilters, wordsInClip, describeTimeline, describeTimelineOps, beatTimes, findBeats, toneCurve, adjustmentsAt, localAt, maskSizeAt, sourceAt, sourceUsed, speedAt, emptyTimeline, keyExpr, normalizeTimelineOps, renderPlan, renderSize, timelineDuration, valueAt, visibleAt, type Timeline } from "../src/index";
+import { RAMP_PRESETS, maskCenterAt, speedAtSource, LOOKS, TimelineError, applyTimelineOps, cutOps, findFillers, findPauses, gradeFilters, readTranscription, subtitleLines, toSrt, trackFilters, wordsInClip, describeTimeline, describeTimelineOps, beatTimes, findBeats, toneCurve, adjustmentsAt, localAt, maskSizeAt, sourceAt, sourceUsed, speedAt, emptyTimeline, keyExpr, normalizeTimelineOps, renderPlan, renderSize, timelineDuration, valueAt, visibleAt, type Timeline } from "../src/index";
 
 const NOW = "2026-01-01T00:00:00.000Z";
 let seq = 0;
@@ -94,7 +94,8 @@ test("导出命令：一层层叠画面，声音混在一起；做不了的转�
   assert.deepEqual(plan.args.slice(0, 6), ["-hide_banner", "-nostdin", "-f", "lavfi", "-i", "color=c=black:s=1280x720:r=24:d=10"]);
   assert.ok(plan.args.join(" ").includes("-ss 1.5 -t 3.5 -i /data/media/b.mp4"), "交叉溶解的片段提前半秒进来");
   assert.match(graph, /\[2:v\].*fade=t=in:st=0:d=0\.5:alpha=1,setpts=PTS-STARTPTS\+3\.5\/TB\[v2\]/);
-  assert.match(graph, /\[1:v\].*geq=.*a='alpha\(X,Y\)\*\(if\(lt\(T,0\),0,if\(lt\(T,1\),0\+\(1\)\*\(T-0\)\/1,1\)\)\)\*1'/);
+  assert.match(graph, /\[p1_2\]scale=iw\/8:ih\/8,format=gray,geq=lum='255\*\(if\(lt\(T,0\),0,if\(lt\(T,1\),0\+\(1\)\*\(T-0\)\/1,1\)\)\)\*1'/);
+  assert.match(graph, /\[p1_a\]\[p1_m\]blend=all_mode=multiply\[p1_k\];\[p1_0\]\[p1_k\]alphamerge,format=rgba/);
   assert.match(graph, /\[2:a\]atrim=start=0\.5,asetpts=PTS-STARTPTS,.*adelay=4000:all=1\[a2\]/);
   assert.match(graph, /\[4:a\]aresample=48000,aformat=channel_layouts=stereo,volume=0\.5,afade=t=out:st=8:d=1,adelay=1000:all=1\[a4\]/);
   assert.match(graph, /\[a1\]\[a2\]\[a3\]amix=inputs=3:normalize=0:duration=longest\[t0\];\[a4\]anull\[t1\];\[t0\]\[t1\]amix=inputs=2:normalize=0:duration=longest,apad,atrim=0:10\[aout\]/, "先在每条轨里混，再混到一起");
@@ -383,4 +384,61 @@ test("节拍：从采样里找出每分钟多少拍；落在时间线上的位�
   t = run(t, [{ type: "delete_clips", ids: ["m"] }]);
   assert.equal(t.beats, null, "片段删了，节拍跟着没了");
   assert.throws(() => run(t, [{ type: "set_beats", clipId: "nope", bpm: 100 }]), /没找到这个片段/);
+});
+
+test("多点变速曲线：中间加点，长度按每段算；时间换算来回对得上；导出命令按段接起来", () => {
+  let t = run(blank(), [video("a", { duration: 8 })]);
+  // 8 秒素材：前 40% 原速，到 50% 冲到 3 倍，到 60% 回原速，后面原速。
+  t = run(t, [{ type: "set_speed", id: "a", speed: 1, to: 1, mid: [{ at: 0.6, speed: 1 }, { at: 0.4, speed: 1 }, { at: 0.5, speed: 3 }] }]);
+  const a = t.clips[0]!;
+  assert.deepEqual(a.ramp!.mid, [{ at: 0.4, speed: 1 }, { at: 0.5, speed: 3 }, { at: 0.6, speed: 1 }], "按位置排好");
+  const middle = 2 * (0.8 / 2) * Math.log(3);
+  assert.ok(Math.abs(a.duration - (3.2 + middle + 3.2)) < 0.002, `长度 ${a.duration}`);
+  for (const local of [0, 1, 3.2, 3.5, 3.9, 5, 7]) assert.ok(Math.abs(localAt(a, sourceAt(a, local)) - local) < 1e-6, `第 ${local} 秒来回对不上`);
+  assert.ok(Math.abs(sourceAt(a, 3.2) - 3.2) < 1e-9 && Math.abs(sourceAt(a, a.duration) - 8) < 0.01);
+  assert.ok(Math.abs(speedAt(a, 3.2 + middle / 2) - 3) < 0.01, "中间那一刻最快");
+  assert.ok(Math.abs(speedAtSource(a, 4) - 3) < 1e-9 && Math.abs(speedAtSource(a, 3.6) - 2) < 1e-9);
+  assert.match(describeTimeline(t), /变速曲线 1→1→3→1→1 倍速/);
+
+  const graph = (x: Timeline) => {
+    const plan = renderPlan(x, (s) => s, "out.mp4", { width: 1280, height: 720, fps: 24 });
+    return plan.args[plan.args.indexOf("-filter_complex") + 1]!;
+  };
+  const g = graph(t);
+  assert.match(g, /setpts='if\(lt\(\(PTS-STARTPTS\)\*TB,3\.2\),\(PTS-STARTPTS\)\*TB\/1,if\(lt\(\(PTS-STARTPTS\)\*TB,4\),3\.2\+\(0\.8\/2\)\*log\(1\+2\*\(\(PTS-STARTPTS\)\*TB-3\.2\)\/0\.8\)/);
+  assert.match(g, /asplit=16\[r1_0\]/, "四段曲线的声音切 16 段");
+
+  // 中间的点和头尾都一样快：不算曲线。
+  t = run(t, [{ type: "set_speed", id: "a", speed: 2, mid: [{ at: 0.5, speed: 2 }] }]);
+  assert.deepEqual([t.clips[0]!.ramp, t.clips[0]!.duration], [undefined, 4]);
+  assert.throws(() => run(t, [{ type: "set_speed", id: "a", speed: 1, to: 2, mid: [{ at: 1.2, speed: 2 }] }]), /位置 at 要在 0 到 1 之间/);
+  assert.throws(() => run(t, [{ type: "set_speed", id: "a", speed: 1, mid: Array.from({ length: 7 }, (_, i) => ({ at: (i + 1) / 10, speed: 2 })) }]), /最多 6 个点/);
+  for (const preset of RAMP_PRESETS) {
+    const x = run(t, [{ type: "set_speed", id: "a", speed: preset.speed, to: preset.to, mid: preset.mid }]);
+    assert.ok(x.clips[0]!.ramp && Math.abs(sourceAt(x.clips[0]!, x.clips[0]!.duration) - 8) < 0.01, preset.id);
+  }
+});
+
+test("蒙版能挪：中心存下来，做了关键帧就跟着动，都写进导出命令", () => {
+  let t = run(blank(), [video("a", { duration: 4 })]);
+  t = run(t, [{ type: "update_clip", id: "a", mask: { shape: "ellipse", size: 0.4, feather: 0.1, x: 0.25, y: 0.5 } }]);
+  assert.deepEqual(t.clips[0]!.mask, { shape: "ellipse", size: 0.4, feather: 0.1, x: 0.25 }, "正中的 y 不存");
+  assert.deepEqual(maskCenterAt(t.clips[0]!, 1), { x: 0.25, y: 0.5 });
+  const graph = (x: Timeline) => {
+    const plan = renderPlan(x, (s) => s, "out.mp4", { width: 1280, height: 720, fps: 24 });
+    return plan.args[plan.args.indexOf("-filter_complex") + 1]!;
+  };
+  assert.match(graph(t), /hypot\(\(X-0\.25\*W\)\/\(0\.4\*W\/2\),\(Y-H\/2\)\/\(0\.4\*H\/2\)\)/);
+  t = run(t, [
+    { type: "set_key", id: "a", prop: "maskX", t: 0, v: 0.2 },
+    { type: "set_key", id: "a", prop: "maskX", t: 4, v: 0.8 },
+    { type: "set_key", id: "a", prop: "maskY", t: 2, v: 1.5 },
+  ]);
+  assert.deepEqual(maskCenterAt(t.clips[0]!, 2), { x: 0.5, y: 1 }, "超出范围的值收到 0 到 1");
+  const g = graph(t);
+  assert.ok(g.includes("hypot((X-(if(lt(T,0),0.2,if(lt(T,4),0.2+(0.6)*(T-0)/4,0.8)))*W)/(0.4*W/2),(Y-(1)*H)/"), g);
+  assert.doesNotMatch(g, /X-0\.25\*W/, "打了帧以后固定的中心不起作用");
+  // 剪掉开头一秒：关键帧跟着往前挪。
+  t = run(t, [{ type: "trim_clip", id: "a", edge: "start", to: 1 }]);
+  assert.deepEqual(t.clips[0]!.keys.maskX!.map((k) => k.t), [0, 3]);
 });

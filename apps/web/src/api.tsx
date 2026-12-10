@@ -63,6 +63,8 @@ export interface ExportRecord {
   preset?: string;
   filename?: string;
   progress: number;
+  /** 正式开始前在干什么（比如先更新嵌套片段）。 */
+  step?: string;
   width: number;
   height: number;
   fps: number;
