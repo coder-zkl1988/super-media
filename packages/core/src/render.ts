@@ -5,7 +5,7 @@
  * 声音全部混在一起。导出的结果和预览用的是同一份时间线数据，但预览是浏览器实时摆的，
  * 两边不保证逐像素一样，以导出为准。
  */
-import { isGraded, rampPoints, sourceUsed, speedAtSource, speedOf, timelineDuration, toneCurve, type Clip, type Grade, type Keyframe, type Timeline, type Track } from "./timeline";
+import { gradeTables, isGraded, rampPoints, sourceUsed, speedAtSource, speedOf, timelineDuration, toneCurve, type Clip, type Grade, type Keyframe, type Timeline, type Track } from "./timeline";
 
 export interface RenderOptions {
   /** 只量混好的声音有多响，不出文件。 */
@@ -284,9 +284,13 @@ export function gradeFilters(grade: Grade | undefined): string[] {
     const b = -grade.temperature * 0.25 + grade.tint * 0.1;
     out.push(`colorbalance=rs=${n(r * 0.5)}:gs=${n(g * 0.5)}:bs=${n(b * 0.5)}:rm=${n(r)}:gm=${n(g)}:bm=${n(b)}:rh=${n(r)}:gh=${n(g)}:bh=${n(b)}`);
   }
-  // 分区明暗：一条过五个点的曲线，三个颜色通道一起动。
+  // 只动了分区明暗：一条过五个点的曲线，三个颜色通道一起动。
+  // 动了色轮或者自己拖了曲线：红绿蓝各一条 17 个点的曲线（分区明暗也算在里面），和预览用的是同一组数。
   const tone = toneCurve(grade);
-  if (tone) out.push(`curves=all='${tone.map((y, i) => `${n(i / 4)}/${n(y)}`).join(" ")}'`);
+  const tables = gradeTables(grade);
+  const onlyTone = tone && !grade.wheels && !grade.curves;
+  if (onlyTone) out.push(`curves=all='${tone.map((y, i) => `${n(i / 4)}/${n(y)}`).join(" ")}'`);
+  else if (tables) out.push(`curves=${(["r", "g", "b"] as const).map((c) => `${c}='${tables[c].map((y, i) => `${n(i / 16)}/${n(y)}`).join(" ")}'`).join(":")}`);
   return out;
 }
 

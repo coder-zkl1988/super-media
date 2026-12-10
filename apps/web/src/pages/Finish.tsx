@@ -3,7 +3,15 @@ import { Link } from "react-router";
 import {
   GRADE_KEYS,
   TONE_KEYS,
-  toneCurve,
+  CURVE_CHANNELS,
+  CURVE_LABEL,
+  WHEEL_KEYS,
+  WHEEL_LABEL,
+  curveAt,
+  gradeTables,
+  type CurveChannel,
+  type CurvePoint,
+  type WheelShift,
   type Bus,
   GRADE_LABEL,
   LOOKS,
@@ -437,8 +445,145 @@ function ColorPanel({ timeline, play }: { timeline: Timeline; state: AppState; p
         ))}
         <span className="meta">上面五项动整个画面；暗部、中间调、亮部只提亮或压暗那一段亮度。双击一个滑块归零。</span>
       </div>
+
+      <div className="stack">
+        <span className="name">色轮</span>
+        <div className="row" style={{ gap: 16, alignItems: "flex-start" }}>
+          {WHEEL_KEYS.map((k) => (
+            <Wheel key={k} label={WHEEL_LABEL[k]} value={draft.wheels?.[k]} disabled={disabled || !!locked} onChange={(w) => setDraft({ ...draft, wheels: { ...draft.wheels, [k]: w } })} onCommit={(w) => void save({ ...draft, wheels: { ...draft.wheels, [k]: w } })} />
+          ))}
+        </div>
+        <span className="meta">在圈里点一下或者拖：往哪个颜色拖，那一段亮度就往哪个颜色偏，离圆心越远偏得越多。暗部轮多动暗的地方，亮部轮多动亮的地方，中间调轮两头不动。双击圈归零。</span>
+      </div>
+
+      <CurveEditor curves={draft.curves} disabled={disabled || !!locked} onChange={(curves) => setDraft({ ...draft, curves })} onCommit={(curves) => void save({ ...draft, curves })} />
       <ErrorNote error={action.error} />
       <div className="notice">预览和下面的示波器是近似的：浏览器里用颜色矩阵模拟，导出时用 ffmpeg 的滤镜算，方向和大致的量一样，细节以导出的文件为准。</div>
+    </div>
+  );
+}
+
+/** 一个色轮：点的方向是往哪个颜色偏，离圆心多远是偏多少。 */
+function Wheel({ label, value, disabled, onChange, onCommit }: { label: string; value?: WheelShift; disabled: boolean; onChange: (w: WheelShift) => void; onCommit: (w: WheelShift) => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const size = 96;
+  const at = (e: { clientX: number; clientY: number }): WheelShift => {
+    const r = ref.current!.getBoundingClientRect();
+    const dx = (e.clientX - r.left - r.width / 2) / (r.width / 2);
+    const dy = -(e.clientY - r.top - r.height / 2) / (r.height / 2);
+    const amount = Math.min(1, Math.hypot(dx, dy));
+    return { hue: Math.round((((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 360) * 10) / 10, amount: amount < 0.04 ? 0 : Math.round(amount * 1000) / 1000 };
+  };
+  const w = value ?? { hue: 0, amount: 0 };
+  const rad = (w.hue * Math.PI) / 180;
+  // 背景的色环：CSS 的锥形渐变从正上方顺时针走，色轮上的方向是从正右方逆时针量的。
+  const stops = Array.from({ length: 13 }, (_, i) => `hsl(${(90 - i * 30 + 720) % 360} 75% 58%) ${i * 30}deg`).join(",");
+  return (
+    <div className="stack" style={{ gap: 4, alignItems: "center", opacity: disabled ? 0.5 : 1 }}>
+      <div
+        ref={ref}
+        role="slider"
+        aria-label={`${label}色轮`}
+        aria-valuetext={w.amount ? `往色相 ${Math.round(w.hue)} 度偏 ${Math.round(w.amount * 100)}%` : "没偏"}
+        tabIndex={disabled ? -1 : 0}
+        style={{ width: size, height: size, borderRadius: "50%", position: "relative", cursor: disabled ? "default" : "crosshair", background: `radial-gradient(circle, rgba(255,255,255,0.92) 0%, rgba(255,255,255,0) 70%), conic-gradient(${stops})`, touchAction: "none" }}
+        onPointerDown={(e) => {
+          if (disabled) return;
+          e.currentTarget.setPointerCapture(e.pointerId);
+          onChange(at(e));
+        }}
+        onPointerMove={(e) => !disabled && e.buttons === 1 && onChange(at(e))}
+        onPointerUp={(e) => !disabled && onCommit(at(e))}
+        onDoubleClick={() => !disabled && onCommit({ hue: 0, amount: 0 })}
+      >
+        <span style={{ position: "absolute", left: `${50 + Math.cos(rad) * w.amount * 50}%`, top: `${50 - Math.sin(rad) * w.amount * 50}%`, width: 10, height: 10, marginLeft: -5, marginTop: -5, borderRadius: "50%", border: "2px solid #171717", background: "#fff" }} />
+      </div>
+      <span className="meta">
+        {label}
+        {w.amount ? ` · ${Math.round(w.amount * 100)}%` : ""}
+      </span>
+    </div>
+  );
+}
+
+/** 曲线：点一下空白处加点，拖点改，双击点删掉（两头的点删不掉，只能拖）。一条管亮度，另外三条分别管红绿蓝。 */
+function CurveEditor({ curves, disabled, onChange, onCommit }: { curves?: Partial<Record<CurveChannel, CurvePoint[]>>; disabled: boolean; onChange: (c: Partial<Record<CurveChannel, CurvePoint[]>>) => void; onCommit: (c: Partial<Record<CurveChannel, CurvePoint[]>>) => void }) {
+  const [channel, setChannel] = useState<CurveChannel>("all");
+  const [dragging, setDragging] = useState<number | null>(null);
+  const svg = useRef<SVGSVGElement>(null);
+  const points = curves?.[channel] ?? [{ x: 0, y: 0 }, { x: 1, y: 1 }];
+  const S = 200;
+  const color = { all: "#171717", r: "#e5484d", g: "#30a46c", b: "#3e63dd" }[channel];
+  const pos = (e: { clientX: number; clientY: number }): CurvePoint => {
+    const r = svg.current!.getBoundingClientRect();
+    const clamp = (v: number) => Math.round(Math.min(1, Math.max(0, v)) * 1000) / 1000;
+    return { x: clamp((e.clientX - r.left) / r.width), y: clamp(1 - (e.clientY - r.top) / r.height) };
+  };
+  const put = (next: CurvePoint[]) => ({ ...curves, [channel]: next });
+  const line = Array.from({ length: 65 }, (_, i) => `${(i / 64) * S},${(1 - curveAt(points, i / 64)) * S}`).join(" ");
+  return (
+    <div className="stack">
+      <div className="row between">
+        <span className="name">曲线</span>
+        <Seg label="哪条曲线" value={channel} onChange={setChannel} small options={CURVE_CHANNELS.map((c) => ({ value: c, label: CURVE_LABEL[c] }))} />
+      </div>
+      <svg
+        ref={svg}
+        viewBox={`0 0 ${S} ${S}`}
+        style={{ width: "100%", maxWidth: 260, aspectRatio: "1", background: "var(--surface)", borderRadius: 8, touchAction: "none", opacity: disabled ? 0.5 : 1 }}
+        role="img"
+        aria-label={`${CURVE_LABEL[channel]}曲线，${points.length} 个点`}
+        onPointerDown={(e) => {
+          if (disabled) return;
+          const p = pos(e);
+          // 点在已有的点附近就拖它，不然加一个点。
+          const near = points.findIndex((q) => Math.hypot(q.x - p.x, q.y - p.y) < 0.05);
+          e.currentTarget.setPointerCapture(e.pointerId);
+          if (near >= 0) return setDragging(near);
+          if (points.length >= 12) return;
+          const next = [...points, p].sort((a, b) => a.x - b.x);
+          setDragging(next.indexOf(p));
+          onChange(put(next));
+        }}
+        onPointerMove={(e) => {
+          if (dragging === null) return;
+          const p = pos(e);
+          // 中间的点不能拖过两边的点；两头的点只能上下拖。
+          const lo = dragging === 0 ? 0 : points[dragging - 1]!.x + 0.02;
+          const hi = dragging === points.length - 1 ? 1 : points[dragging + 1]!.x - 0.02;
+          const x = dragging === 0 ? 0 : dragging === points.length - 1 ? 1 : Math.min(hi, Math.max(lo, p.x));
+          onChange(put(points.map((q, i) => (i === dragging ? { x, y: p.y } : q))));
+        }}
+        onPointerUp={() => {
+          if (dragging === null) return;
+          setDragging(null);
+          onCommit(put(points));
+        }}
+        onDoubleClick={(e) => {
+          if (disabled) return;
+          const p = pos(e);
+          const near = points.findIndex((q, i) => i > 0 && i < points.length - 1 && Math.hypot(q.x - p.x, q.y - p.y) < 0.05);
+          if (near >= 0) onCommit(put(points.filter((_, i) => i !== near)));
+        }}
+      >
+        {[0.25, 0.5, 0.75].map((g) => (
+          <g key={g} stroke="var(--divider)" strokeWidth="1">
+            <line x1={g * S} x2={g * S} y1="0" y2={S} />
+            <line y1={g * S} y2={g * S} x1="0" x2={S} />
+          </g>
+        ))}
+        <line x1="0" y1={S} x2={S} y2="0" stroke="var(--divider)" strokeDasharray="4 4" />
+        <polyline points={line} fill="none" stroke={color} strokeWidth="2" />
+        {points.map((q, i) => (
+          <circle key={i} cx={q.x * S} cy={(1 - q.y) * S} r={i === dragging ? 6 : 5} fill="#fff" stroke={color} strokeWidth="2" />
+        ))}
+      </svg>
+      <div className="row">
+        <button type="button" className="btn quiet sm" disabled={disabled || points.length <= 2 && points.every((q) => q.x === q.y)} onClick={() => onCommit(put([{ x: 0, y: 0 }, { x: 1, y: 1 }]))}>
+          还原{CURVE_LABEL[channel]}曲线
+        </button>
+      </div>
+      <span className="meta">点一下空白处加点，拖点改，双击一个点删掉。往上拖是提亮，往下拖是压暗；红绿蓝三条分别管一个颜色。曲线在色轮和分区明暗之后算。</span>
     </div>
   );
 }
@@ -476,10 +621,10 @@ function Scopes({ timeline, time }: { timeline: Timeline; time: number }) {
         layer.height = H;
         const lctx = layer.getContext("2d", { willReadFrequently: true })!;
         lctx.drawImage(el, (W - w * scale) / 2, (H - h * scale) / 2, w * scale, h * scale);
-        if (isGraded(clip.color)) applyMatrix(lctx, W, H, gradeMatrix(clip.color), toneCurve(clip.color));
+        if (isGraded(clip.color)) applyMatrix(lctx, W, H, gradeMatrix(clip.color), gradeTables(clip.color));
         ctx.drawImage(layer, 0, 0);
       }
-      if (isGraded(timeline.grade)) applyMatrix(ctx, W, H, gradeMatrix(timeline.grade), toneCurve(timeline.grade));
+      if (isGraded(timeline.grade)) applyMatrix(ctx, W, H, gradeMatrix(timeline.grade), gradeTables(timeline.grade));
       let data: Uint8ClampedArray;
       try {
         data = ctx.getImageData(0, 0, W, H).data;
@@ -533,14 +678,15 @@ function drawParade(canvas: HTMLCanvasElement | null, data: Uint8ClampedArray, w
   }
 }
 
-/** 五个点的查找表，点之间直线过渡。 */
+/** 查找表，点之间直线过渡。 */
 function lookup(table: number[], v: number): number {
-  const p = Math.min(0.9999, Math.max(0, v)) * 4;
+  const p = Math.min(0.99999, Math.max(0, v)) * (table.length - 1);
   const i = Math.floor(p);
   return table[i]! + (table[i + 1]! - table[i]!) * (p - i);
 }
 
-function applyMatrix(ctx: CanvasRenderingContext2D, w: number, h: number, m: number[], tone: number[] | null = null) {
+function applyMatrix(ctx: CanvasRenderingContext2D, w: number, h: number, m: number[], tables: { r: number[]; g: number[]; b: number[] } | null = null) {
+  const tone = tables ? [tables.r, tables.g, tables.b] : null;
   const image = ctx.getImageData(0, 0, w, h);
   const d = image.data;
   for (let i = 0; i < d.length; i += 4) {
@@ -549,7 +695,7 @@ function applyMatrix(ctx: CanvasRenderingContext2D, w: number, h: number, m: num
     const g = d[i + 1]! / 255;
     const b = d[i + 2]! / 255;
     const out = [m[0]! * r + m[1]! * g + m[2]! * b + m[4]!, m[5]! * r + m[6]! * g + m[7]! * b + m[9]!, m[10]! * r + m[11]! * g + m[12]! * b + m[14]!];
-    for (let ch = 0; ch < 3; ch += 1) d[i + ch] = (tone ? lookup(tone, out[ch]!) : out[ch]!) * 255;
+    for (let ch = 0; ch < 3; ch += 1) d[i + ch] = (tone ? lookup(tone[ch]!, out[ch]!) : out[ch]!) * 255;
   }
   ctx.putImageData(image, 0, 0);
 }
