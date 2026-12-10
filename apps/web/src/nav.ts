@@ -1,3 +1,4 @@
+import type { StickerName } from "./stickers";
 /**
  * 整个产品的导航，和设计稿一一对应。
  * phase 是这个界面计划在第几阶段做（见 docs/roadmap.md）；
@@ -13,12 +14,15 @@ export interface Screen {
 
 export interface Area {
   label: string;
+  /** 导航上这个工作区的贴纸。 */
+  sticker: StickerName;
   screens: Screen[];
 }
 
 export const AREAS: Area[] = [
   {
     label: "生成",
+    sticker: "spark",
     screens: [
       { path: "/", label: "快速生成" },
       { path: "/lab", label: "创作对话" },
@@ -26,6 +30,7 @@ export const AREAS: Area[] = [
   },
   {
     label: "导演",
+    sticker: "clapper",
     screens: [
       { path: "/director", label: "制作看板" },
       { path: "/director/reference", label: "拆参考片" },
@@ -35,6 +40,7 @@ export const AREAS: Area[] = [
   },
   {
     label: "画布",
+    sticker: "nodes",
     screens: [
       { path: "/canvas", label: "节点画布" },
       { path: "/canvas/image-tools", label: "图片工具" },
@@ -43,6 +49,7 @@ export const AREAS: Area[] = [
   },
   {
     label: "分镜",
+    sticker: "frames",
     screens: [
       { path: "/story/scenes", label: "剧本划场" },
       { path: "/story", label: "镜头表" },
@@ -53,6 +60,7 @@ export const AREAS: Area[] = [
   },
   {
     label: "剪辑",
+    sticker: "scissors",
     screens: [
       { path: "/edit", label: "时间线" },
       { path: "/edit/transcript", label: "文字剪辑" },
@@ -65,6 +73,7 @@ export const AREAS: Area[] = [
   },
   {
     label: "资产",
+    sticker: "box",
     screens: [
       { path: "/assets", label: "资产库" },
       { path: "/assets/projects", label: "项目" },

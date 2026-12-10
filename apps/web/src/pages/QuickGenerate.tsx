@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { ASSET_KIND_LABEL, estimateCost, gate, selectModel, type AssetKind, type ModelRecord, type Task } from "@super-media/core";
 import { call, useAction, useApp, type AppState } from "../api";
-import { ErrorNote, Media, Money, Num, Seg, StatusTag, Switch, taskAmount } from "../ui";
+import { Empty, ErrorNote, Media, Money, Num, Seg, StatusTag, Switch, taskAmount } from "../ui";
 
 const RATIOS = ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"];
 const STYLES = ["", "胶片写实", "干净商业", "电影感", "手绘插画", "水墨"];
@@ -188,7 +188,7 @@ function Recent({ tasks }: { tasks: Task[] }) {
       </div>
       {shown.length === 0 ? (
         <div className="card">
-          <p className="muted">还没有生成过。写一句话试试，结果会出现在这里。</p>
+          <Empty sticker="spark">还没有生成过。写一句话试试，结果会出现在这里。</Empty>
         </div>
       ) : (
         <div className="grid results">

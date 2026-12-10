@@ -220,7 +220,7 @@ function Workbench({ src, tool, state, projectId, canvasId, nodeId, editor, onLo
     const box = canvas.getBoundingClientRect();
     const ctx = canvas.getContext("2d")!;
     const scale = canvas.width / box.width;
-    ctx.fillStyle = "#d6ff3f";
+    ctx.fillStyle = "#ff6b4a";
     ctx.beginPath();
     ctx.arc((e.clientX - box.left) * scale, (e.clientY - box.top) * scale, (brush / 2) * scale, 0, Math.PI * 2);
     ctx.fill();

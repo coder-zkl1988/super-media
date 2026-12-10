@@ -109,7 +109,7 @@ test("审片意见、复制时间线、品牌套件、翻译字幕、生成内�
     assert.deepEqual([copy.title, copy.clips.length, copy.comments, copy.versions, copy.id !== t.timeline.id], ["露营 副本", 1, [], [], true]);
 
     const brand = await t.api("PUT", `/api/projects/${t.projectId}/brand`, { primary: "#123456", accent: "not-a-color", font: "round" });
-    assert.deepEqual(brand.data.brand, { primary: "#123456", accent: "#d6ff3f", onPrimary: "#ffffff", text: "#ffffff", font: "round" });
+    assert.deepEqual(brand.data.brand, { primary: "#123456", accent: "#ffc53d", onPrimary: "#ffffff", text: "#ffffff", font: "round" });
 
     // 翻译
     assert.match((await t.api("POST", `${path}/translate`, { trackId: "v1", language: "英文" })).data.error, /这条轨上没有文字/);

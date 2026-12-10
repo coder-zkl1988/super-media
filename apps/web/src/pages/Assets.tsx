@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { ASSET_KIND_LABEL, type Asset, type AssetKind } from "@super-media/core";
 import { call, useAction, useApp } from "../api";
-import { ErrorNote, Icon, Num, Switch } from "../ui";
+import { Empty, ErrorNote, Icon, Num, Switch } from "../ui";
 
 const KINDS = Object.keys(ASSET_KIND_LABEL) as AssetKind[];
 type Filter = "all" | AssetKind | "trash";
@@ -62,9 +62,9 @@ export function Assets() {
         {creating && <Create projectId={project.id} onDone={() => setCreating(false)} />}
         {shown.length === 0 ? (
           <div className="card">
-            <p className="muted">
+            <Empty sticker={filter === "trash" ? "trash" : live.length === 0 ? "box" : "search"}>
               {filter === "trash" ? "回收站是空的。" : live.length === 0 ? "还没有资产。生成一张图后点“存成资产”，或者新建一个只有文字设定的角色、风格。" : "没有符合的资产。"}
-            </p>
+            </Empty>
           </div>
         ) : (
           <div className="assets-grid">

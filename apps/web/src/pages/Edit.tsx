@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointer
 import { Link } from "react-router";
 import { KEY_LABEL, KEY_PROPS, TRANSITION_LABEL, isGraded, speedOf, timelineDuration, valueAt, visibleAt, type ChatSession, type Grade, type Clip, type KeyProp, type Timeline, type Track } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState, type ExportRecord } from "../api";
-import { ErrorNote, Icon, Num, Seg } from "../ui";
+import { ErrorNote, Icon, Num, Seg, Sticker } from "../ui";
 import { Thread } from "./Lab";
 
 const TIMELINE_KEY = "super-media.timeline";
@@ -530,15 +530,15 @@ function TrackHead({ track, empty, ops }: { track: Track; empty: boolean; ops: O
   return (
     <div className="tl-head">
       <input aria-label="轨道名字" value={name} onChange={(e) => setName(e.target.value)} onBlur={() => name.trim() && name !== track.name && patch({ name })} />
-      <button type="button" className={`mini${track.locked ? " on" : ""}`} aria-pressed={track.locked} title="锁住后这条轨上的片段不能改，助手也改不了" onClick={() => patch({ locked: !track.locked })}>
-        锁
+      <button type="button" className={`mini${track.locked ? " on" : ""}`} aria-pressed={track.locked} title="锁住后这条轨上的片段不能改，助手也改不了" aria-label={`锁住轨道 ${track.name}`} onClick={() => patch({ locked: !track.locked })}>
+        <Sticker name="lock" size={22} off={!track.locked} />
       </button>
-      <button type="button" className={`mini${track.off ? " on" : ""}`} aria-pressed={track.off} title={track.kind === "video" ? "隐藏：预览和导出都不算它" : "静音：预览和导出都不算它"} onClick={() => patch({ off: !track.off })}>
-        {track.kind === "video" ? "隐" : "静"}
+      <button type="button" className={`mini${track.off ? " on" : ""}`} aria-pressed={track.off} title={track.kind === "video" ? "隐藏：预览和导出都不算它" : "静音：预览和导出都不算它"} aria-label={`${track.kind === "video" ? "隐藏" : "静音"}轨道 ${track.name}`} onClick={() => patch({ off: !track.off })}>
+        <Sticker name={track.kind === "video" ? "eye" : track.off ? "mute" : "sound"} size={22} off={track.kind === "video" && !!track.off} />
       </button>
       {empty && (
         <button type="button" className="mini" title="删掉这条空轨" aria-label={`删掉轨道 ${track.name}`} onClick={() => void ops([{ type: "remove_track", id: track.id }])}>
-          ×
+          <Sticker name="trash" size={22} />
         </button>
       )}
     </div>
