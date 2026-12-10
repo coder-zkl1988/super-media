@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   DEFAULT_BRAND,
+  gainToTarget,
+  type Clip,
   DENOISE_FILTER,
   SEPARATE_FILTERS,
   pitchFilter,
@@ -581,6 +583,34 @@ export class TimelineManager {
     });
   }
 
+  /**
+   * 把选中的片段各自拉平到目标响度：量每个片段用到的那一段素材（变速前的）有多响，算出音量要乘多少，
+   * 改成片段的音量。轨道音量、效果链、总输出的响度处理都还在后面，所以这里只是让几段话彼此一样响。
+   * 太安静（量不出来，比如没声音）的跳过。整批算一步，撤销一下全回来。
+   */
+  async normalizeClips(timelineId: string, clipIds: string[], target: number): Promise<{ timeline: Timeline; results: Array<{ clipId: string; name: string; measured: number | null; volume?: number }> }> {
+    const timeline = this.find(timelineId);
+    if (!this.ffmpeg.available) throw new RequestError("这台电脑上没有找到 ffmpeg，量不了响度。");
+    if (!Number.isFinite(target) || target < -30 || target > -8) throw new RequestError("目标响度在 −30 到 −8 LUFS 之间。");
+    const clips = clipIds.map((id) => timeline.clips.find((c) => c.id === id)).filter((c): c is Clip => !!c && (c.kind === "audio" || (c.kind === "video" && !!c.hasAudio)) && !!c.sourceDuration);
+    if (!clips.length) throw new RequestError("先选几个有声音的片段。");
+    if (clips.length > 50) throw new RequestError("一次最多 50 个片段。");
+    const results: Array<{ clipId: string; name: string; measured: number | null; volume?: number }> = [];
+    const ops: unknown[] = [];
+    for (const clip of clips) {
+      const out = await this.run(["-hide_banner", "-nostats", "-ss", String(clip.offset), "-t", String(sourceUsed(clip)), "-i", this.tasks.mediaFile(clip.src), "-vn", "-af", "ebur128=peak=true", "-f", "null", "-"]);
+      const measured = readLoudness(out)?.loudness ?? null;
+      if (measured === null || !Number.isFinite(measured) || measured < -70) {
+        results.push({ clipId: clip.id, name: clip.name, measured: null });
+        continue;
+      }
+      const volume = gainToTarget(measured, target);
+      results.push({ clipId: clip.id, name: clip.name, measured: Math.round(measured * 10) / 10, volume });
+      ops.push({ type: "update_clip", id: clip.id, volume });
+    }
+    return { timeline: ops.length ? this.apply(timelineId, ops) : timeline, results };
+  }
+
   /** 用 ffmpeg 的 ebur128 量一个文件的整体响度和峰值。 */
   measureLoudness(file: string): Promise<{ loudness: number; peak: number } | null> {
     return this.run(["-hide_banner", "-nostats", "-i", file, "-af", "ebur128=peak=true", "-f", "null", "-"]).then(readLoudness);
@@ -824,8 +854,10 @@ export class TimelineManager {
     const timeline = this.find(timelineId);
     const clip = timeline.clips.find((c) => c.id === clipId);
     if (!clip) throw new RequestError("找不到这个片段。");
-    if (clip.kind !== "video" || !clip.sourceDuration) throw new RequestError("只有视频片段能跟踪。图片不会动，直接挪蒙版就行。");
     if (clip.mask.shape === "none") throw new RequestError("先给这个片段加一个蒙版，把它放到要跟的东西上，再跟踪。");
+    // 调整层自己没有画面：跟的是它下面、在开始跟踪那一刻露着的那段视频。
+    if (clip.kind === "adjust") return this.trackUnder(timelineId, clip, from);
+    if (clip.kind !== "video" || !clip.sourceDuration) throw new RequestError("只有视频片段能跟踪。图片不会动，直接挪蒙版就行。");
     if (!this.ffmpeg.available) throw new RequestError("这台电脑上没有找到 ffmpeg，没法逐帧看画面。装好 ffmpeg 后重启本程序。");
     const start = Math.max(0, Math.min(clip.duration - 0.1, from));
     const info = await this.probe(clip.src);
@@ -854,6 +886,51 @@ export class TimelineManager {
       const next = this.apply(timelineId, ops);
       const seconds = round((thin.at(-1)?.t ?? start) - start);
       return { timeline: next, seconds, ...(result.lostAt !== undefined ? { lostAt: round(localAt(clip, u0 + result.lostAt / fps)) } : {}) };
+    } finally {
+      rmSync(raw, { force: true });
+    }
+  }
+
+  /** 调整层的蒙版跟踪：在下面那段视频里逐帧找蒙版框住的那块去了哪，位置记到调整层的蒙版关键帧上。 */
+  private async trackUnder(timelineId: string, clip: Clip, from: number): Promise<{ timeline: Timeline; seconds: number; lostAt?: number; flat?: boolean }> {
+    const timeline = this.find(timelineId);
+    if (!this.ffmpeg.available) throw new RequestError("这台电脑上没有找到 ffmpeg，没法逐帧看画面。装好 ffmpeg 后重启本程序。");
+    const start = Math.max(0, Math.min(clip.duration - 0.1, from));
+    const at = clip.start + start;
+    const order = timeline.tracks.filter((t) => t.kind === "video" && !t.off).map((t) => t.id);
+    const level = order.indexOf(clip.trackId);
+    const under = timeline.clips
+      .filter((c) => c.kind === "video" && c.sourceDuration && order.indexOf(c.trackId) > level && at >= c.start && at < c.start + c.duration)
+      .sort((a, b) => order.indexOf(a.trackId) - order.indexOf(b.trackId))[0];
+    if (!under) throw new RequestError("调整层下面这一刻没有视频，没东西可跟。图片不会动，直接挪蒙版就行。");
+    const info = await this.probe(under.src);
+    if (!info.width || !info.height) throw new RequestError("读不出下面那段视频的画面大小。");
+    const fps = 12;
+    const w = 160;
+    const h = Math.max(16, Math.round((w * info.height) / info.width / 2) * 2);
+    const u0 = sourceAt(under, at - under.start);
+    // 跟到调整层结束或者下面那段视频结束，哪个先到算哪个。
+    const until = Math.min(clip.start + clip.duration, under.start + under.duration);
+    const span = Math.max(0.1, sourceAt(under, until - under.start) - u0);
+    const raw = join(tmpdir(), `sm-track-${id()}.raw`);
+    try {
+      await this.run(["-hide_banner", "-loglevel", "error", "-y", "-ss", String(under.offset + u0), "-t", String(span), "-i", this.tasks.mediaFile(under.src), "-an", "-vf", `fps=${fps},scale=${w}:${h},format=gray`, "-f", "rawvideo", raw]);
+      if (!existsSync(raw)) throw new RequestError("读不出下面那段视频的画面。");
+      const bytes = readFileSync(raw);
+      const frames: Uint8Array[] = [];
+      for (let p = 0; p + w * h <= bytes.length && frames.length < fps * 120; p += w * h) frames.push(new Uint8Array(bytes.buffer, bytes.byteOffset + p, w * h));
+      const result = trackPoint(frames, w, h, maskCenterAt(clip, start), maskSizeAt(clip, start));
+      if (result.flat) return { timeline, seconds: 0, flat: true };
+      const round = (v: number) => Math.round(v * 1000) / 1000;
+      // 下面那段素材的第 u0 + k/fps 秒，换成时间线上的时间，再换成调整层里的第几秒。
+      const local = (k: number) => round(Math.min(clip.duration, under.start + localAt(under, u0 + k / fps) - clip.start));
+      const keys = result.points.map((p, k) => ({ t: local(k), x: round(p.x), y: round(p.y) }));
+      const thin = simplifyPath(keys).slice(0, 300);
+      const gone = (["maskX", "maskY"] as const).flatMap((prop) => (clip.keys[prop] ?? []).filter((k) => k.t >= start - 1e-6).map((k) => ({ type: "set_key", id: clip.id, prop, t: k.t, v: null })));
+      const ops = [...gone, ...thin.flatMap((k) => [{ type: "set_key", id: clip.id, prop: "maskX", t: k.t, v: k.x }, { type: "set_key", id: clip.id, prop: "maskY", t: k.t, v: k.y }])];
+      const next = this.apply(timelineId, ops);
+      const seconds = round((thin.at(-1)?.t ?? start) - start);
+      return { timeline: next, seconds, ...(result.lostAt !== undefined ? { lostAt: local(result.lostAt) } : {}) };
     } finally {
       rmSync(raw, { force: true });
     }

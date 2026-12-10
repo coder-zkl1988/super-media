@@ -5,7 +5,7 @@
  * 声音全部混在一起。导出的结果和预览用的是同一份时间线数据，但预览是浏览器实时摆的，
  * 两边不保证逐像素一样，以导出为准。
  */
-import { gradeTables, isGraded, rampPoints, sourceUsed, speedAtSource, speedOf, timelineDuration, toneCurve, type Clip, type Grade, type Keyframe, type Timeline, type Track } from "./timeline";
+import { fxOrder, gradeTables, isGraded, rampPoints, sourceUsed, speedAtSource, speedOf, timelineDuration, toneCurve, type Clip, type Grade, type Keyframe, type Timeline, type Track } from "./timeline";
 
 export interface RenderOptions {
   /** 只量混好的声音有多响，不出文件。 */
@@ -95,10 +95,37 @@ export function renderPlan(timeline: Timeline, resolve: (src: string) => string,
     if (clip.kind === "adjust") {
       // 调整层：到这里为止叠好的画面（它下面的所有轨），在它占的这段时间里过一遍调色。
       const grade = gradeFilters(clip.color);
-      if (grade.length) {
+      if (grade.length && !gradeNeedsSplit(clip)) {
         const label = `j${(adjustCount += 1)}`;
         pictures.push(`[${base}]${grade.map((f) => `${f}:enable='between(t,${n(clip.start)},${n(clip.start + clip.duration)})'`).join(",")}[${label}]`);
         base = label;
+      } else if (grade.length) {
+        // 只调一部分：下面的画面复制一份调好色，按颜色选的话只留和那个颜色接近的地方（别的地方用原样的盖回去），
+        // 有蒙版的话再按蒙版留一块，最后在调整层占的这段时间里盖回原来的画面上。
+        const j = (adjustCount += 1);
+        const k = (label: string) => `[j${j}_${label}]`;
+        const q = clip.color!.qualify;
+        pictures.push(`[${base}]split=${q ? 3 : 2}${k("o1")}${k("o2")}${q ? k("o3") : ""}`);
+        pictures.push(`${k("o1")}${grade.join(",")},format=rgba${k("g")}`);
+        let graded = k("g");
+        if (q) {
+          pictures.push(`${k("o3")}format=rgba,colorkey=0x${q.color.slice(1)}:${n(Math.max(0.01, q.range * 0.6))}:${n(0.1 + q.range * 0.2)}${k("key")}`, `${graded}${k("key")}overlay=format=auto${k("q")}`);
+          graded = k("q");
+        }
+        if (clip.mask.shape !== "none") {
+          // 蒙版和片段的蒙版一样，在缩小 8 倍的画面上逐像素算；T 是这一路的时间（就是时间线上的时间），减掉开头就是调整层里的第几秒。
+          const T = `(T-${n(clip.start)})`;
+          const size = clip.keys.mask?.length ? `(${keyExpr(clip.keys.mask, clip.mask.size, T)})` : n(clip.mask.size);
+          const cx = clip.keys.maskX?.length ? `(${keyExpr(clip.keys.maskX, clip.mask.x ?? 0.5, T)})*W` : `${n(clip.mask.x ?? 0.5)}*W`;
+          const cy = clip.keys.maskY?.length ? `(${keyExpr(clip.keys.maskY, clip.mask.y ?? 0.5, T)})*H` : `${n(clip.mask.y ?? 0.5)}*H`;
+          const f = Math.max(0.002, clip.mask.feather);
+          const mask = clip.mask.shape === "ellipse" ? `clip((1-hypot((X-${cx})/(${size}*W/2),(Y-${cy})/(${size}*H/2)))/${n(f)},0,1)` : `clip(min(${size}*W/2-abs(X-${cx}),${size}*H/2-abs(Y-${cy}))/(${n(f)}*min(W,H)),0,1)`;
+          // 缩小后再放大回到整幅的尺寸（不一定能被 8 整除，所以写死成 W×H）。
+          pictures.push(`${graded}split=2${k("m1")}${k("m2")}`, `${k("m2")}scale=${Math.max(2, Math.round(W / 8))}:${Math.max(2, Math.round(H / 8))},format=gray,geq=lum='255*${mask}',scale=${W}:${H},format=gray${k("mm")}`, `${k("m1")}${k("mm")}alphamerge${k("ma")}`);
+          graded = k("ma");
+        }
+        pictures.push(`${k("o2")}${graded}overlay=eof_action=pass:enable='between(t,${n(clip.start)},${n(clip.start + clip.duration)})'[j${j}]`);
+        base = `j${j}`;
       }
       continue;
     }
@@ -310,19 +337,37 @@ export function gradeFilters(grade: Grade | undefined): string[] {
   const onlyTone = tone && !grade.wheels && !grade.curves;
   if (onlyTone) out.push(`curves=all='${tone.map((y, i) => `${n(i / 4)}/${n(y)}`).join(" ")}'`);
   else if (tables) out.push(`curves=${(["r", "g", "b"] as const).map((c) => `${c}='${tables[c].map((y, i) => `${n(i / 16)}/${n(y)}`).join(" ")}'`).join(":")}`);
+  // 颗粒：每帧都变的噪点；暗角：四周压暗（ffmpeg 的 vignette 角度越大越暗，0.25 到 1.05 弧度）。
+  if (grade.grain) out.push(`noise=alls=${Math.round(grade.grain * 28)}:allf=t+u`);
+  if (grade.vignette) out.push(`vignette=angle=${n(0.25 + grade.vignette * 0.8)}`);
   return out;
 }
 
+/** 这个调色能不能直接接在一路画面后面按时间开关（enable）。暗角不支持 enable，按颜色选、带蒙版的要拆开做。 */
+export function gradeNeedsSplit(clip: Pick<Clip, "color" | "mask">): boolean {
+  return !!clip.color?.vignette || !!clip.color?.qualify || clip.mask.shape !== "none";
+}
+
 /** 一条轨（或一个编组）的效果链：切低频 → 降噪 → 压缩 → 均衡 → 音量 → 限幅。 */
+/** 混响：用几次回声叠出来的近似（aecho），不是真的卷积混响。 */
+const REVERBS = ["", "aecho=0.8:0.9:40|60:0.25|0.15", "aecho=0.8:0.88:60|120|180:0.35|0.25|0.15", "aecho=0.8:0.85:100|200|350|500:0.4|0.32|0.25|0.18"];
+
 export function trackFilters(track: Pick<Track, "fx" | "volume">): string[] {
   const out: string[] = [];
   const fx = track.fx;
-  if (fx?.highpass) out.push(`highpass=f=${fx.highpass}`);
-  if (fx?.denoise) out.push(`afftdn=nr=${[0, 8, 14, 24][fx.denoise]}:nf=-40`);
-  if (fx?.compress) out.push("acompressor=threshold=-20dB:ratio=3:attack=5:release=120:makeup=2");
-  if (fx?.eq?.low) out.push(`bass=g=${n(fx.eq.low)}:f=100`);
-  if (fx?.eq?.mid) out.push(`equalizer=f=1000:t=q:w=1:g=${n(fx.eq.mid)}`);
-  if (fx?.eq?.high) out.push(`treble=g=${n(fx.eq.high)}:f=8000`);
+  // 效果链按用户排的顺序；音量和限幅总在最后。
+  for (const step of fxOrder(fx)) {
+    if (step === "highpass" && fx?.highpass) out.push(`highpass=f=${fx.highpass}`);
+    if (step === "lowpass" && fx?.lowpass) out.push(`lowpass=f=${fx.lowpass}`);
+    if (step === "denoise" && fx?.denoise) out.push(`afftdn=nr=${[0, 8, 14, 24][fx.denoise]}:nf=-40`);
+    if (step === "compress" && fx?.compress) out.push("acompressor=threshold=-20dB:ratio=3:attack=5:release=120:makeup=2");
+    if (step === "eq") {
+      if (fx?.eq?.low) out.push(`bass=g=${n(fx.eq.low)}:f=100`);
+      if (fx?.eq?.mid) out.push(`equalizer=f=1000:t=q:w=1:g=${n(fx.eq.mid)}`);
+      if (fx?.eq?.high) out.push(`treble=g=${n(fx.eq.high)}:f=8000`);
+    }
+    if (step === "reverb" && fx?.reverb) out.push(REVERBS[fx.reverb]!);
+  }
   const volume = track.volume ?? 1;
   if (volume !== 1) out.push(`volume=${n(volume)}`);
   // 限幅放最后：前面怎么推，出去的峰值都不超过 −1 分贝。
