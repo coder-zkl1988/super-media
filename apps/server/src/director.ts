@@ -416,7 +416,9 @@ export class DirectorManager {
       let speechProblem = "";
       for (const shot of toSpeak) {
         try {
-          const task = this.tasks.createSpeech({ prompt: lines.get(shot.id)!, ratio: "1:1", count: 1, modelId: "auto", rewrite: false, speech: { voice: p.voice, speed: 1 } }, { projectId: p.projectId });
+          // 台词开头写了角色的名字、那个角色绑了音色：用角色的声音念，不用旁白的。
+          const who = this.story.voiceFor(script, shot.line);
+          const task = this.tasks.createSpeech({ prompt: who?.words ?? lines.get(shot.id)!, ratio: "1:1", count: 1, modelId: who?.modelId ?? "auto", rewrite: false, speech: { voice: who?.voice ?? p.voice, speed: 1 } }, { projectId: p.projectId });
           p.narration[shot.id] = task.id;
           started.push(task.id);
         } catch (error) {

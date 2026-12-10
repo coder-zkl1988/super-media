@@ -309,18 +309,29 @@ export class TimelineManager {
     const timeline = this.create(script.projectId, script.title, script.ratio);
     const ops: unknown[] = [];
     let skipped = 0;
+    let at = 0;
     for (const [i, shot] of script.shots.entries()) {
       const name = `${String(i + 1).padStart(2, "0")} ${shot.description.slice(0, 12)}`;
+      // 台词配好了的，放在配音轨上、对齐这个镜头的开头。
+      const spoken = this.tasks.tasks.find((t) => t.id === shot.lineTaskId && t.status === "succeeded")?.outputs[0];
       const video = this.tasks.tasks.find((t) => t.id === shot.videoTaskId && t.status === "succeeded");
       const keyframe = this.tasks.tasks.find((t) => t.id === shot.keyframeTaskId && t.status === "succeeded");
       const clip = video?.outputs[(video.pick ?? 1) - 1] ?? video?.outputs[0];
       const still = keyframe?.outputs[(keyframe.pick ?? 1) - 1] ?? keyframe?.outputs[0];
+      let length = 0;
       if (clip) {
         const info = await this.probe(clip.url);
-        ops.push({ type: "add_clip", kind: "video", src: clip.url, name, trackId: "v1", sourceDuration: info.seconds ?? shot.seconds, hasAudio: info.hasAudio });
+        length = info.seconds ?? shot.seconds;
+        ops.push({ type: "add_clip", kind: "video", src: clip.url, name, trackId: "v1", sourceDuration: length, hasAudio: info.hasAudio });
       } else if (still) {
+        length = shot.seconds;
         ops.push({ type: "add_clip", kind: "image", src: still.url, name, trackId: "v1", duration: shot.seconds });
       } else skipped += 1;
+      if (spoken && length) {
+        const seconds = spoken.seconds ?? (await this.probe(spoken.url).catch(() => null))?.seconds ?? null;
+        if (seconds) ops.push({ type: "add_clip", kind: "audio", src: spoken.url, name: `台词 ${i + 1}`, trackId: "a1", start: Math.round((at + 0.2) * 1000) / 1000, sourceDuration: seconds });
+      }
+      at += length;
     }
     if (ops.length) this.apply(timeline.id, ops);
     this.history.delete(timeline.id);

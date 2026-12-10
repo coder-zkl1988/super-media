@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Link } from "react-router";
-import { AUTONOMY_LABEL, type Autonomy, type CustomAction, type Recipe, type Skill } from "@super-media/core";
+import { AUTONOMY_LABEL, imageTool, RECIPE_TOOLS, type Autonomy, type CustomAction, type Recipe, type RecipeStep, type Skill } from "@super-media/core";
 import { call, useAction, useApp, type AppState } from "../api";
 import { ErrorNote, Seg } from "../ui";
 
@@ -137,16 +137,107 @@ function Recipes({ state }: { state: AppState }) {
         <h2>做过的流程</h2>
         <span className="meta">存下来的做法，换一句话再做一遍</span>
       </div>
-      <p className="muted">在任何一次做成了的生成结果下面点“存成流程”，就会出现在这里。存的是那一次的整套参数（比例、数量、模型、引用的资产、带的图），再做的时候只换那句话。它只管一次生成，不是把好几步串起来的流程；好几步的做法存在画布里（画布可以导出、导入）。</p>
+      <p className="muted">在任何一次做成了的生成结果下面点“存成流程”，就会出现在这里。存的是那一次的整套参数（比例、数量、模型、引用的资产、带的图），再做的时候只换那句话。出图的流程后面还能接几步：对出来的图用一个动作、过一个图片工具（高清、抠图、变化），最后可以做成视频；每一步拿上一步选定的那张接着做，哪一步没成就停在那里。更复杂的做法存在画布里（画布可以导出、导入）。</p>
       {state.recipes.length === 0 && <p className="meta">还没有存过流程。</p>}
       {state.recipes.map((r) => (
-        <RecipeRow key={r.id} recipe={r} projectId={project?.id} />
+        <RecipeRow key={r.id} recipe={r} projectId={project?.id} state={state} />
       ))}
     </section>
   );
 }
 
-function RecipeRow({ recipe, projectId }: { recipe: Recipe; projectId?: string }) {
+function stepLabel(step: RecipeStep, state: AppState): string {
+  if (step.kind === "action") return `用动作“${state.actions.find((a) => a.id === step.actionId)?.name ?? "（删掉了）"}”`;
+  if (step.kind === "tool") return `${imageTool(step.tool)?.label ?? step.tool}${step.prompt ? `：${step.prompt}` : ""}`;
+  return `做成 ${step.seconds} 秒视频${step.prompt ? `：${step.prompt}` : ""}`;
+}
+
+/** 出图流程后面接的几步：加、删，存到服务端；最后一次跑到第几步。 */
+function RecipeSteps({ recipe, state }: { recipe: Recipe; state: AppState }) {
+  const steps = recipe.then ?? [];
+  const [kind, setKind] = useState<RecipeStep["kind"]>("tool");
+  const [pick, setPick] = useState("");
+  const [seconds, setSeconds] = useState(5);
+  const [note, setNote] = useState("");
+  const action = useAction();
+  const imageActions = state.actions.filter((a) => a.target === "image");
+  const ended = steps.at(-1)?.kind === "video";
+  const save = (next: RecipeStep[]) => void action.run(() => call("PATCH", `/api/recipes/${recipe.id}`, { then: next }));
+  const add = () => {
+    const step: RecipeStep =
+      kind === "action" ? { kind, actionId: pick || imageActions[0]?.id || "" } : kind === "tool" ? { kind, tool: pick || RECIPE_TOOLS[0], ...(note.trim() ? { prompt: note.trim() } : {}) } : { kind, seconds, ...(note.trim() ? { prompt: note.trim() } : {}) };
+    save([...steps, step]);
+    setNote("");
+  };
+  const run = recipe.lastRun;
+  const runTasks = run ? run.taskIds.map((id) => state.tasks.find((t) => t.id === id)) : [];
+  return (
+    <div className="stack" style={{ gap: 4, paddingLeft: 10, borderLeft: "2px solid var(--divider)" }}>
+      <span className="meta">出完图接着做：</span>
+      {steps.length === 0 && <span className="meta">还没接别的步骤，只出图。</span>}
+      {steps.map((s, i) => (
+        <span key={i} className="row" style={{ gap: 6 }}>
+          <span className="num meta">{i + 2}.</span>
+          <span>{stepLabel(s, state)}</span>
+          <button type="button" className="btn quiet sm" disabled={action.busy} onClick={() => save(steps.filter((_, j) => j !== i))}>
+            去掉
+          </button>
+        </span>
+      ))}
+      {steps.length < 4 && !ended && (
+        <div className="row" style={{ gap: 6 }}>
+          <select className="input sm" aria-label="接一步什么" value={kind} onChange={(e) => (setKind(e.target.value as RecipeStep["kind"]), setPick(""))}>
+            <option value="tool">过一个图片工具</option>
+            <option value="action" disabled={!imageActions.length}>
+              用一个动作{imageActions.length ? "" : "（还没有对图片用的动作）"}
+            </option>
+            <option value="video">做成视频（只能是最后一步）</option>
+          </select>
+          {kind === "tool" && (
+            <select className="input sm" aria-label="哪个工具" value={pick || RECIPE_TOOLS[0]} onChange={(e) => setPick(e.target.value)}>
+              {RECIPE_TOOLS.map((t) => (
+                <option key={t} value={t}>
+                  {imageTool(t)?.label ?? t}
+                </option>
+              ))}
+            </select>
+          )}
+          {kind === "action" && (
+            <select className="input sm" aria-label="哪个动作" value={pick || imageActions[0]?.id || ""} onChange={(e) => setPick(e.target.value)}>
+              {imageActions.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name}
+                </option>
+              ))}
+            </select>
+          )}
+          {kind === "video" && (
+            <select className="input sm" aria-label="视频几秒" value={seconds} onChange={(e) => setSeconds(Number(e.target.value))}>
+              {[3, 5, 8, 10].map((n) => (
+                <option key={n} value={n}>
+                  {n} 秒
+                </option>
+              ))}
+            </select>
+          )}
+          {kind !== "action" && <input className="input sm" style={{ flex: "1 1 160px" }} aria-label="这一步的说明" placeholder={kind === "video" ? "画面怎么动（不写就用出图那句）" : "补一句要求（可不写）"} value={note} onChange={(e) => setNote(e.target.value)} />}
+          <button type="button" className="btn sm" disabled={action.busy || (kind === "action" && !imageActions.length)} onClick={add}>
+            接上这一步
+          </button>
+        </div>
+      )}
+      {run && (
+        <span className="meta">
+          上次跑：{run.status === "running" ? `做到第 ${run.taskIds.length} 步` : run.status === "done" ? "都做完了" : `停了——${run.error ?? "没做成"}`}
+          {runTasks.map((t, i) => (t ? ` · ${i + 1}.${{ queued: "排队", running: "在做", succeeded: "成了", failed: "没成", cancelled: "取消", awaiting_approval: "等确认" }[t.status]}` : ""))}
+        </span>
+      )}
+      <ErrorNote error={action.error} />
+    </div>
+  );
+}
+
+function RecipeRow({ recipe, projectId, state }: { recipe: Recipe; projectId?: string; state: AppState }) {
   const [prompt, setPrompt] = useState("");
   const [done, setDone] = useState(false);
   const action = useAction();
@@ -172,7 +263,8 @@ function RecipeRow({ recipe, projectId }: { recipe: Recipe; projectId?: string }
           删掉
         </button>
       </div>
-      {done && <span className="meta">已经开始了，结果在“任务”里看。</span>}
+      {recipe.kind === "image" && <RecipeSteps recipe={recipe} state={state} />}
+      {done && <span className="meta">已经开始了，结果在“任务”里看{recipe.then?.length ? "；后面接的几步会一步接一步自己做" : ""}。</span>}
       <ErrorNote error={action.error} />
     </div>
   );

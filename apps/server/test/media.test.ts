@@ -435,7 +435,9 @@ test("资产的文件夹和收藏；自定义动作；小助手；做过的流�
     // 文件夹和收藏
     const a = (await t.api("POST", "/api/assets", { projectId: t.projectId, kind: "style", name: "胶片", description: "颗粒感" })).data as Asset;
     const patched = (await t.api("PATCH", `/api/assets/${a.id}`, { folder: " 风格/常用 ", starred: true })).data as Asset;
-    assert.deepEqual([patched.folder, patched.starred], ["风格 常用", true], "文件夹只有一层，斜杠换成空格");
+    assert.deepEqual([patched.folder, patched.starred], ["风格/常用", true], "斜杠分层，两头的空白去掉");
+    assert.match((await t.api("PATCH", `/api/assets/${a.id}`, { folder: "一/二/三/四/五" })).data.error, /最多分 4 层/);
+    assert.equal((await t.state()).assets.find((x: Asset) => x.id === a.id).folder, "风格/常用", "分层太多的整个不改");
     const cleared = (await t.api("PATCH", `/api/assets/${a.id}`, { folder: "", starred: false })).data as Asset;
     assert.deepEqual([cleared.folder, cleared.starred], [undefined, undefined]);
 
@@ -509,5 +511,137 @@ test("资产的文件夹和收藏；自定义动作；小助手；做过的流�
     assert.equal((await t.state()).templates.length, 3);
   } finally {
     t.close();
+  }
+});
+
+/** 拼一个最小的 .glb：12 字节文件头 + 一块 JSON。 */
+function glb(): Uint8Array {
+  let text = JSON.stringify({ asset: { version: "2.0" }, scenes: [{ nodes: [] }] });
+  while (text.length % 4) text += " ";
+  const body = new TextEncoder().encode(text);
+  const out = new Uint8Array(20 + body.length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, 0x46546c67, true);
+  view.setUint32(4, 2, true);
+  view.setUint32(8, out.length, true);
+  view.setUint32(12, body.length, true);
+  view.setUint32(16, 0x4e4f534a, true);
+  out.set(body, 20);
+  return out;
+}
+
+test("引用角色时选造型；视频资产；.glb 模型上传；出图流程后面接几步", async () => {
+  const t = await boot();
+  try {
+    await t.api("PATCH", `/api/models/${t.id("image-pro")}`, { modes: ["text-to-image", "image-edit"] });
+    // 造型：选了冬装，发过去的是冬装那张图（不带设定图），提示词里说明这次穿什么。
+    const facePng = solidPng(64, 64, [200, 150, 120]);
+    const coatPng = solidPng(64, 64, [30, 60, 200]);
+    const face = await t.upload(facePng);
+    const sheet = await t.upload(solidPng(96, 64, [200, 150, 120]));
+    const coat = await t.upload(coatPng);
+    const hero = (await t.api("POST", "/api/assets", { projectId: t.projectId, kind: "character", name: "阿岳", description: "红围巾", image: face.url })).data as Asset;
+    await t.api("PATCH", `/api/assets/${hero.id}`, { sheet: sheet.url });
+    const look = (await t.api("PATCH", `/api/assets/${hero.id}`, { look: { name: "冬装", image: coat.url, note: "深灰羽绒服" } })).data.looks[0];
+    calls.length = 0;
+    const dressed = await t.done((await t.api("POST", "/api/generate/image", { projectId: t.projectId, prompt: "阿岳在雪地里", assetIds: [hero.id], looks: { [hero.id]: look.id, other: "x" }, rewrite: false })).data.id);
+    assert.deepEqual([dressed.status, dressed.request.looks], ["succeeded", { [hero.id]: look.id }]);
+    assert.match(dressed.finalPrompt!, /「阿岳」\(A-\d+\): 红围巾; this time wearing the "冬装" outfit: 深灰羽绒服/);
+    const sent = calls.find((c) => c.path === "/v1/images/edits")!;
+    assert.equal(sent.raw.match(/name="image(\[\])?"/g)!.length, 1, "只带造型那一张");
+    assert.ok(sent.raw.includes(Buffer.from(coatPng).toString("latin1")), "带的是冬装的图");
+    assert.ok(!sent.raw.includes(Buffer.from(facePng).toString("latin1")), "主图没带");
+    calls.length = 0;
+    const plain = await t.done((await t.api("POST", "/api/generate/image", { projectId: t.projectId, prompt: "阿岳在雪地里", assetIds: [hero.id], looks: { [hero.id]: "nope" }, rewrite: false })).data.id);
+    assert.equal(plain.request.looks, undefined, "不存在的造型不留");
+    assert.equal(calls.find((c) => c.path === "/v1/images/edits")!.raw.match(/name="image\[\]"/g)!.length, 2, "没选造型：主图和设定图");
+
+    // 视频资产：带一个本机的视频文件；不是视频的不收。
+    const clip = await t.upload(stubMp4(5));
+    const movie = (await t.api("POST", "/api/assets", { projectId: t.projectId, kind: "video", name: "推镜头", video: clip.url })).data as Asset;
+    assert.deepEqual([movie.kind, movie.images, movie.video], ["video", [], { url: clip.url, seconds: 5 }]);
+    assert.match((await t.api("POST", "/api/assets", { projectId: t.projectId, kind: "video", name: "推镜头", video: face.url })).data.error, /不是视频/);
+    assert.match((await t.api("PATCH", `/api/assets/${movie.id}`, { kind: "scene" })).data.error, /不能互相改类别/);
+    assert.match((await t.api("PATCH", `/api/assets/${hero.id}`, { kind: "video" })).data.error, /不能互相改类别/);
+    assert.match((await t.api("POST", "/api/assets", { projectId: t.projectId, kind: "video", name: "推镜头" })).data.error, /要带一个视频文件/);
+    assert.equal((await t.api("POST", "/api/assets", { projectId: t.projectId, kind: "video", name: "x", video: "/media/../db.json" })).status, 400);
+    // 生成的视频存成资产也是视频资产。
+    await t.api("PATCH", `/api/models/${t.id("doubao-seedance-pro")}`, { enabled: false });
+    const made = await t.done((await t.api("POST", "/api/generate/video", { projectId: t.projectId, prompt: "雪山", mode: "text", seconds: 5, count: 1 })).data.id);
+    const fromTask = (await t.api("POST", "/api/assets", { projectId: t.projectId, taskId: made.id, kind: "scene", name: "雪山空镜" })).data as Asset;
+    assert.deepEqual([fromTask.kind, fromTask.images, fromTask.video?.url], ["video", [], made.outputs[0]!.url]);
+
+    // .glb：认得出就收下（3D 导演台用），按模型类型发出去；认不出的照旧拒收。
+    const model = await t.upload(glb());
+    assert.equal(model.kind, "model");
+    assert.match(model.url, /^\/media\/up-[0-9a-f-]+\.glb$/);
+    const served = await fetch(t.base + model.url);
+    assert.equal(served.headers.get("content-type"), "model/gltf-binary");
+    const broken = glb();
+    new DataView(broken.buffer).setUint32(8, broken.length + 4, true);
+    const refused = await fetch(`${t.base}/api/uploads`, { method: "POST", body: broken });
+    assert.equal(refused.status, 400);
+    assert.match(((await refused.json()) as any).error, /认不出来/);
+
+    // 出图流程后面接几步：用动作改一下，再做成视频。每一步拿上一步的结果接着做。
+    const winter = (await t.api("POST", "/api/actions", { name: "冬天", target: "image", instruction: "把季节换成冬天，地上有雪" })).data;
+    const textAction = (await t.api("POST", "/api/actions", { name: "短一点", target: "text", instruction: "改短一点，不超过十个字" })).data;
+    const seed = await t.done((await t.api("POST", "/api/generate/image", { projectId: t.projectId, prompt: "山谷里的木屋", ratio: "16:9", count: 1, rewrite: false })).data.id);
+    const recipe = (await t.api("POST", "/api/recipes", { taskId: seed.id, name: "木屋成片" })).data;
+    const then = (body: unknown) => t.api("PATCH", `/api/recipes/${recipe.id}`, { then: body });
+    assert.match((await then([{ kind: "action", actionId: textAction.id }])).data.error, /动作不在了，或者不是对图片用的/);
+    assert.match((await then([{ kind: "video", seconds: 5 }, { kind: "tool", tool: "upscale" }])).data.error, /只能放在最后/);
+    const speech = await t.done((await t.api("POST", "/api/generate/speech", { projectId: t.projectId, prompt: "你好", voice: "alloy" })).data.id);
+    const spoken = (await t.api("POST", "/api/recipes", { taskId: speech.id })).data;
+    assert.match((await t.api("PATCH", `/api/recipes/${spoken.id}`, { then: [{ kind: "video", seconds: 5 }] })).data.error, /只有出图的流程/);
+    const saved = (await then([{ kind: "action", actionId: winter.id }, { kind: "video", seconds: 5, prompt: "镜头慢慢推近木屋" }])).data;
+    assert.deepEqual(saved.then, [{ kind: "action", actionId: winter.id }, { kind: "video", seconds: 5, prompt: "镜头慢慢推近木屋" }]);
+
+    calls.length = 0;
+    const start = (await t.api("POST", `/api/recipes/${recipe.id}/run`, { projectId: t.projectId, prompt: "湖边的木屋" })).data as Task;
+    const finished = await t.until(async () => {
+      const r = (await t.state()).recipes.find((x: any) => x.id === recipe.id);
+      return r.lastRun?.status !== "running" && r.lastRun;
+    });
+    assert.equal(finished.status, "done", JSON.stringify(finished));
+    assert.equal(finished.taskIds.length, 3);
+    assert.equal(finished.taskIds[0], start.id);
+    const tasks = (await t.state()).tasks as Task[];
+    const [one, two, three] = finished.taskIds.map((id: string) => tasks.find((x) => x.id === id)!) as [Task, Task, Task];
+    assert.deepEqual([one.kind, one.request.prompt], ["image", "湖边的木屋"]);
+    assert.deepEqual([two.kind, two.request.prompt, two.request.edit?.source, two.request.ratio], ["image", "把季节换成冬天，地上有雪", one.outputs[0]!.url, "16:9"]);
+    assert.deepEqual([three.kind, three.request.prompt, three.request.video?.mode, three.request.video?.first, three.status], ["video", "镜头慢慢推近木屋", "image", two.outputs[0]!.url, "succeeded"]);
+
+    // 跑到一半没法接着做（这里是没有能出视频的模型了）：停在那一步，说清楚为什么。
+    await t.api("PATCH", `/api/models/${t.id("any-video-model")}`, { enabled: false });
+    await t.api("POST", `/api/recipes/${recipe.id}/run`, { projectId: t.projectId });
+    const stopped = await t.until(async () => {
+      const r = (await t.state()).recipes.find((x: any) => x.id === recipe.id);
+      return r.lastRun?.status !== "running" && r.lastRun.taskIds[0] !== start.id && r.lastRun;
+    });
+    assert.equal(stopped.status, "failed");
+    assert.equal(stopped.taskIds.length, 2, "前两步做了，第三步没起来");
+    assert.match(stopped.error, /视频/);
+  } finally {
+    t.close();
+  }
+});
+
+test("程序关掉时正在跑的流程：重新打开后标成停了，可以再跑", async () => {
+  const first = await boot();
+  const seed = await first.done((await first.api("POST", "/api/generate/image", { projectId: first.projectId, prompt: "木屋", count: 1, rewrite: false })).data.id);
+  const recipe = (await first.api("POST", "/api/recipes", { taskId: seed.id })).data;
+  await first.api("PATCH", `/api/recipes/${recipe.id}`, { then: [{ kind: "video", seconds: 5 }] });
+  await first.api("POST", `/api/recipes/${recipe.id}/run`, { projectId: first.projectId });
+  assert.match((await first.api("POST", `/api/recipes/${recipe.id}/run`, { projectId: first.projectId })).data.error, /上一次还没走完/);
+  first.stop();
+
+  const again = await boot(first.dataDir, false);
+  try {
+    const r = (await again.state()).recipes.find((x: any) => x.id === recipe.id);
+    assert.deepEqual([r.lastRun.status, r.lastRun.error], ["failed", "程序关掉了，后面的步骤没有接着做。"]);
+    assert.equal((await again.api("POST", `/api/recipes/${recipe.id}/run`, { projectId: again.projectId })).status, 200);
+  } finally {
+    again.close();
   }
 });

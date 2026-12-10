@@ -469,6 +469,7 @@ function Bin({ timeline, state, time }: { timeline: Timeline; state: AppState; t
             if (!file) return;
             void action.run(async () => {
               const saved = await upload(file);
+              if (saved.kind === "model") throw new Error("3D 模型放不进时间线，要用的话去 3D 导演台导入。");
               setUploaded((list) => [{ url: saved.url, kind: saved.kind ?? "image", name: file.name.replace(/\.[^.]+$/, "").slice(0, 30) }, ...list]);
               setFilter((saved.kind ?? "image") as "video" | "image" | "audio");
             });

@@ -2,9 +2,10 @@ import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { CAMERA_MOVES, OBJECT_KIND_LABEL, SHOT_SIZES, estimateCost, selectModel, shotState, type Script, type Shot } from "@super-media/core";
 import { call, useAction, useApp, type AppState } from "../api";
-import { Helper } from "../pickers";
-import { ErrorNote, Media, Money, Num } from "../ui";
+import { Helper, LookPicks } from "../pickers";
+import { ErrorNote, Media, Money, Num, StatusTag } from "../ui";
 import { ScriptStatus, useScript } from "./Scenes";
+import { voicesOf } from "./Audio";
 
 const STATE_TAG: Record<ReturnType<typeof shotState>, string> = { 没出图: "", 生成中: "ink", 等你确认: "warn", 没成功: "bad", 没过: "bad", 待审: "warn", 已就绪: "ok" };
 
@@ -211,9 +212,52 @@ export function Shots() {
             排成一条时间线
           </button>
         </section>
-        <p className="meta">连贯性检查、批量配音还没做。</p>
+        <LinesCard script={script} state={state} />
+        <p className="meta">连贯性检查还没做。</p>
       </aside>
     </main>
+  );
+}
+
+/** 给有台词的镜头配音：按说话的角色选音色（台词开头写“名字：”、那个角色绑了音色），认不出来的用默认音色。 */
+function LinesCard({ script, state }: { script: Script; state: AppState }) {
+  const [voice, setVoice] = useState("");
+  const [result, setResult] = useState<{ started: number; skipped: Array<{ shotId: string; reason: string }> } | null>(null);
+  const action = useAction();
+  const tts = selectModel(state.models, { category: "speech", mode: "tts", preference: state.settings.preference.speech }).chosen?.model;
+  const voices = [...voicesOf(tts), ...state.assets.filter((a) => a.kind === "voice" && !a.deletedAt).map((a) => a.id)];
+  const withLines = script.shots.filter((s) => s.line.trim());
+  const cast = script.objects.filter((o) => o.kind === "character" && o.assetId);
+  const bound = cast.filter((o) => state.assets.find((a) => a.id === o.assetId)?.voiceRef);
+  return (
+    <section className="card">
+      <h2>给台词配音</h2>
+      <p className="muted">
+        {withLines.length} 个镜头有台词。台词开头写“名字：”、那个角色绑了音色的，用他的声音念（{bound.length ? bound.map((o) => o.name).join("、") : "现在没有绑了音色的角色"}）；别的用下面选的默认音色。配好的会在“送去剪辑”时放到配音轨上，对齐镜头的开头。
+      </p>
+      <label className="pill" style={{ alignSelf: "flex-start" }}>
+        默认音色
+        <select value={voice} onChange={(e) => setVoice(e.target.value)}>
+          <option value="">没有（认不出来的跳过）</option>
+          {voices.map((v) => (
+            <option key={v} value={v}>
+              {state.assets.find((a) => a.id === v)?.name ?? v}
+            </option>
+          ))}
+        </select>
+      </label>
+      <button type="button" className="btn sm" style={{ alignSelf: "flex-start" }} disabled={action.busy || withLines.length === 0 || !tts} onClick={() => void action.run(async () => setResult(await call("POST", `/api/scripts/${script.id}/lines`, { shotIds: [], voice })))}>
+        给 {withLines.length} 句台词配音
+      </button>
+      {!tts && <span className="meta">还没有能配音的模型。</span>}
+      {result && (
+        <span className="meta">
+          开始配 {result.started} 句。
+          {result.skipped.map((s) => `镜头 ${String(script.shots.findIndex((x) => x.id === s.shotId) + 1).padStart(2, "0")}：${s.reason}`).join("；")}
+        </span>
+      )}
+      <ErrorNote error={action.error} />
+    </section>
   );
 }
 
@@ -300,7 +344,24 @@ function ShotCard({ shot, number, script, state, status, checked, onCheck }: { s
             </label>
           ))}
         </div>
-        <input className="input" aria-label={`${label}的对白或旁白`} placeholder="对白、旁白或音效（可不填）" value={line} onChange={(e) => setLine(e.target.value)} onBlur={() => line !== shot.line && patch({ line })} />
+        {adopted.some((o) => shot.objectIds.includes(o.id) && state.assets.find((a) => a.id === o.assetId)?.looks?.length) && (
+          <LookPicks
+            assets={state.assets.filter((a) => adopted.some((o) => shot.objectIds.includes(o.id) && o.assetId === a.id))}
+            chosen={adopted.filter((o) => shot.objectIds.includes(o.id)).flatMap((o) => o.assetId ?? [])}
+            looks={shot.looks ?? {}}
+            onChange={(looks) => patch({ looks })}
+          />
+        )}
+        <input className="input" aria-label={`${label}的对白或旁白`} placeholder="对白、旁白或音效（可不填）。角色说的话写成“名字：说的话”，配音时会用他的音色" value={line} onChange={(e) => setLine(e.target.value)} onBlur={() => line !== shot.line && patch({ line })} />
+        {(() => {
+          const spoken = state.tasks.find((t) => t.id === shot.lineTaskId);
+          return spoken ? (
+            <span className="row" style={{ gap: 6 }}>
+              <span className="meta">台词配音：</span>
+              {spoken.status === "succeeded" && spoken.outputs[0] ? <audio src={spoken.outputs[0].url} controls preload="none" style={{ height: 28 }} /> : <StatusTag task={spoken} />}
+            </span>
+          ) : null;
+        })()}
         <details open={status === "没过" || shot.acceptance.length === 0}>
           <summary className="meta">
             验收要求 {shot.acceptance.length} 条{review ? ` · 审看：${{ pass: "都过了", fail: "有没过的", unknown: "没审成" }[review.verdict]}` : ""}

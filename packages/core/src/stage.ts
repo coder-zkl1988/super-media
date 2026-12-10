@@ -223,3 +223,19 @@ export function cameraMove(id: StageMoveId, start: Omit<CameraKey, "t">, seconds
   }
   return keys;
 }
+
+/**
+ * 认一个 .glb 文件（二进制的 glTF 2.0，所有东西装在一个文件里）：开头是“glTF”，版本 2，
+ * 文件头里写的总长度和实际一样，第一块是 JSON。只看文件头，不解析里面的模型。
+ * 分开放的 .gltf（外面还挂着 .bin 和贴图文件）不认，因为只传一个文件时那些文件找不到。
+ */
+export function readGlb(bytes: Uint8Array): { length: number } | null {
+  if (bytes.length < 20) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint32(0, true) !== 0x46546c67 || view.getUint32(4, true) !== 2) return null;
+  const length = view.getUint32(8, true);
+  if (length !== bytes.length) return null;
+  // 第一块：长度、类型（“JSON”）。
+  if (view.getUint32(16, true) !== 0x4e4f534a || view.getUint32(12, true) + 20 > length) return null;
+  return { length };
+}

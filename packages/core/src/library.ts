@@ -13,7 +13,7 @@ export interface Project {
   brand?: Brand;
 }
 
-export type AssetKind = "character" | "scene" | "prop" | "style" | "image" | "prompt" | "text" | "voice";
+export type AssetKind = "character" | "scene" | "prop" | "style" | "image" | "prompt" | "text" | "voice" | "video";
 
 export const ASSET_KIND_LABEL: Record<AssetKind, string> = {
   character: "角色",
@@ -24,6 +24,7 @@ export const ASSET_KIND_LABEL: Record<AssetKind, string> = {
   prompt: "提示词",
   text: "文本",
   voice: "音色",
+  video: "视频",
 };
 
 /**
@@ -45,6 +46,8 @@ export interface Asset {
   images: string[];
   rating: number;
   source?: { taskId: string; index: number };
+  /** 视频资产：本机的视频文件和它有多长。 */
+  video?: { url: string; seconds: number | null };
   /** 音色资产：在哪个配音模型上、叫什么。 */
   voice?: { modelId: string; voiceId: string };
   /** 角色绑定的音色（另一个音色资产的 id，或者模型自带音色的名字）。 */
@@ -55,7 +58,7 @@ export interface Asset {
   traits?: CharacterTraits;
   /** 角色的几套造型（服装）。每套有名字、一张图和一句说明。主图还是 images 里的第一张。 */
   looks?: CharacterLook[];
-  /** 放在哪个文件夹里。只有一层，名字就是文件夹。没有就是没归类。 */
+  /** 放在哪个文件夹里。可以用“/”分几层（最多 4 层），比如“角色/主角”。没有就是没归类。 */
   folder?: string;
   /** 收藏了。 */
   starred?: boolean;
@@ -114,11 +117,69 @@ export const CHARACTER_PRESETS: Array<{ name: string; description: string; trait
   { name: "少年画家", description: "十五六岁的男孩，乱糟糟的卷发，脸上有几点雀斑，宽大的白色 T 恤上沾着颜料，牛仔背带裤，一只手里总拿着画笔", traits: { gender: "男", age: "少年", style: "动画" } },
 ];
 
-/** 把引用的资产拼成一段附在提示词后面的设定。没有可用的就返回空串。 */
-export function assetBrief(assets: Asset[]): string {
-  const usable = assets.filter((a) => !a.deletedAt && a.description.trim());
+/** 这次引用这个角色用哪套造型。没选、选的那套已经删了，都是没有。 */
+export function lookOf(asset: Pick<Asset, "id" | "looks">, looks: Record<string, string> | undefined): CharacterLook | undefined {
+  const id = looks?.[asset.id];
+  return id ? asset.looks?.find((l) => l.id === id) : undefined;
+}
+
+/** 把引用的资产拼成一段附在提示词后面的设定。选了造型的，再说明这次穿的是什么。没有可用的就返回空串。 */
+export function assetBrief(assets: Asset[], looks?: Record<string, string>): string {
+  const usable = assets.filter((a) => !a.deletedAt && (a.description.trim() || lookOf(a, looks)));
   if (usable.length === 0) return "";
-  return usable.map((a) => `${ASSET_KIND_LABEL[a.kind]}「${a.name}」(${a.code}): ${a.description.trim()}`).join("\n");
+  return usable
+    .map((a) => {
+      const look = lookOf(a, looks);
+      const wear = look ? `${a.description.trim() ? "; " : ""}this time wearing the "${look.name}" outfit${look.note ? `: ${look.note}` : ""}` : "";
+      return `${ASSET_KIND_LABEL[a.kind]}「${a.name}」(${a.code}): ${a.description.trim()}${wear}`;
+    })
+    .join("\n");
+}
+
+/** 只留引用了的资产里真有的造型。 */
+export function readLooks(value: unknown, assets: Asset[]): Record<string, string> | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const out: Record<string, string> = {};
+  for (const [assetId, lookId] of Object.entries(value as Record<string, unknown>)) {
+    const asset = assets.find((a) => a.id === assetId);
+    if (typeof lookId === "string" && asset?.looks?.some((l) => l.id === lookId)) out[assetId] = lookId;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+/**
+ * 资产文件夹的名字：可以用“/”分几层（最多 4 层），每层去掉两头空白、最多 20 个字，空的层去掉。
+ * “角色 / 主角/” → “角色/主角”。整个是空的就是没归类。
+ */
+export function readFolder(value: string): string | undefined {
+  const parts = value.split(/[\\/]+/).map((p) => p.trim().slice(0, 20)).filter(Boolean);
+  if (parts.length > 4) throw new Error("文件夹最多分 4 层。");
+  return parts.length ? parts.join("/") : undefined;
+}
+
+/** 所有文件夹排成一棵树：每一层都列出来（“角色/主角”也会有“角色”这一层），按名字排，带着层数。 */
+export function folderTree(folders: string[]): Array<{ path: string; name: string; depth: number }> {
+  const all = new Set<string>();
+  for (const f of folders) {
+    const parts = f.split("/");
+    for (let i = 1; i <= parts.length; i += 1) all.add(parts.slice(0, i).join("/"));
+  }
+  // 一层一层比，子文件夹紧跟在它的上一层后面（整串比的话，“角色 2”可能插到“角色/主角”前面）。
+  const order = (a: string, b: string) => {
+    const x = a.split("/");
+    const y = b.split("/");
+    for (let i = 0; i < Math.min(x.length, y.length); i += 1) {
+      const c = x[i]!.localeCompare(y[i]!, "zh");
+      if (c) return c;
+    }
+    return x.length - y.length;
+  };
+  return [...all].sort(order).map((path) => ({ path, name: path.split("/").at(-1)!, depth: path.split("/").length - 1 }));
+}
+
+/** 这个资产在不在这个文件夹里（包括它下面的子文件夹）。 */
+export function inFolder(asset: Pick<Asset, "folder">, path: string): boolean {
+  return !!asset.folder && (asset.folder === path || asset.folder.startsWith(`${path}/`));
 }
 
 export type Autonomy = "ask" | "balanced" | "free";
@@ -251,6 +312,44 @@ export function readAssist(answer: string, original: string): string {
   return out.slice(0, 20_000);
 }
 
+/**
+ * 流程后面接的一步：拿上一步的结果接着做。
+ * action：用一个“对图片用”的自定义动作改图；tool：用一个图片工具（只认不用涂抹、不用选预设的那几个）；
+ * video：拿图当首帧做一段视频。
+ */
+export type RecipeStep =
+  | { kind: "action"; actionId: string }
+  | { kind: "tool"; tool: string; prompt?: string }
+  | { kind: "video"; seconds: number; prompt?: string };
+
+/** 流程里能接在后面的图片工具：不用涂抹、不用选预设、不用在浏览器里先处理的那几个。 */
+export const RECIPE_TOOLS = ["upscale", "cutout", "vary"] as const;
+
+/** 读流程后面接的几步。最多 4 步；视频只能是最后一步（视频后面没法再接图片的步骤）。 */
+export function readSteps(value: unknown, actionIds: string[]): RecipeStep[] {
+  if (!Array.isArray(value)) throw new Error("后面接的几步要写成一个列表。");
+  if (value.length > 4) throw new Error("后面最多接 4 步。");
+  const steps = value.map((raw, i): RecipeStep => {
+    const o = (raw ?? {}) as Record<string, unknown>;
+    const said = typeof o.prompt === "string" && o.prompt.trim() ? { prompt: o.prompt.trim().slice(0, 500) } : {};
+    if (o.kind === "action") {
+      if (typeof o.actionId !== "string" || !actionIds.includes(o.actionId)) throw new Error(`第 ${i + 1} 步用的动作不在了，或者不是对图片用的。`);
+      return { kind: "action", actionId: o.actionId };
+    }
+    if (o.kind === "tool") {
+      if (!(RECIPE_TOOLS as readonly string[]).includes(o.tool as string)) throw new Error(`第 ${i + 1} 步的图片工具只能是 ${RECIPE_TOOLS.join("、")} 之一。`);
+      return { kind: "tool", tool: o.tool as string, ...said };
+    }
+    if (o.kind === "video") {
+      const seconds = typeof o.seconds === "number" && Number.isFinite(o.seconds) ? Math.round(Math.min(20, Math.max(2, o.seconds))) : 5;
+      return { kind: "video", seconds, ...said };
+    }
+    throw new Error(`第 ${i + 1} 步不认识：只能是 action、tool、video。`);
+  });
+  if (steps.slice(0, -1).some((s) => s.kind === "video")) throw new Error("做成视频只能放在最后一步。");
+  return steps;
+}
+
 /** 做过的流程：一次成功的生成怎么做的，存下来可以换个内容再做一遍。 */
 export interface Recipe {
   id: string;
@@ -264,6 +363,10 @@ export interface Recipe {
   modelName: string;
   createdAt: string;
   uses: number;
+  /** 第一步做完以后，拿它的结果接着做的几步。只有出图的流程能接。 */
+  then?: RecipeStep[];
+  /** 最近一次照着做的进度：每一步的任务，走到第几步了，停在哪里。 */
+  lastRun?: { taskIds: string[]; status: "running" | "done" | "failed"; error?: string; at: string };
 }
 
 /** 项目模板：新项目一开始带着的东西。 */
@@ -277,7 +380,7 @@ export interface ProjectTemplate {
   note: string;
   brand?: Brand;
   /** 带过去的资产。图片地址指的是本机媒体目录里的文件，新项目和老项目共用同一个文件。 */
-  assets: Array<Pick<Asset, "kind" | "name" | "description" | "tags" | "images"> & Partial<Pick<Asset, "sheet" | "traits" | "voice" | "folder">>>;
+  assets: Array<Pick<Asset, "kind" | "name" | "description" | "tags" | "images"> & Partial<Pick<Asset, "sheet" | "traits" | "voice" | "folder" | "video">>>;
   /** 一份起步的剧本稿。 */
   script?: { title: string; text: string; ratio: string };
   createdAt?: string;

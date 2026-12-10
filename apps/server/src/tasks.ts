@@ -7,6 +7,7 @@ import {
   MODE_LABEL,
   assembleSystemPrompt,
   assetBrief,
+  lookOf,
   buildRewriteMessages,
   checkImage,
   estimateCost,
@@ -417,16 +418,22 @@ export class TaskManager extends EventEmitter {
     task.notes = [...(task.notes ?? []), text];
   }
 
-  /** 引用的资产里带的参考图（主图和设定图），最多 max 张。 */
+  /**
+   * 引用的资产里带的参考图（主图和设定图），最多 max 张。
+   * 选了造型的角色，用那套造型的图，不带设定图（设定图上是原来那身衣服，会把模型带偏）。
+   */
   private assetImages(task: Task, max: number): string[] {
     const assets = this.store.data.assets.filter((a) => !a.deletedAt && task.request.assetIds?.includes(a.id));
-    return assets.flatMap((a) => [a.images[0], a.sheet].filter((u): u is string => !!u)).slice(0, max);
+    return assets.flatMap((a) => {
+      const look = lookOf(a, task.request.looks);
+      return (look ? [look.image] : [a.images[0], a.sheet]).filter((u): u is string => !!u);
+    }).slice(0, max);
   }
 
   private async prompt(task: Task, model: ModelRecord, signal: AbortSignal): Promise<string> {
     const rewritten = await this.rewrite(task, model, signal);
     // 引用的资产由程序附上设定，不指望改写时模型自己记得带。
-    const brief = assetBrief(this.store.data.assets.filter((a) => task.request.assetIds?.includes(a.id)));
+    const brief = assetBrief(this.store.data.assets.filter((a) => task.request.assetIds?.includes(a.id)), task.request.looks);
     task.rewriteNote = rewritten.note;
     return brief ? `${rewritten.prompt}\n\nKeep these consistent:\n${brief}` : rewritten.prompt;
   }
@@ -629,6 +636,7 @@ export class TaskManager extends EventEmitter {
   /** 停下所有在跑的任务，并且不再往磁盘上写。相当于程序被直接关掉，磁盘上留着关掉那一刻的状态。 */
   dispose(): void {
     this.disposed = true;
+    this.emit("dispose");
     for (const controller of this.running.values()) controller.abort();
   }
 

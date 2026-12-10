@@ -2,16 +2,18 @@ import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { TransformControls } from "three/addons/controls/TransformControls.js";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { Link } from "react-router";
 import { BODIES, BODY_RANGE, JOINTS, POSES, STAGE_KINDS, STAGE_MOVES, cameraAt, cameraMove, isStageKind, limbs, pathSeconds, pelvisHeight, presetPose, readBody, readPath, readPose, type Body, type CameraKey, type Pose, type StageKind, type StageMoveId } from "@super-media/core";
 import { call, upload, useAction, useApp } from "../api";
 import { ErrorNote, Seg } from "../ui";
 
-type Kind = StageKind;
-const KIND_LABEL = Object.fromEntries(STAGE_KINDS.map((k) => [k.kind, k.label])) as Record<Kind, string>;
-/** 存在浏览器里的场景：每样东西是什么、在哪、朝哪、多大；人偶还有姿势和体型；再加一条运镜路径。 */
+/** 自带的几何体，加上用户导入的 .glb 模型（model）。 */
+type Kind = StageKind | "model";
+const KIND_LABEL = Object.fromEntries(STAGE_KINDS.map((k) => [k.kind, k.label])) as Record<StageKind, string>;
+/** 存在浏览器里的场景：每样东西是什么、在哪、朝哪、多大；人偶还有姿势和体型；导入的模型记着文件地址和名字；再加一条运镜路径。 */
 interface Saved {
-  items: Array<{ id: string; kind: Kind; p: number[]; r: number[]; s: number[]; pose?: Pose; body?: Body }>;
+  items: Array<{ id: string; kind: Kind; p: number[]; r: number[]; s: number[]; pose?: Pose; body?: Body; src?: string; name?: string }>;
   camera: { p: number[]; t: number[]; fov: number };
   sun: { azimuth: number; height: number };
   path?: CameraKey[];
@@ -127,7 +129,29 @@ function prop(kind: Exclude<Kind, "figure">): THREE.Object3D {
   return group;
 }
 
-function make(kind: Kind, joints: Pose, body: Body): THREE.Object3D {
+/**
+ * 读一个 .glb，包在一个组里：脚底落在地面、水平方向居中。
+ * glTF 规定单位是米；尺寸明显不像米（最长边不到 5 厘米或超过 50 米）的，按 1.7 米高缩放，免得看不见或塞满整个场景。
+ * 只要模型本身，不放它带的动画。
+ */
+async function loadModel(src: string): Promise<THREE.Group> {
+  const gltf = await new GLTFLoader().loadAsync(src);
+  const model = gltf.scene;
+  const box = new THREE.Box3().setFromObject(model);
+  const size = box.getSize(new THREE.Vector3());
+  const longest = Math.max(size.x, size.y, size.z);
+  if (!Number.isFinite(longest) || longest <= 0) throw new Error("这个模型里没有能显示的东西。");
+  const scale = longest < 0.05 || longest > 50 ? 1.7 / (size.y > 0 ? size.y : longest) : 1;
+  model.scale.multiplyScalar(scale);
+  const fitted = new THREE.Box3().setFromObject(model);
+  const center = fitted.getCenter(new THREE.Vector3());
+  model.position.sub(new THREE.Vector3(center.x, fitted.min.y, center.z));
+  const group = new THREE.Group();
+  group.add(model);
+  return group;
+}
+
+function make(kind: Exclude<Kind, "model">, joints: Pose, body: Body): THREE.Object3D {
   if (kind !== "figure") return prop(kind);
   const group = new THREE.Group();
   pose(group, joints, body);
@@ -141,8 +165,9 @@ function make(kind: Kind, joints: Pose, body: Body): THREE.Object3D {
 export function Stage3D() {
   const { state, project } = useApp();
   const mount = useRef<HTMLDivElement>(null);
-  const three = useRef<{ renderer: THREE.WebGLRenderer; scene: THREE.Scene; camera: THREE.PerspectiveCamera; orbit: OrbitControls; gizmo: TransformControls; sun: THREE.DirectionalLight; grid: THREE.GridHelper; poses: Map<string, Pose>; bodies: Map<string, Body>; items: Map<string, THREE.Object3D>; kinds: Map<string, Kind>; draw: () => void; save: () => void } | null>(null);
-  const [list, setList] = useState<Array<{ id: string; kind: Kind }>>([]);
+  const three = useRef<{ renderer: THREE.WebGLRenderer; scene: THREE.Scene; camera: THREE.PerspectiveCamera; orbit: OrbitControls; gizmo: TransformControls; sun: THREE.DirectionalLight; grid: THREE.GridHelper; poses: Map<string, Pose>; bodies: Map<string, Body>; items: Map<string, THREE.Object3D>; kinds: Map<string, Kind>; models: Map<string, { src: string; name: string }>; draw: () => void; save: () => void } | null>(null);
+  const [list, setList] = useState<Array<{ id: string; kind: Kind; name?: string }>>([]);
+  const file = useRef<HTMLInputElement>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [mode, setMode] = useState<"translate" | "rotate" | "scale">("translate");
   const [ratio, setRatio] = useState("16:9");
@@ -159,6 +184,7 @@ export function Stage3D() {
   const [moveSeconds, setMoveSeconds] = useState(4);
   const [running, setRunning] = useState<"" | "play" | "record">("");
   const [problem, setProblem] = useState("");
+  const [lost, setLost] = useState(false);
   const action = useAction();
   const [rw, rh] = ratio.split(":").map(Number) as [number, number];
 
@@ -196,9 +222,10 @@ export function Stage3D() {
     const kinds = new Map<string, Kind>();
     const poses = new Map<string, Pose>();
     const bodies = new Map<string, Body>();
+    const models = new Map<string, { src: string; name: string }>();
     const draw = () => renderer.render(scene, camera);
     const save = () => {
-      const data: Saved = { items: [...items.entries()].map(([id, o]) => ({ id, kind: kinds.get(id)!, p: o.position.toArray(), r: [o.rotation.x, o.rotation.y, o.rotation.z], s: o.scale.toArray(), ...(poses.has(id) ? { pose: poses.get(id)!, body: bodies.get(id)! } : {}) })), path: pathRef.current, camera: { p: camera.position.toArray(), t: orbit.target.toArray(), fov: camera.fov }, sun: { azimuth: sunLight.userData.azimuth ?? 40, height: sunLight.userData.height ?? 50 } };
+      const data: Saved = { items: [...items.entries()].map(([id, o]) => ({ id, kind: kinds.get(id)!, p: o.position.toArray(), r: [o.rotation.x, o.rotation.y, o.rotation.z], s: o.scale.toArray(), ...(poses.has(id) ? { pose: poses.get(id)!, body: bodies.get(id)! } : {}), ...(models.get(id) ?? {}) })), path: pathRef.current, camera: { p: camera.position.toArray(), t: orbit.target.toArray(), fov: camera.fov }, sun: { azimuth: sunLight.userData.azimuth ?? 40, height: sunLight.userData.height ?? 50 } };
       try {
         localStorage.setItem(KEY, JSON.stringify(data));
       } catch {
@@ -221,7 +248,7 @@ export function Stage3D() {
     };
     const observer = new ResizeObserver(resize);
     observer.observe(host);
-    three.current = { renderer, scene, camera, orbit, gizmo, sun: sunLight, grid, poses, bodies, items, kinds, draw, save };
+    three.current = { renderer, scene, camera, orbit, gizmo, sun: sunLight, grid, poses, bodies, items, kinds, models, draw, save };
 
     // 上次摆的场景。没有就放一个人偶。
     let saved: Saved | null = null;
@@ -231,11 +258,28 @@ export function Stage3D() {
       saved = null;
     }
     for (const item of saved?.items ?? [{ id: "a", kind: "figure" as Kind, p: [0, 0, 0], r: [0, 0, 0], s: [1, 1, 1] }]) {
-      if (!isStageKind(item.kind)) continue;
-      const itemPose = readPose(item.pose);
-      const itemBody = readBody(item.body);
-      const object = make(item.kind, itemPose, itemBody);
-      if (item.kind === "figure") (poses.set(item.id, itemPose), bodies.set(item.id, itemBody));
+      let object: THREE.Object3D;
+      if (item.kind === "model") {
+        // 导入的模型：先放一个空组占住位置，读完再把模型放进去。读不出来（文件被删了）就放一个线框方块提醒。
+        if (typeof item.src !== "string" || !item.src.startsWith("/media/")) continue;
+        const holder = new THREE.Group();
+        const src = item.src;
+        models.set(item.id, { src, name: typeof item.name === "string" ? item.name.slice(0, 40) : "模型" });
+        loadModel(src)
+          .then((loaded) => (holder.add(...loaded.children), draw()))
+          .catch(() => {
+            holder.add(new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.6, 0.6).translate(0, 0.3, 0), new THREE.MeshBasicMaterial({ color: 0xd9534f, wireframe: true })));
+            setLost(true);
+            draw();
+          });
+        object = holder;
+      } else {
+        if (!isStageKind(item.kind)) continue;
+        const itemPose = readPose(item.pose);
+        const itemBody = readBody(item.body);
+        object = make(item.kind, itemPose, itemBody);
+        if (item.kind === "figure") (poses.set(item.id, itemPose), bodies.set(item.id, itemBody));
+      }
       object.position.fromArray(item.p);
       object.rotation.set(item.r[0] ?? 0, item.r[1] ?? 0, item.r[2] ?? 0);
       object.scale.fromArray(item.s);
@@ -252,7 +296,7 @@ export function Stage3D() {
     pathRef.current = readPath(saved?.path);
     setPath(pathRef.current);
     orbit.update();
-    setList([...kinds.entries()].map(([id, kind]) => ({ id, kind })));
+    setList([...kinds.entries()].map(([id, kind]) => ({ id, kind, name: models.get(id)?.name })));
     resize();
     return () => {
       observer.disconnect();
@@ -288,7 +332,30 @@ export function Stage3D() {
     t.save();
   }, [fov, sun]);
 
-  const add = (kind: Kind) => {
+  /** 导入自己的 .glb：传到本机媒体目录，读出来放在镜头看着的地方。 */
+  const importModel = (picked: File) =>
+    action.run(async () => {
+      const t = three.current;
+      if (!t) return;
+      if (!/\.glb$/i.test(picked.name)) throw new Error("只支持 .glb（二进制的 glTF）。.gltf 带着外部贴图文件，浏览器里没法一起传，先在建模软件里导出成 .glb。");
+      const saved = await upload(picked);
+      if (saved.kind !== "model") throw new Error("这个文件不是 .glb 模型。");
+      const object = await loadModel(saved.url).catch((error: unknown) => {
+        throw new Error(`模型传上去了，但读不出来：${error instanceof Error ? error.message : String(error)}`);
+      });
+      const id = Math.random().toString(36).slice(2, 8);
+      const name = picked.name.replace(/\.glb$/i, "").slice(0, 40) || "模型";
+      object.position.set(t.orbit.target.x, 0, t.orbit.target.z);
+      t.scene.add(object);
+      t.items.set(id, object);
+      t.kinds.set(id, "model");
+      t.models.set(id, { src: saved.url, name });
+      setList((l) => [...l, { id, kind: "model", name }]);
+      setSelected(id);
+      t.draw();
+      t.save();
+    });
+  const add = (kind: Exclude<Kind, "model">) => {
     const t = three.current;
     if (!t) return;
     const id = Math.random().toString(36).slice(2, 8);
@@ -313,6 +380,7 @@ export function Stage3D() {
     t.kinds.delete(selected);
     t.poses.delete(selected);
     t.bodies.delete(selected);
+    t.models.delete(selected);
     setList((l) => l.filter((x) => x.id !== selected));
     setSelected(null);
     t.save();
@@ -464,6 +532,12 @@ export function Stage3D() {
       setShots((list) => list.map((x) => (x.url === shot.url ? { ...x, saved: true } : x)));
     });
 
+  const keepMove = (shot: { url: string; seconds?: number }) =>
+    action.run(async () => {
+      await call("POST", "/api/assets", { projectId: project!.id, kind: "video", name: `运镜 ${new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}`, description: "3D 导演台录的运镜：只表示镜头怎么动、从哪拍到哪，人偶和方块不是要拍的内容。", video: shot.url, seconds: shot.seconds });
+      setShots((list) => list.map((x) => (x.url === shot.url ? { ...x, saved: true } : x)));
+    });
+
   if (!state || !project) return <main className="lab" aria-busy="true" />;
   return (
     <main className="lab">
@@ -471,11 +545,25 @@ export function Stage3D() {
         <section className="card">
           <div className="row between">
             <div className="row">
-              {(Object.keys(KIND_LABEL) as Kind[]).map((kind) => (
+              {(Object.keys(KIND_LABEL) as StageKind[]).map((kind) => (
                 <button key={kind} type="button" className="btn sm" onClick={() => add(kind)}>
                   + {KIND_LABEL[kind]}
                 </button>
               ))}
+              <button type="button" className="btn sm" disabled={action.busy || !!problem} title="导入自己的 .glb 模型，最多 50MB" onClick={() => file.current?.click()}>
+                导入模型
+              </button>
+              <input
+                ref={file}
+                type="file"
+                accept=".glb,model/gltf-binary"
+                hidden
+                onChange={(e) => {
+                  const picked = e.target.files?.[0];
+                  e.target.value = "";
+                  if (picked) void importModel(picked);
+                }}
+              />
               <button type="button" className="btn quiet sm" disabled={!selected} onClick={remove}>
                 删掉选中的
               </button>
@@ -535,10 +623,11 @@ export function Stage3D() {
           <div className="row">
             {list.map((item, i) => (
               <button key={item.id} type="button" className={`pill${item.id === selected ? " on" : ""}`} aria-pressed={item.id === selected} onClick={() => setSelected(item.id === selected ? null : item.id)}>
-                {KIND_LABEL[item.kind]} {i + 1}
+                {item.kind === "model" ? item.name ?? "模型" : KIND_LABEL[item.kind]} {i + 1}
               </button>
             ))}
           </div>
+          {lost && <span className="meta">有导入的模型读不出来了（文件可能被删了），场景里先用红色线框方块占着位置。</span>}
           <span className="meta">拖动空白处转镜头，滚轮推拉，右键拖动平移。点下面的名字选中一样东西，再拖它身上的箭头。你看到的画面就是拍下来的画面。场景记在这个浏览器里。</span>
         </section>
       </div>
@@ -646,9 +735,14 @@ export function Stage3D() {
             <div className="row">
               <span className="tag">{shot.kind === "move" ? "运镜" : shot.kind === "depth" ? "深度图" : "参考帧"}</span>
               {shot.kind === "move" ? (
-                <Link className="btn sm" to={`/story/video?video=${encodeURIComponent(shot.url)}&seconds=${shot.seconds ?? 5}&tool=motion`}>
-                  拿去当运镜参考
-                </Link>
+                <>
+                  <Link className="btn sm" to={`/story/video?video=${encodeURIComponent(shot.url)}&seconds=${shot.seconds ?? 5}&tool=motion`}>
+                    拿去当运镜参考
+                  </Link>
+                  <button type="button" className="btn sm" disabled={action.busy || shot.saved} onClick={() => void keepMove(shot)}>
+                    {shot.saved ? "已经在资产库里" : "存成视频资产"}
+                  </button>
+                </>
               ) : (
                 <button type="button" className="btn sm" disabled={action.busy || shot.saved} onClick={() => void keep(shot)}>
                   {shot.saved ? "已经在资产库里" : "存成资产"}
@@ -660,7 +754,7 @@ export function Stage3D() {
             </div>
           </article>
         ))}
-        <div className="notice">人偶和道具都是几何体拼的占位模型：人偶能摆姿势、改高矮胖瘦，没有手指和表情，不能导入你自己的模型。它的用处是把“谁站哪、什么姿势、镜头从哪拍怎么动、光从哪来”定下来；生成出来的画面像不像，取决于你用的模型认不认参考图。</div>
+        <div className="notice">人偶和道具都是几何体拼的占位模型：人偶能摆姿势、改高矮胖瘦，没有手指和表情。也可以导入你自己的 .glb 模型（最多 50MB，只放模型本身，不播它带的动画；尺寸明显不像米的会缩到 1.7 米高）；导入的文件存在本机，场景里记的是它的地址。它的用处是把“谁站哪、什么姿势、镜头从哪拍怎么动、光从哪来”定下来；生成出来的画面像不像，取决于你用的模型认不认参考图。</div>
       </aside>
     </main>
   );

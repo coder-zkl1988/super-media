@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { Link } from "react-router";
 import { CAMERA_MOVES, VIDEO_MODES, VIDEO_TOOLS, estimateCost, gate, selectModel, videoModeBlocked, videoToolBlocked, type Project, type VideoModeId } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState, type Uploaded } from "../api";
-import { AudioSlot, Helper, ImageList, ImageSlot } from "../pickers";
+import { AudioSlot, Helper, ImageList, ImageSlot, LookPicks } from "../pickers";
 import { ErrorNote, Money, Num, Seg, Switch } from "../ui";
 import { ResultCard } from "./QuickGenerate";
 
@@ -26,6 +26,7 @@ export function VideoGen() {
   const [modelId, setModelId] = useState("auto");
   const [rewrite, setRewrite] = useState(true);
   const [assetIds, setAssetIds] = useState<string[]>([]);
+  const [looks, setLooks] = useState<Record<string, string>>({});
   const action = useAction();
   if (!state || !project) return <main className="page" aria-busy="true" />;
 
@@ -71,6 +72,7 @@ export function VideoGen() {
         modelId,
         rewrite,
         assetIds: mode.id === "reference" ? assetIds : [],
+        looks: mode.id === "reference" ? looks : undefined,
         first: mode.inputs.includes("first") ? first : undefined,
         last: mode.inputs.includes("last") ? last : undefined,
         references: mode.inputs.includes("references") ? references : [],
@@ -129,6 +131,7 @@ export function VideoGen() {
                   </label>
                 ))}
               </div>
+              <LookPicks assets={characters} chosen={assetIds} looks={looks} onChange={setLooks} />
             </div>
           )}
           <div className="field">
