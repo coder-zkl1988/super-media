@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CATEGORY_LABEL, MODE_LABEL, describeCanvas, describeTimeline, handoffNotes, jianyingDraft, premiereXml, subtitleRows, timelineDuration, toSrt, type MediaFacts } from "@super-media/core";
 import type { ChatManager } from "./agent";
@@ -113,10 +113,21 @@ export class StorageManager {
       groups: GROUPS.map((g) => ({ id: g.id, label: g.label, count: files.filter((f) => f.group === g.id).length, bytes: sum(files.filter((f) => f.group === g.id)) })),
       orphans: { count: orphans.length, bytes: sum(orphans) },
       exports: { count: finished.length, bytes: finished.reduce((n, e) => n + (e.bytes ?? 0), 0) },
+      disk: this.disk(),
     };
   }
 
-  /** 清理。orphans：删掉没人用的文件。exports：删掉所有导出的成片和它们的记录。 */
+  /** 数据目录所在的盘还剩多少。读不出来（个别系统不支持）就不显示。 */
+  private disk(): { free: number; total: number } | null {
+    try {
+      const fs = statfsSync(this.store.mediaDir);
+      return { free: fs.bavail * fs.bsize, total: fs.blocks * fs.bsize };
+    } catch {
+      return null;
+    }
+  }
+
+  /** 清理。orphans：删掉没人用的文件。exports：删掉所有导出的成片和它们的记录。proxies：删掉剪辑用的轻量副本（要的时候在时间线上再做）。 */
   clean(what: string): { removed: number; bytes: number } {
     let removed = 0;
     let bytes = 0;
@@ -136,7 +147,18 @@ export class StorageManager {
       }
       this.store.data.exports = [];
       this.store.save();
-    } else throw new RequestError("只能清“没人用的文件”或者“导出的成片”。");
+    } else if (what === "proxies") {
+      if (this.store.data.proxies.some((p) => p.status === "running")) throw new RequestError("轻量副本还在做，等它做完再清。");
+      for (const proxy of this.store.data.proxies) {
+        if (!proxy.url) continue;
+        const file = join(this.store.mediaDir, proxy.url.slice("/media/".length));
+        if (existsSync(file)) bytes += statSync(file).size;
+        rmSync(file, { force: true });
+        removed += 1;
+      }
+      this.store.data.proxies = [];
+      this.store.save();
+    } else throw new RequestError("只能清“没人用的文件”“导出的成片”或者“轻量副本”。");
     this.tasks.emit("change");
     return { removed, bytes };
   }

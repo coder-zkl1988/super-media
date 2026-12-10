@@ -58,6 +58,8 @@ import { RequestError, type TaskManager } from "./tasks";
 const id = () => randomUUID().slice(0, 8);
 const UNDO_DEPTH = 50;
 const MAX_VERSIONS = 30;
+/** 改动时，离上一版超过这么久就先自动留一版（设计稿：每 10 分钟自动存一版）。 */
+const AUTO_VERSION_MS = 10 * 60 * 1000;
 
 export interface ExportRecord {
   id: string;
@@ -211,6 +213,7 @@ export class TimelineManager {
   apply(timelineId: string, input: unknown): Timeline {
     const timeline = this.find(timelineId);
     const ops = this.prepare(timelineId, input);
+    this.autoVersion(timeline);
     const next = applyTimelineOps(timeline, ops, new Date().toISOString());
     const past = this.history.get(timelineId) ?? [];
     past.push({ tracks: timeline.tracks, clips: timeline.clips, range: timeline.range ?? null, markers: timeline.markers ?? [], buses: timeline.buses ?? [] });
@@ -250,6 +253,19 @@ export class TimelineManager {
   }
 
   // ---- 版本 ----
+
+  /**
+   * 每 10 分钟自动留一版：要改的时候，离最近一版（没有版本就是建好的时候）超过 10 分钟，先把改之前的样子存下来。
+   * 空时间线不留；和最近一版一模一样也不留。存满了先挤掉最旧的自动留底（见 saveVersion）。
+   */
+  private autoVersion(timeline: Timeline): void {
+    const last = timeline.versions[0];
+    if (Date.now() - Date.parse(last?.at ?? timeline.createdAt) < AUTO_VERSION_MS) return;
+    if (!timeline.clips.length) return;
+    if (last && JSON.stringify([last.tracks, last.clips]) === JSON.stringify([timeline.tracks, timeline.clips])) return;
+    const now = new Date();
+    this.saveVersion(timeline.id, `${now.getHours()}:${String(now.getMinutes()).padStart(2, "0")} 自动存的`, "auto");
+  }
 
   saveVersion(timelineId: string, name: string, kind: TimelineVersion["kind"] = "manual"): Timeline {
     const timeline = this.find(timelineId);

@@ -1690,7 +1690,9 @@ function ExportPanel({ timeline, state }: { timeline: Timeline; state: AppState 
       {mine.map((record) => (
         <ExportRow key={record.id} record={record} />
       ))}
-      <p className="meta">一次出多个画幅、平台预设、把字幕单独导出、导出成别的剪辑软件的工程，放在第 8 阶段。</p>
+      <p className="meta">
+        一次按几个平台各导一份、自己的编码预设、发布包、字幕和别的剪辑软件的工程文件，在<Link to="/edit/delivery">交付</Link>里。
+      </p>
     </div>
   );
 }
@@ -1791,7 +1793,7 @@ export function Versions({ timeline }: { timeline: Timeline }) {
           </div>
         </div>
       ))}
-      <p className="meta">每隔一段时间自动存还没做。</p>
+      <p className="meta">一直在改的话，每 10 分钟自动留一版（标着“自动”），留的是改之前的样子。</p>
     </div>
   );
 }

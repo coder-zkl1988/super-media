@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { CATEGORY_LABEL, TASK_KIND_LABEL, queueAhead, type ModelRecord, type Preference, type Settings, type Task } from "@super-media/core";
+import { CATEGORY_LABEL, TASK_KIND_LABEL, queueAhead, spentOnDay, type ModelRecord, type Preference, type Settings, type Task } from "@super-media/core";
 import { call, useAction, useApp } from "../api";
 import { ErrorNote, Money, Num, Seg, StatusTag } from "../ui";
 
@@ -140,10 +140,12 @@ export function Tasks() {
           </section>
         )}
         <section className="card">
-          <h2>本月花了</h2>
+          <h2>今天花了</h2>
+          <span className="num" style={{ fontSize: 28.5, lineHeight: 1 }}>¥{spentOnDay(state.tasks, new Date()).toFixed(2)}</span>
           <div className="row" style={{ alignItems: "baseline", gap: 6 }}>
-            <span className="num" style={{ fontSize: 28.5, lineHeight: 1 }}>¥{state.spent.toFixed(2)}</span>
-            <span className="num" style={{ fontSize: 15.5, color: "var(--text-2)" }}>{state.settings.monthlyBudget === null ? "没设预算" : `/ ¥${state.settings.monthlyBudget}`}</span>
+            <span className="meta">本月</span>
+            <span className="num">¥{state.spent.toFixed(2)}</span>
+            <span className="num" style={{ color: "var(--text-2)" }}>{state.settings.monthlyBudget === null ? "（没设预算）" : `/ ¥${state.settings.monthlyBudget}`}</span>
           </div>
           <p className="meta">
             没成功和取消的任务不计花费。共 <Num>{state.tasks.length}</Num> 个任务。

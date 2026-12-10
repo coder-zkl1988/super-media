@@ -38,6 +38,8 @@ import { Stage, subtitleOps, type Playback } from "./Finish";
 export function MotionPage() {
   const [params] = useSearchParams();
   const special = params.get("part") === "special";
+  // 从快速生成的“贴网址或设计稿”过来：直接打开“贴一个网址”。
+  const page = params.get("part") === "page";
   return (
     <Stage
       title="动效"
@@ -45,7 +47,7 @@ export function MotionPage() {
       below={(ctx) => (
         <>
           <MotionOnTimeline timeline={ctx.timeline} />
-          <Sources timeline={ctx.timeline} state={ctx.state} play={ctx.play} />
+          <Sources timeline={ctx.timeline} state={ctx.state} play={ctx.play} page={page} />
         </>
       )}
     >
@@ -567,11 +569,11 @@ function Planned({ blocks, timeline, play, onDone }: { blocks: PlannedBlock[]; t
   );
 }
 
-function Sources({ timeline, state, play }: { timeline: Timeline; state: AppState; play: Playback }) {
+function Sources({ timeline, state, play, page }: { timeline: Timeline; state: AppState; play: Playback; page: boolean }) {
   return (
     <section className="card" aria-label="别的来源也能变成动效">
       <span className="name">别的来源也能变成动效</span>
-      <FromPage timeline={timeline} play={play} />
+      <FromPage timeline={timeline} play={play} open={page} />
       <FromReference state={state} />
       <FromSlides />
       <FromDiff timeline={timeline} play={play} />
@@ -579,12 +581,16 @@ function Sources({ timeline, state, play }: { timeline: Timeline; state: AppStat
   );
 }
 
-function FromPage({ timeline, play }: { timeline: Timeline; play: Playback }) {
+function FromPage({ timeline, play, open }: { timeline: Timeline; play: Playback; open: boolean }) {
   const [url, setUrl] = useState("");
+  const box = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    if (open) box.current?.scrollIntoView({ block: "center" });
+  }, [open]);
   const [result, setResult] = useState<{ info: { title: string; description: string; points: string[]; site: string }; blocks: PlannedBlock[] } | null>(null);
   const action = useAction();
   return (
-    <details className="source">
+    <details className="source" ref={box} open={open || undefined}>
       <summary>贴一个网址，做成产品介绍</summary>
       <form
         className="row"
