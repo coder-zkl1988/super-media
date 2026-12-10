@@ -438,7 +438,16 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
   // ---- 画布 ----
 
   on("POST", "/api/canvases", ({ body }) => canvases.create(text(asObject(body).projectId), text(asObject(body).title)));
-  on("PATCH", "/api/canvases/:id", ({ params, body }) => canvases.rename(params.id!, text(asObject(body).title)));
+  on("PATCH", "/api/canvases/:id", ({ params, body }) => {
+    const input = asObject(body);
+    return typeof input.background === "string" ? canvases.setBackground(params.id!, input.background) : canvases.rename(params.id!, text(input.title));
+  });
+  on("POST", "/api/canvases/import", ({ body }) => canvases.import(text(asObject(body).projectId), asObject(body).data));
+  on("GET", "/api/canvases/:id/export", ({ params }) => canvases.export(params.id!));
+  on("POST", "/api/canvases/:id/paste", ({ params, body }) => {
+    const input = asObject(body);
+    return canvases.paste(params.id!, input.clip, { x: typeof input.x === "number" ? input.x : 80, y: typeof input.y === "number" ? input.y : 80 });
+  });
   on("DELETE", "/api/canvases/:id", ({ params }) => {
     canvases.remove(params.id!);
     // 画布没了，它的助手对话也跟着删，不留一段连不上画布的对话。
