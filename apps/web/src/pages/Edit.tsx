@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { Link } from "react-router";
-import { KEY_LABEL, KEY_PROPS, TRANSITION_LABEL, isGraded, speedOf, timelineDuration, valueAt, visibleAt, type ChatSession, type Grade, type Clip, type KeyProp, type Timeline, type Track } from "@super-media/core";
+import { KEY_LABEL, KEY_PROPS, TRANSITION_LABEL, isGraded, speedOf, timelineDuration, valueAt, visibleAt, type ChatSession, type Grade, type Clip, type KeyProp, type Marker, type Timeline, type Track } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState, type ExportRecord } from "../api";
 import { ErrorNote, Icon, Num, Seg, Sticker } from "../ui";
 import { Thread } from "./Lab";
@@ -8,6 +8,14 @@ import { Thread } from "./Lab";
 const TIMELINE_KEY = "super-media.timeline";
 export const fmt = (s: number) => `${String(Math.floor(s / 60)).padStart(2, "0")}:${(s % 60).toFixed(2).padStart(5, "0")}`;
 type Ops = (list: unknown[]) => Promise<boolean>;
+/** 修剪工具。选择：各动各的；波纹：后面的跟着挪；滚动：挪两个片段之间的剪辑点；滑移：夹在中间的片段挪位置，前后跟着伸缩。 */
+type Tool = "select" | "ripple" | "roll" | "slide";
+const TOOL_HINT: Record<Tool, string> = {
+  select: "拖片段挪位置，拖两头修剪，各动各的。",
+  ripple: "拖片段的头或尾：它变长变短，同一条轨后面的片段跟着挪，不留空。",
+  roll: "拖两个片段挨着的那条边：剪辑点左右挪，一个变长一个变短，总长不变。",
+  slide: "拖夹在中间的片段：它自己不变，前一个和后一个跟着伸缩。",
+};
 
 /** 把一段文字画成一张透明底的图。文字片段就是这张图，预览和导出用的是同一张，所以两边一定一样。 */
 export async function renderText(text: NonNullable<Clip["text"]>, width: number, height: number): Promise<Blob> {
@@ -156,6 +164,7 @@ function Workspace({ timeline, timelines, state, onPick, onCreate }: { timeline:
   const [selected, setSelected] = useState<string[]>([]);
   const [pps, setPps] = useState(60);
   const [side, setSide] = useState<"clip" | "export" | "versions" | "assistant">("clip");
+  const [tool, setTool] = useState<Tool>("select");
   const action = useAction();
   const ops: Ops = (list) => action.run(() => call("POST", `/api/timelines/${timeline.id}/ops`, { ops: list }));
 
@@ -167,7 +176,19 @@ function Workspace({ timeline, timelines, state, onPick, onCreate }: { timeline:
     const targets = (selected.length ? timeline.clips.filter((c) => selected.includes(c.id)) : timeline.clips).filter((c) => !lockedTrack(c) && time > c.start + 0.1 && time < c.start + c.duration - 0.1);
     if (targets.length) void ops(targets.map((c) => ({ type: "split_clip", id: c.id, at: Math.round(time * 100) / 100 })));
   };
-  const remove = (ripple: boolean) => selected.length && void ops([{ type: "delete_clips", ids: selected, ripple }]);
+  const range = timeline.range ?? null;
+  const at = Math.round(time * 100) / 100;
+  // 选了片段就动片段；没选、但圈了入点出点，就动圈出来的那一段。
+  const remove = (ripple: boolean) => (selected.length ? void ops([{ type: "delete_clips", ids: selected, ripple }]) : range ? void ops([{ type: "remove_range", ripple }]) : undefined);
+  const setIn = () => void ops([{ type: "set_range", in: at, out: range && range.out > at + 0.1 ? range.out : Math.max(total, at + 1) }]);
+  const setOut = () => at > 0.1 && void ops([{ type: "set_range", in: range && range.in < at - 0.1 ? range.in : 0, out: at }]);
+  const addMarker = () => void ops([{ type: "add_marker", t: at }]);
+  /** 所有剪辑点（片段的头和尾），跳上一个、下一个用。 */
+  const cuts = useMemo(() => [...new Set([0, ...timeline.clips.flatMap((c) => [c.start, Math.round((c.start + c.duration) * 1000) / 1000])])].sort((a, b) => a - b), [timeline.clips]);
+  const jump = (dir: 1 | -1) => {
+    const next = dir === 1 ? cuts.find((c) => c > time + 0.005) : [...cuts].reverse().find((c) => c < time - 0.005);
+    if (next !== undefined) (setPlaying(false), setTime(next));
+  };
   const addText = () =>
     action.run(async () => {
       const text = { content: "在右边改这段文字", size: 64, color: "#ffffff", position: "bottom" as const };
@@ -188,11 +209,19 @@ function Workspace({ timeline, timelines, state, onPick, onCreate }: { timeline:
     } else if (e.key === "Delete" || e.key === "Backspace") {
       e.preventDefault();
       remove(e.shiftKey);
-    } else if (e.key.toLowerCase() === "s" && !e.ctrlKey && !e.metaKey) split();
-    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+    } else if (e.ctrlKey || e.metaKey || e.altKey) {
+      if (e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        void action.run(() => call("POST", `/api/timelines/${timeline.id}/undo`));
+      }
+    } else if (e.key.toLowerCase() === "s") split();
+    else if (e.key.toLowerCase() === "i") e.shiftKey ? void ops([{ type: "set_range", range: null }]) : setIn();
+    else if (e.key.toLowerCase() === "o") e.shiftKey ? void ops([{ type: "set_range", range: null }]) : setOut();
+    else if (e.key.toLowerCase() === "m") addMarker();
+    else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
       e.preventDefault();
-      void action.run(() => call("POST", `/api/timelines/${timeline.id}/undo`));
-    }
+      jump(e.key === "ArrowDown" ? 1 : -1);
+    } else if ("vbru".includes(e.key.toLowerCase()) && e.key.length === 1) setTool(({ v: "select", b: "ripple", r: "roll", u: "slide" } as const)[e.key.toLowerCase() as "v" | "b" | "r" | "u"]);
   };
 
   return (
@@ -241,11 +270,25 @@ function Workspace({ timeline, timelines, state, onPick, onCreate }: { timeline:
               <button type="button" className="btn sm" onClick={split} title="快捷键 S">
                 切开
               </button>
-              <button type="button" className="btn sm" disabled={!selected.length} onClick={() => remove(false)} title="快捷键 Delete">
+              <button type="button" className="btn sm" disabled={!selected.length && !range} onClick={() => remove(false)} title={selected.length ? "去掉选中的片段，留下空隙。快捷键 Delete" : "去掉入点到出点之间的内容，留下空隙"}>
                 提走
               </button>
-              <button type="button" className="btn sm" disabled={!selected.length} onClick={() => remove(true)} title="快捷键 Shift + Delete">
+              <button type="button" className="btn sm" disabled={!selected.length && !range} onClick={() => remove(true)} title={selected.length ? "去掉选中的片段，后面的往前合拢。快捷键 Shift + Delete" : "去掉入点到出点之间的内容，后面的往前合拢"}>
                 抽掉并合拢
+              </button>
+              <button type="button" className="btn sm" onClick={setIn} title="把入点设在播放头。快捷键 I">
+                设入点
+              </button>
+              <button type="button" className="btn sm" onClick={setOut} disabled={at <= 0.1} title="把出点设在播放头。快捷键 O">
+                设出点
+              </button>
+              {range && (
+                <button type="button" className="btn quiet sm" onClick={() => void ops([{ type: "set_range", range: null }])} title="快捷键 Shift + I">
+                  取消入出点
+                </button>
+              )}
+              <button type="button" className="btn sm" onClick={addMarker} title="在播放头加一个标记。快捷键 M">
+                + 标记
               </button>
               <button type="button" className="btn sm" disabled={!state.timelineUndo.includes(timeline.id) || action.busy} onClick={() => void action.run(() => call("POST", `/api/timelines/${timeline.id}/undo`))}>
                 撤销
@@ -260,13 +303,31 @@ function Workspace({ timeline, timelines, state, onPick, onCreate }: { timeline:
                 + 声音轨
               </button>
             </div>
+            <Seg
+              label="修剪工具"
+              value={tool}
+              onChange={setTool}
+              small
+              options={[
+                { value: "select", label: "选择", title: `${TOOL_HINT.select} 快捷键 V` },
+                { value: "ripple", label: "波纹", title: `${TOOL_HINT.ripple} 快捷键 B` },
+                { value: "roll", label: "滚动", title: `${TOOL_HINT.roll} 快捷键 R` },
+                { value: "slide", label: "滑移", title: `${TOOL_HINT.slide} 快捷键 U` },
+              ]}
+            />
             <label className="row" style={{ gap: 6 }}>
               <span className="meta">缩放</span>
               <input type="range" min={15} max={200} value={pps} onChange={(e) => setPps(Number(e.target.value))} />
             </label>
           </div>
           <ErrorNote error={action.error} />
-          <Tracks timeline={timeline} time={time} pps={pps} selected={selected} onSelect={setSelected} onSeek={(t) => (setPlaying(false), setTime(t))} ops={ops} />
+          {(tool !== "select" || range) && (
+            <span className="meta">
+              {tool !== "select" && TOOL_HINT[tool]}
+              {range && ` 入点 ${fmt(range.in)}，出点 ${fmt(range.out)}，圈了 ${(range.out - range.in).toFixed(2)} 秒。没选片段时，“提走”和“抽掉并合拢”动的是这一段（锁住的轨不动）。`}
+            </span>
+          )}
+          <Tracks timeline={timeline} time={time} pps={pps} tool={tool} selected={selected} onSelect={setSelected} onSeek={(t) => (setPlaying(false), setTime(t))} ops={ops} />
           {timeline.clips.length === 0 && <p className="muted">时间线是空的。从左边的素材里点“加到时间线”。</p>}
         </section>
       </div>
@@ -284,7 +345,7 @@ function Workspace({ timeline, timelines, state, onPick, onCreate }: { timeline:
             { value: "assistant", label: "助手" },
           ]}
         />
-        {side === "clip" && (clip ? <Inspector key={clip.id} clip={clip} timeline={timeline} time={time} ops={ops} /> : <Settings timeline={timeline} selected={selected.length} />)}
+        {side === "clip" && (clip ? <Inspector key={clip.id} clip={clip} timeline={timeline} time={time} ops={ops} /> : <Settings timeline={timeline} selected={selected.length} ops={ops} onSeek={(t) => (setPlaying(false), setTime(t))} />)}
         {side === "export" && <ExportPanel timeline={timeline} state={state} />}
         {side === "versions" && <Versions timeline={timeline} />}
         {side === "assistant" && <Assistant timeline={timeline} state={state} selected={selected} />}
@@ -415,7 +476,7 @@ export function Preview({ timeline, time, playing }: { timeline: Timeline; time:
   );
 }
 
-function Tracks({ timeline, time, pps, selected, onSelect, onSeek, ops }: { timeline: Timeline; time: number; pps: number; selected: string[]; onSelect: (ids: string[]) => void; onSeek: (t: number) => void; ops: Ops }) {
+function Tracks({ timeline, time, pps, tool, selected, onSelect, onSeek, ops }: { timeline: Timeline; time: number; pps: number; tool: Tool; selected: string[]; onSelect: (ids: string[]) => void; onSeek: (t: number) => void; ops: Ops }) {
   const [drag, setDrag] = useState<{ id: string; start: number; duration: number; trackId: string } | null>(null);
   useEffect(() => setDrag(null), [timeline.revision]);
   const total = Math.max(10, timelineDuration(timeline) + 5);
@@ -424,7 +485,7 @@ function Tracks({ timeline, time, pps, selected, onSelect, onSeek, ops }: { time
 
   /** 吸附：靠近别的片段的头尾、播放头或者 0 的时候贴上去。 */
   const snap = (value: number, self: string) => {
-    const points = [0, time, ...timeline.clips.filter((c) => c.id !== self).flatMap((c) => [c.start, c.start + c.duration])];
+    const points = [0, time, ...(timeline.markers ?? []).map((m) => m.t), ...(timeline.range ? [timeline.range.in, timeline.range.out] : []), ...timeline.clips.filter((c) => c.id !== self).flatMap((c) => [c.start, c.start + c.duration])];
     const near = points.find((p) => Math.abs(p - value) * pps < 8);
     return Math.max(0, Math.round((near ?? value) * 100) / 100);
   };
@@ -459,7 +520,13 @@ function Tracks({ timeline, time, pps, selected, onSelect, onSeek, ops }: { time
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
       if (!moved) return setDrag(null);
-      const op = mode === "move" ? { type: "move_clip", id: clip.id, start: next.start, trackId: next.trackId } : mode === "end" ? { type: "trim_clip", id: clip.id, edge: "end", to: next.start + next.duration } : { type: "trim_clip", id: clip.id, edge: "start", to: next.start };
+      const end = next.start + next.duration;
+      /** 同一条轨上紧挨在前面的那个片段：滚动一个片段的开头，其实是滚动它和前一个之间的剪辑点。 */
+      const before = timeline.clips.find((c) => c.trackId === clip.trackId && c.id !== clip.id && Math.abs(c.start + c.duration - clip.start) < 0.002);
+      let op: Record<string, unknown>;
+      if (mode === "move") op = tool === "slide" ? { type: "slide_clip", id: clip.id, start: next.start } : { type: "move_clip", id: clip.id, start: next.start, trackId: next.trackId };
+      else if (tool === "roll") op = mode === "end" ? { type: "roll_edit", id: clip.id, to: end } : { type: "roll_edit", id: before?.id ?? clip.id, to: next.start };
+      else op = { type: "trim_clip", id: clip.id, edge: mode, to: mode === "end" ? end : next.start, ...(tool === "ripple" ? { ripple: true } : {}) };
       void ops([op]).then((ok) => !ok && setDrag(null));
     };
     window.addEventListener("pointermove", move);
@@ -496,6 +563,12 @@ function Tracks({ timeline, time, pps, selected, onSelect, onSeek, ops }: { time
               </span>
             ))}
           </div>
+          {timeline.range && <div className="tl-range" style={{ left: timeline.range.in * pps, width: (timeline.range.out - timeline.range.in) * pps }} aria-hidden="true" />}
+          {(timeline.markers ?? []).map((m) => (
+            <button key={m.id} type="button" className="tl-marker" style={{ left: m.t * pps }} title={`${m.label} · ${fmt(m.t)}`} aria-label={`跳到标记 ${m.label}`} onPointerDown={(e) => e.stopPropagation()} onClick={() => onSeek(m.t)}>
+              {m.label}
+            </button>
+          ))}
           {timeline.tracks.map((track) => (
             <div key={track.id} className={`tl-lane ${track.kind}${track.off ? " off" : ""}${track.locked ? " locked" : ""}`} data-track={track.id} onPointerDown={() => onSelect([])}>
               {timeline.clips
@@ -731,7 +804,23 @@ function KeyRow({ prop, clip, local, inside, ops }: { prop: KeyProp; clip: Clip;
   );
 }
 
-function Settings({ timeline, selected }: { timeline: Timeline; selected: number }) {
+function MarkerRow({ marker, ops, onSeek }: { marker: Marker; ops: Ops; onSeek: (t: number) => void }) {
+  const [label, setLabel] = useState(marker.label);
+  useEffect(() => setLabel(marker.label), [marker.label]);
+  return (
+    <div className="row" style={{ gap: 6, flexWrap: "nowrap" }}>
+      <button type="button" className="btn quiet sm" onClick={() => onSeek(marker.t)} title="跳到这里">
+        <Num>{fmt(marker.t)}</Num>
+      </button>
+      <input className="input sm" style={{ flex: 1, minWidth: 0 }} aria-label={`标记 ${fmt(marker.t)} 的名字`} value={label} onChange={(e) => setLabel(e.target.value)} onBlur={() => label.trim() && label !== marker.label && void ops([{ type: "update_marker", id: marker.id, label }])} onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()} />
+      <button type="button" className="mini" title="删掉这个标记" aria-label={`删掉标记 ${marker.label}`} onClick={() => void ops([{ type: "remove_marker", id: marker.id }])}>
+        <Sticker name="trash" size={22} />
+      </button>
+    </div>
+  );
+}
+
+function Settings({ timeline, selected, ops, onSeek }: { timeline: Timeline; selected: number; ops: Ops; onSeek: (t: number) => void }) {
   const [title, setTitle] = useState(timeline.title);
   useEffect(() => setTitle(timeline.title), [timeline.title]);
   const action = useAction();
@@ -767,6 +856,9 @@ function Settings({ timeline, selected }: { timeline: Timeline; selected: number
         </label>
       </div>
       <span className="meta">换画幅不会重新构图：素材按原来的比例放进新画面，放不满的地方是黑的。</span>
+      <div className="hr" />
+      <span className="sec-title">标记</span>
+      {(timeline.markers ?? []).length === 0 ? <span className="meta">还没有标记。把播放头挪到要记的地方，按 M。标记能吸附，助手也看得见。</span> : (timeline.markers ?? []).map((m) => <MarkerRow key={m.id} marker={m} ops={ops} onSeek={onSeek} />)}
       <button type="button" className="btn quiet sm" style={{ alignSelf: "flex-start" }} onClick={() => window.confirm(`删除时间线“${timeline.title}”？它的版本也会一起删掉，找不回来。素材和导出的文件不受影响。`) && void action.run(() => call("DELETE", `/api/timelines/${timeline.id}`))}>
         删除这条时间线
       </button>

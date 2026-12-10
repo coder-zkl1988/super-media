@@ -93,7 +93,7 @@ interface Job {
  * 界面上会直接说明要装什么。
  */
 export class TimelineManager {
-  private history = new Map<string, Array<Pick<Timeline, "tracks" | "clips">>>();
+  private history = new Map<string, Array<Pick<Timeline, "tracks" | "clips"> & Partial<Pick<Timeline, "range" | "markers">>>>();
   private jobs = new Map<string, ChildProcess>();
   ffmpeg: { available: boolean; version?: string } = { available: false };
 
@@ -176,7 +176,7 @@ export class TimelineManager {
     const ops = this.prepare(timelineId, input);
     const next = applyTimelineOps(timeline, ops, new Date().toISOString());
     const past = this.history.get(timelineId) ?? [];
-    past.push({ tracks: timeline.tracks, clips: timeline.clips });
+    past.push({ tracks: timeline.tracks, clips: timeline.clips, range: timeline.range ?? null, markers: timeline.markers ?? [] });
     this.history.set(timelineId, past.slice(-UNDO_DEPTH));
     Object.assign(timeline, next);
     this.changed();
@@ -195,9 +195,12 @@ export class TimelineManager {
     return timeline;
   }
 
-  private restore(timeline: Timeline, state: Pick<Timeline, "tracks" | "clips">): void {
+  /** 撤销时入出点和标记也一起回去；恢复到存下的版本时没有这两样，就保持现在的。 */
+  private restore(timeline: Timeline, state: Pick<Timeline, "tracks" | "clips"> & Partial<Pick<Timeline, "range" | "markers">>): void {
     timeline.tracks = structuredClone(state.tracks);
     timeline.clips = structuredClone(state.clips);
+    if (state.range !== undefined) timeline.range = state.range;
+    if (state.markers !== undefined) timeline.markers = structuredClone(state.markers);
     timeline.revision += 1;
     timeline.updatedAt = new Date().toISOString();
     this.changed();
@@ -227,7 +230,7 @@ export class TimelineManager {
     // 恢复之前先把现在这版存下来，不会丢。
     this.saveVersion(timelineId, `恢复到“${version.name}”之前`, "auto");
     const past = this.history.get(timelineId) ?? [];
-    past.push({ tracks: timeline.tracks, clips: timeline.clips });
+    past.push({ tracks: timeline.tracks, clips: timeline.clips, range: timeline.range ?? null, markers: timeline.markers ?? [] });
     this.history.set(timelineId, past.slice(-UNDO_DEPTH));
     this.restore(timeline, version);
     return timeline;

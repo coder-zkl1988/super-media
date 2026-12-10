@@ -192,3 +192,79 @@ test("响度分两遍：先只混声音量一遍，再按差多少整体加减",
   assert.match(final, /anull,volume=5\.25dB,alimiter=limit=0\.841:level=false:attack=5:release=80,apad/);
   assert.match(renderPlan(t, (s) => s, "o.mp4", { ...size, gain: 99 }).args.join(" "), /volume=30dB/, "最多加 30 分贝，免得把底噪推成主角");
 });
+
+const row = (t: Timeline) => t.clips.filter((c) => c.trackId === "v1").sort((a, b) => a.start - b.start).map((c) => [c.id, c.start, c.duration, c.offset]);
+/** 三个挨着的片段，各 4 秒，各从素材的第 3 秒用起（素材 10 秒），前后都有余量。 */
+const three = () => run(blank(), [video("a", { duration: 4, offset: 3 }), video("b", { duration: 4, offset: 3 }), video("c", { duration: 4, offset: 3 })]);
+
+test("波纹修剪：剪短或拉长一头，后面的片段跟着挪，不留空也不重叠", () => {
+  let t = run(three(), [{ type: "trim_clip", id: "a", edge: "end", to: 3, ripple: true }]);
+  assert.deepEqual(row(t), [["a", 0, 3, 3], ["b", 3, 4, 3], ["c", 7, 4, 3]]);
+  // 剪 b 的开头：b 留在原地，从素材更晚的地方开始，变短 1 秒；c 往前 1 秒。a 不动。
+  t = run(t, [{ type: "trim_clip", id: "b", edge: "start", to: 4, ripple: true }]);
+  assert.deepEqual(row(t), [["a", 0, 3, 3], ["b", 3, 3, 4], ["c", 6, 4, 3]]);
+  // 往回拉开头：b 变长，c 往后。最多拉到素材的第 0 秒。
+  t = run(t, [{ type: "trim_clip", id: "b", edge: "start", to: -100, ripple: true }]);
+  assert.deepEqual(row(t), [["a", 0, 3, 3], ["b", 3, 7, 0], ["c", 10, 4, 3]]);
+  // 不带 ripple 的老行为不变：后面的不动。
+  t = run(three(), [{ type: "trim_clip", id: "a", edge: "end", to: 3 }]);
+  assert.deepEqual(row(t), [["a", 0, 3, 3], ["b", 4, 4, 3], ["c", 8, 4, 3]]);
+});
+
+test("滚动：剪辑点左右挪，两边一长一短，总长不变，受两边素材余量限制", () => {
+  let t = run(three(), [{ type: "roll_edit", id: "a", to: 5 }]);
+  assert.deepEqual(row(t), [["a", 0, 5, 3], ["b", 5, 3, 4], ["c", 8, 4, 3]]);
+  // a 的素材只剩到第 7 秒（10 − 3），再往右最多到 7。
+  t = run(three(), [{ type: "roll_edit", id: "a", to: 99 }]);
+  assert.deepEqual(row(t).slice(0, 2), [["a", 0, 7, 3], ["b", 7, 1, 6]]);
+  // 往左：b 的素材前面只有 3 秒余量，剪辑点最多退到 1。
+  t = run(three(), [{ type: "roll_edit", id: "a", to: 0 }]);
+  assert.deepEqual(row(t).slice(0, 2), [["a", 0, 1, 3], ["b", 1, 7, 0]]);
+  assert.equal(timelineDuration(t), 12);
+  assert.throws(() => run(three(), [{ type: "roll_edit", id: "c", to: 9 }]), /没有紧挨着的片段/);
+});
+
+test("滑移：中间的片段挪位置，自己不变，前后的片段跟着伸缩", () => {
+  let t = run(three(), [{ type: "slide_clip", id: "b", start: 5 }]);
+  assert.deepEqual(row(t), [["a", 0, 5, 3], ["b", 5, 4, 3], ["c", 9, 3, 4]]);
+  t = run(three(), [{ type: "slide_clip", id: "b", start: 2 }]);
+  assert.deepEqual(row(t), [["a", 0, 2, 3], ["b", 2, 4, 3], ["c", 6, 6, 1]]);
+  // 往左最多 3 秒（c 的素材前面只有 3 秒），往右最多 3 秒（a 的素材后面只有 3 秒）。
+  assert.deepEqual(row(run(three(), [{ type: "slide_clip", id: "b", start: 0 }]))[1], ["b", 1, 4, 3]);
+  assert.deepEqual(row(run(three(), [{ type: "slide_clip", id: "b", start: 99 }]))[1], ["b", 7, 4, 3]);
+  assert.throws(() => run(three(), [{ type: "slide_clip", id: "a", start: 1 }]), /前后都紧挨着/);
+});
+
+test("入点出点：提走留空，抽掉合拢；跨着的片段切开，锁住的轨不动", () => {
+  let t = run(three(), [{ type: "add_clip", kind: "audio", id: "m", src: "/media/m.mp3", sourceDuration: 30, duration: 12, trackId: "a2" }, { type: "update_track", id: "a2", locked: true }, { type: "set_range", in: 6, out: 2 }]);
+  assert.deepEqual(t.range, { in: 2, out: 6 });
+  // 提走：2 到 6 秒空出来。a 剩前 2 秒，b 剩后 2 秒，位置不变。
+  const lifted = run(t, [{ type: "remove_range", ripple: false }]);
+  assert.deepEqual(row(lifted), [["a", 0, 2, 3], ["b", 6, 2, 5], ["c", 8, 4, 3]]);
+  assert.deepEqual(lifted.range, { in: 2, out: 6 });
+  // 抽掉：后面的往前 4 秒，入出点清掉。锁住的音乐轨原样。
+  const cut = run(t, [{ type: "add_marker", t: 3, label: "要删的" }, { type: "add_marker", t: 9, label: "高潮" }, { type: "remove_range", ripple: true }]);
+  assert.deepEqual(row(cut), [["a", 0, 2, 3], ["b", 2, 2, 5], ["c", 4, 4, 3]]);
+  assert.equal(cut.range, null);
+  assert.deepEqual(cut.markers!.map((m) => [m.label, m.t]), [["高潮", 5]]);
+  assert.deepEqual(cut.clips.filter((c) => c.id === "m").map((c) => [c.start, c.duration]), [[0, 12]]);
+  // 一个片段整个跨过这一段：切成两半，后一半拿到新编号，素材起点接得上。
+  const one = run(run(blank(), [video("long", { duration: 10 })]), [{ type: "remove_range", from: 4, to: 6, ripple: true }]);
+  const parts = row(one);
+  assert.deepEqual(parts.map((p) => p.slice(1)), [[0, 4, 0], [4, 4, 6]]);
+  assert.notEqual(parts[1]![0], "long");
+  assert.throws(() => run(t, [{ type: "remove_range", ripple: true, trackIds: ["a2"] }]), /锁住了/);
+  assert.throws(() => run(blank(), [{ type: "remove_range", ripple: true }]), /先设好入点和出点/);
+});
+
+test("标记：按时间排好，能改名、挪位置、删掉，也写进给助手看的说明里", () => {
+  let t = run(three(), [{ type: "add_marker", id: "m2", t: 8, label: "片尾" }, { type: "add_marker", id: "m1", t: 3 }]);
+  assert.deepEqual(t.markers, [{ id: "m1", t: 3, label: "标记" }, { id: "m2", t: 8, label: "片尾" }]);
+  t = run(t, [{ type: "update_marker", id: "m1", t: 10, label: "高潮" }]);
+  assert.deepEqual(t.markers!.map((m) => m.id), ["m2", "m1"]);
+  assert.match(describeTimeline(t), /标记：m2 在 8 秒「片尾」；m1 在 10 秒「高潮」/);
+  assert.match(describeTimelineOps(t, normalizeTimelineOps(t, [{ type: "roll_edit", id: "a", to: 5 }, { type: "remove_range", from: 1, to: 2, ripple: true }], makeId)).join("\n"), /剪辑点挪到第 5 秒\n去掉第 1 到 2 秒，后面的往前合拢/);
+  t = run(t, [{ type: "remove_marker", id: "m2" }]);
+  assert.equal(t.markers!.length, 1);
+  assert.throws(() => run(t, [{ type: "remove_marker", id: "nope" }]), /没有编号为 nope 的标记/);
+});

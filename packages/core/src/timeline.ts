@@ -133,6 +133,13 @@ export interface TimelineVersion {
   clips: Clip[];
 }
 
+/** 时间线上的一个标记：给自己或助手留的记号，比如“高潮”“这里换音乐”。 */
+export interface Marker {
+  id: string;
+  t: number;
+  label: string;
+}
+
 /** 一条审片意见，钉在时间线的某一秒上。 */
 export interface ReviewComment {
   id: string;
@@ -160,6 +167,9 @@ export interface Timeline {
   versions: TimelineVersion[];
   /** 审片意见。不算在撤销和版本里：恢复到旧版本时意见还在。 */
   comments?: ReviewComment[];
+  /** 入点和出点：圈出一段时间，提走、抽掉都只动这一段。没圈就没有。 */
+  range?: { in: number; out: number } | null;
+  markers?: Marker[];
   createdAt: string;
   updatedAt: string;
 }
@@ -173,7 +183,14 @@ export type TimelineOp =
   | { type: "add_clip"; clip: Clip }
   | { type: "update_clip"; id: string; patch: Partial<Pick<Clip, "name" | "volume" | "fadeIn" | "fadeOut" | "transition" | "mask" | "text" | "src" | "color">> }
   | { type: "move_clip"; id: string; start: number; trackId?: string }
-  | { type: "trim_clip"; id: string; edge: "start" | "end"; to: number }
+  | { type: "trim_clip"; id: string; edge: "start" | "end"; to: number; ripple?: boolean }
+  | { type: "roll_edit"; id: string; to: number }
+  | { type: "slide_clip"; id: string; start: number }
+  | { type: "set_range"; range: { in: number; out: number } | null }
+  | { type: "remove_range"; from: number; to: number; ripple: boolean; trackIds?: string[]; newIds: string[] }
+  | { type: "add_marker"; marker: Marker }
+  | { type: "update_marker"; id: string; t?: number; label?: string }
+  | { type: "remove_marker"; id: string }
   | { type: "slip_clip"; id: string; offset: number }
   | { type: "split_clip"; id: string; at: number; newId: string }
   | { type: "delete_clips"; ids: string[]; ripple?: boolean }
@@ -392,7 +409,40 @@ export function normalizeTimelineOps(timeline: Timeline, input: unknown, makeId:
         return { type: "move_clip", id: id(), start: finite(op.start) ? Math.max(0, round(op.start)) : fail("要写 start（秒）。"), trackId: str(op.trackId ?? op.track, 80) };
       case "trim_clip":
         if (op.edge !== "start" && op.edge !== "end") fail("edge 只能是 start 或 end。");
-        return { type: "trim_clip", id: id(), edge: op.edge as "start" | "end", to: finite(op.to) ? Math.max(0, round(op.to)) : fail("要写 to（时间线上的秒数）。") };
+        return { type: "trim_clip", id: id(), edge: op.edge as "start" | "end", to: finite(op.to) ? (op.ripple === true ? round(op.to) : Math.max(0, round(op.to))) : fail("要写 to（时间线上的秒数）。"), ...(op.ripple === true ? { ripple: true } : {}) };
+      case "roll_edit":
+        return { type: "roll_edit", id: id(), to: finite(op.to) ? Math.max(0, round(op.to)) : fail("要写 to（剪辑点挪到时间线上的第几秒）。") };
+      case "slide_clip":
+        return { type: "slide_clip", id: id(), start: finite(op.start) ? Math.max(0, round(op.start)) : fail("要写 start（秒）。") };
+      case "set_range": {
+        const r = (op.range === null ? null : ((op.range as Record<string, unknown> | undefined) ?? op)) as Record<string, unknown> | null;
+        if (r === null || (r.in === null && r.out === null)) return { type: "set_range", range: null };
+        if (!finite(r.in) || !finite(r.out)) fail("要写 in 和 out（秒），或者写 range: null 取消。");
+        const a = Math.max(0, round(Math.min(r.in as number, r.out as number)));
+        const b = round(Math.max(r.in as number, r.out as number));
+        if (b - a < MIN) fail(`入点和出点至少隔 ${MIN} 秒。`);
+        return { type: "set_range", range: { in: a, out: b } };
+      }
+      case "remove_range": {
+        const from = finite(op.from) ? op.from : (timeline.range?.in ?? fail("要写 from 和 to，或者先设好入点和出点。"));
+        const to = finite(op.to) ? op.to : (timeline.range?.out ?? fail("要写 from 和 to，或者先设好入点和出点。"));
+        if (to - from < MIN) fail(`要去掉的那段至少 ${MIN} 秒。`);
+        const trackIds = Array.isArray(op.trackIds) ? op.trackIds.filter((x): x is string => typeof x === "string").slice(0, 50) : undefined;
+        // 跨过这一段的片段会被切成两半，后一半要一个新编号；最多每个片段一个。
+        return { type: "remove_range", from: Math.max(0, round(from)), to: round(to), ripple: op.ripple === true, trackIds, newIds: timeline.clips.map(() => `clip-${makeId()}`) };
+      }
+      case "add_marker": {
+        const m = ((op.marker as Record<string, unknown> | undefined) ?? op) as Record<string, unknown>;
+        return { type: "add_marker", marker: { id: str(m.id, 80) || `mark-${makeId()}`, t: finite(m.t) ? Math.max(0, round(m.t)) : fail("要写 t（秒）。"), label: (str(m.label, 40) ?? "").trim() || "标记" } };
+      }
+      case "update_marker": {
+        const out: Extract<TimelineOp, { type: "update_marker" }> = { type: "update_marker", id: id() };
+        if (finite(op.t)) out.t = Math.max(0, round(op.t));
+        if (typeof op.label === "string" && op.label.trim()) out.label = op.label.trim().slice(0, 40);
+        return out;
+      }
+      case "remove_marker":
+        return { type: "remove_marker", id: id() };
       case "slip_clip":
         return { type: "slip_clip", id: id(), offset: finite(op.offset) ? Math.max(0, round(op.offset)) : fail("要写 offset（素材里的秒数）。") };
       case "split_clip":
@@ -419,6 +469,27 @@ export function applyTimelineOps(timeline: Timeline, ops: TimelineOp[], now: str
   let tracks = timeline.tracks;
   let clips = timeline.clips;
   let master: Pick<Timeline, "grade" | "loudness"> = { grade: timeline.grade, loudness: timeline.loudness };
+  let range = timeline.range ?? null;
+  let markers = timeline.markers ?? [];
+  /** 同一条轨上紧挨着的前一个和后一个片段（中间没有空隙才算）。 */
+  const neighbours = (clip: Clip) => {
+    const mine = clips.filter((c) => c.trackId === clip.trackId && c.id !== clip.id);
+    return {
+      prev: mine.find((c) => Math.abs(c.start + c.duration - clip.start) < 2e-3),
+      next: mine.find((c) => Math.abs(c.start - (clip.start + clip.duration)) < 2e-3),
+    };
+  };
+  /** 一个片段的结尾最远能拉到时间线上的第几秒，开头最早能拉到第几秒（受素材长度限制）。 */
+  const latestEnd = (c: Clip) => (c.sourceDuration ? c.start + (c.sourceDuration - c.offset) / speedOf(c) : Infinity);
+  const earliestStart = (c: Clip) => (c.sourceDuration ? Math.max(0, c.start - c.offset / speedOf(c)) : 0);
+  /** 把片段的开头挪到 to，结尾不动。 */
+  const withStart = (c: Clip, to: number): Clip => {
+    const end = c.start + c.duration;
+    const delta = to - c.start;
+    return { ...c, start: round(to), duration: round(end - to), offset: c.sourceDuration ? round(c.offset + delta * speedOf(c)) : 0, keys: clipKeys(c.keys, delta, end - to) };
+  };
+  /** 把片段的结尾挪到 to，开头不动。 */
+  const withEnd = (c: Clip, to: number): Clip => ({ ...c, duration: round(to - c.start), keys: clipKeys(c.keys, 0, to - c.start) });
   const track = (id: string): Track => tracks.find((t) => t.id === id) ?? fail(`没有编号为 ${id} 的轨道。`);
   const fail = (message: string): never => {
     throw new TimelineError(message);
@@ -471,21 +542,107 @@ export function applyTimelineOps(timeline: Timeline, ops: TimelineOp[], now: str
       case "trim_clip": {
         const clip = editable(op.id);
         const end = clip.start + clip.duration;
+        /** 波纹：这条轨上排在后面的片段跟着挪，保持彼此挨着。 */
+        const shiftAfter = (from: number, by: number) => {
+          if (!op.ripple || Math.abs(by) < 1e-6) return;
+          clips = clips.map((c) => (c.trackId === clip.trackId && c.id !== clip.id && c.start >= from - 2e-3 ? { ...c, start: round(Math.max(0, c.start + by)) } : c));
+        };
         if (op.edge === "end") {
-          const most = clip.sourceDuration ? clip.start + (clip.sourceDuration - clip.offset) / speedOf(clip) : Infinity;
-          const to = Math.min(op.to, most);
+          const to = Math.min(Math.max(op.to, 0), latestEnd(clip));
           if (to - clip.start < MIN) fail(`“${clip.name}”不能剪到比 ${MIN} 秒还短。`);
-          put({ ...clip, duration: round(to - clip.start), keys: clipKeys(clip.keys, 0, to - clip.start) });
+          put(withEnd(clip, to));
+          shiftAfter(end, to - end);
+        } else if (op.ripple) {
+          // 波纹剪开头：片段留在原地，从素材里更晚（或更早）的地方开始，变短（或变长），后面的跟着挪。
+          // 片段不挪位置，所以往回拉只受素材开头的限制，可以“拉到”比 0 秒还早的地方。
+          const to = Math.max(op.to, clip.sourceDuration ? clip.start - clip.offset / speedOf(clip) : clip.start - 3600);
+          if (end - to < MIN) fail(`“${clip.name}”不能剪到比 ${MIN} 秒还短。`);
+          const trimmed = withStart(clip, to);
+          put({ ...trimmed, start: clip.start });
+          shiftAfter(end, clip.start - to);
         } else {
           // 往前拉开头，最多拉到素材的第 0 秒；图片和文字没有这个限制。
-          const least = clip.sourceDuration ? clip.start - clip.offset / speedOf(clip) : 0;
-          const to = Math.max(op.to, least, 0);
+          const to = Math.max(op.to, earliestStart(clip), 0);
           if (end - to < MIN) fail(`“${clip.name}”不能剪到比 ${MIN} 秒还短。`);
-          const delta = to - clip.start;
-          put({ ...clip, start: round(to), duration: round(end - to), offset: clip.sourceDuration ? round(clip.offset + delta * speedOf(clip)) : 0, keys: clipKeys(clip.keys, delta, end - to) });
+          put(withStart(clip, to));
         }
         break;
       }
+      case "roll_edit": {
+        // 滚动：两个挨着的片段之间那个剪辑点左右挪，一个变长一个变短，总长不变。
+        const left = editable(op.id);
+        const right = neighbours(left).next ?? fail(`“${left.name}”后面没有紧挨着的片段，没有剪辑点可以滚动。`);
+        editable(right.id);
+        const lo = Math.max(left.start + MIN, earliestStart(right));
+        const hi = Math.min(right.start + right.duration - MIN, latestEnd(left));
+        if (lo > hi + 1e-6) fail(`“${left.name}”和“${right.name}”之间的剪辑点没有余地可以挪。`);
+        const to = clamp(op.to, lo, hi);
+        put(withEnd(left, to));
+        put(withStart(right, to));
+        break;
+      }
+      case "slide_clip": {
+        // 滑移：片段本身不变，夹在前后两个片段中间左右挪；前一个跟着变长或变短，后一个相反。
+        const clip = editable(op.id);
+        const { prev, next } = neighbours(clip);
+        if (!prev || !next) fail(`“${clip.name}”要前后都紧挨着片段才能滑移。只想挪位置，直接拖就行。`);
+        editable(prev!.id);
+        editable(next!.id);
+        const lo = Math.max(prev!.start + MIN, clip.start - (next!.start - earliestStart(next!)));
+        const hi = Math.min(latestEnd(prev!), next!.start + next!.duration - MIN - clip.duration);
+        if (lo > hi + 1e-6) fail(`“${clip.name}”前后的片段没有余地，滑不动。`);
+        const start = clamp(op.start, lo, hi);
+        put(withEnd(prev!, start));
+        put({ ...clip, start: round(start) });
+        put(withStart(next!, start + clip.duration));
+        break;
+      }
+      case "set_range":
+        range = op.range;
+        break;
+      case "remove_range": {
+        const ids = [...op.newIds];
+        const span = op.to - op.from;
+        const targets = tracks.filter((t) => !t.locked && (!op.trackIds || op.trackIds.includes(t.id))).map((t) => t.id);
+        if (op.trackIds) for (const tid of op.trackIds) if (track(tid).locked) fail(`“${track(tid).name}”这条轨锁住了，不能从上面去掉内容。`);
+        const next: Clip[] = [];
+        for (const c of clips) {
+          const end = c.start + c.duration;
+          if (!targets.includes(c.trackId) || end <= op.from + 1e-6) next.push(c);
+          else if (c.start >= op.to - 1e-6) next.push(op.ripple ? { ...c, start: round(c.start - span) } : c);
+          else {
+            // 和这一段有重叠：留下前面露在外面的一截和后面露在外面的一截，都太短就整个去掉。
+            const head = op.from - c.start >= MIN ? { ...withEnd(c, op.from), fadeOut: 0 } : null;
+            let tail: Clip | null = null;
+            if (end - op.to >= MIN) {
+              const cut = withStart(c, op.to);
+              tail = { ...cut, id: head ? (ids.shift() ?? fail("编号不够用，重试一次。")) : c.id, start: round(op.ripple ? op.from : op.to), fadeIn: 0, transition: head ? { type: "none", duration: c.transition.duration } : c.transition };
+            }
+            if (head) next.push(head);
+            if (tail) next.push(tail);
+          }
+        }
+        clips = next;
+        if (op.ripple) {
+          markers = markers.flatMap((m) => (m.t > op.from && m.t < op.to ? [] : [m.t >= op.to ? { ...m, t: round(m.t - span) } : m]));
+          range = null;
+        }
+        break;
+      }
+      case "add_marker":
+        if (markers.some((m) => m.id === op.marker.id)) fail(`标记编号 ${op.marker.id} 已经有了。`);
+        if (markers.length >= 200) fail("一条时间线最多 200 个标记。");
+        markers = [...markers, { ...op.marker }].sort((a, b) => a.t - b.t);
+        break;
+      case "update_marker": {
+        const m = markers.find((x) => x.id === op.id) ?? fail(`没有编号为 ${op.id} 的标记。`);
+        markers = markers.map((x) => (x.id === m.id ? { ...x, ...(op.t === undefined ? {} : { t: op.t }), ...(op.label ? { label: op.label } : {}) } : x)).sort((a, b) => a.t - b.t);
+        break;
+      }
+      case "remove_marker":
+        if (!markers.some((m) => m.id === op.id)) fail(`没有编号为 ${op.id} 的标记。`);
+        markers = markers.filter((m) => m.id !== op.id);
+        break;
       case "slip_clip": {
         const clip = editable(op.id);
         if (!clip.sourceDuration) fail(`“${clip.name}”是图片或文字，没有可以错开的素材。`);
@@ -560,7 +717,7 @@ export function applyTimelineOps(timeline: Timeline, ops: TimelineOp[], now: str
   }
   if (new Set(tracks.map((t) => t.id)).size !== tracks.length) fail("有重复的轨道编号。");
 
-  return { ...timeline, ...master, tracks, clips, revision: timeline.revision + 1, updatedAt: now };
+  return { ...timeline, ...master, tracks, clips, range, markers, revision: timeline.revision + 1, updatedAt: now };
 }
 
 /** 片段被裁掉一截后，关键帧的时间跟着平移，落在外面的收到边上。 */
@@ -600,6 +757,8 @@ export function describeTimeline(t: Timeline): string {
       lines.push(`  - ${c.id} | ${c.kind} | 「${clip(c.name, 30)}」 | ${c.start} 到 ${round(c.start + c.duration)} 秒${extra.length ? ` | ${extra.join("，")}` : ""}`);
     }
   }
+  if (t.range) lines.push(`入点 ${t.range.in} 秒，出点 ${t.range.out} 秒。`);
+  if (t.markers?.length) lines.push(`标记：${t.markers.map((m) => `${m.id} 在 ${m.t} 秒「${clip(m.label, 20)}」`).join("；")}`);
   return lines.join("\n");
 }
 
@@ -624,7 +783,21 @@ export function describeTimelineOps(t: Timeline, ops: TimelineOp[]): string[] {
       case "move_clip":
         return `把${name(op.id)}挪到${op.trackId ? `${trackName(op.trackId)}的` : ""}第 ${op.start} 秒`;
       case "trim_clip":
-        return `把${name(op.id)}的${op.edge === "start" ? "开头" : "结尾"}剪到第 ${op.to} 秒`;
+        return `把${name(op.id)}的${op.edge === "start" ? "开头" : "结尾"}剪到第 ${op.to} 秒${op.ripple ? "，后面的片段跟着挪" : ""}`;
+      case "roll_edit":
+        return `把${name(op.id)}和它后面那个片段之间的剪辑点挪到第 ${op.to} 秒`;
+      case "slide_clip":
+        return `把${name(op.id)}滑到第 ${op.start} 秒，前后的片段跟着伸缩`;
+      case "set_range":
+        return op.range ? `入点设在第 ${op.range.in} 秒，出点设在第 ${op.range.out} 秒` : "取消入点和出点";
+      case "remove_range":
+        return `去掉第 ${op.from} 到 ${op.to} 秒${op.trackIds ? `（只动 ${op.trackIds.map(trackName).join("、")}）` : ""}${op.ripple ? "，后面的往前合拢" : "，留下空隙"}`;
+      case "add_marker":
+        return `在第 ${op.marker.t} 秒加一个标记“${op.marker.label}”`;
+      case "update_marker":
+        return `改标记${op.label ? `，名字改成“${op.label}”` : ""}${op.t === undefined ? "" : `，挪到第 ${op.t} 秒`}`;
+      case "remove_marker":
+        return "删掉一个标记";
       case "slip_clip":
         return `${name(op.id)}改成从素材的第 ${op.offset} 秒用起`;
       case "split_clip":
