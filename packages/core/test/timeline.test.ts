@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { LOOKS, TimelineError, applyTimelineOps, cutOps, findFillers, findPauses, gradeFilters, readTranscription, subtitleLines, toSrt, trackFilters, wordsInClip, describeTimeline, describeTimelineOps, adjustmentsAt, localAt, maskSizeAt, sourceAt, sourceUsed, speedAt, emptyTimeline, keyExpr, normalizeTimelineOps, renderPlan, renderSize, timelineDuration, valueAt, visibleAt, type Timeline } from "../src/index";
+import { LOOKS, TimelineError, applyTimelineOps, cutOps, findFillers, findPauses, gradeFilters, readTranscription, subtitleLines, toSrt, trackFilters, wordsInClip, describeTimeline, describeTimelineOps, toneCurve, adjustmentsAt, localAt, maskSizeAt, sourceAt, sourceUsed, speedAt, emptyTimeline, keyExpr, normalizeTimelineOps, renderPlan, renderSize, timelineDuration, valueAt, visibleAt, type Timeline } from "../src/index";
 
 const NOW = "2026-01-01T00:00:00.000Z";
 let seq = 0;
@@ -324,4 +324,38 @@ test("调整层、抠像、蒙版关键帧：都写进导出命令", () => {
   assert.equal(plan.args.filter((x) => x === "-i").length, 2, "调整层不占输入：只有底色和那一个视频");
   t = run(t, [{ type: "update_clip", id: "a", chroma: null }]);
   assert.equal(t.clips.find((c) => c.id === "a")!.chroma, undefined);
+});
+
+test("调色的分区明暗、三段均衡、限幅、音量线、编组：都写进导出命令", () => {
+  const audio = (id: string, trackId: string) => ({ type: "add_clip", kind: "audio", id, src: `/media/${id}.wav`, sourceDuration: 6, duration: 6, trackId, start: 0 });
+  let t = run(blank(), [
+    video("a", { duration: 6, color: { shadows: 0.5, highs: -0.5 } }),
+    audio("voice", "a1"),
+    audio("music", "a2"),
+    { type: "add_track", kind: "audio", id: "a3", name: "音效" },
+    audio("fx", "a3"),
+    { type: "add_bus", id: "talk", name: "人声组", fx: { compress: true, limit: true, eq: { low: -3, mid: 2.2, high: 0 } }, volume: 0.8 },
+    { type: "update_track", id: "a1", bus: "talk", fx: { eq: { low: 0, mid: 0, high: 4 } } },
+    { type: "update_track", id: "a3", bus: "talk" },
+    { type: "set_key", id: "music", prop: "volume", t: 0, v: 1 },
+    { type: "set_key", id: "music", prop: "volume", t: 2, v: 0.2 },
+  ]);
+  assert.deepEqual(toneCurve(t.clips[0]!.color), [0.06, 0.31, 0.5, 0.69, 0.94]);
+  assert.equal(toneCurve({ exposure: 0.3, contrast: 0, saturation: 0, temperature: 0, tint: 0 }), null);
+  assert.deepEqual(t.buses, [{ id: "talk", name: "人声组", volume: 0.8, fx: { highpass: 0, denoise: 0, compress: true, duck: undefined, eq: { low: -3, mid: 2, high: 0 }, limit: true } }]);
+  assert.deepEqual(t.tracks.filter((x) => x.bus).map((x) => x.id), ["a1", "a3"]);
+  assert.throws(() => run(t, [{ type: "update_track", id: "a2", bus: "nope" }]), /没有编号为 nope 的编组/);
+  assert.throws(() => run(t, [{ type: "set_key", id: "music", prop: "x", t: 0, v: 0.1 }]), /音量线/);
+  assert.throws(() => run(run(blank(), [video("s", { hasAudio: false })]), [{ type: "set_key", id: "s", prop: "volume", t: 0, v: 0.5 }]), /没有声音/);
+
+  const graph = renderPlan(t, (s) => s, "out.mp4", { width: 1280, height: 720, fps: 24 }).args.join(" ");
+  assert.match(graph, /curves=all='0\/0\.06 0\.25\/0\.31 0\.5\/0\.5 0\.75\/0\.69 1\/0\.94'/);
+  assert.match(graph, /volume='if\(lt\(t,0\),1,if\(lt\(t,2\),1\+\(-0\.8\)\*\(t-0\)\/2,0\.2\)\)':eval=frame/);
+  assert.match(graph, /treble=g=4:f=8000\[t\d\]/, "a1 自己的均衡在进编组之前");
+  assert.match(graph, /amix=inputs=2:normalize=0:duration=longest,acompressor=[^;]*,bass=g=-3:f=100,equalizer=f=1000:t=q:w=1:g=2,volume=0\.8,alimiter=limit=0\.891[^;]*\[g0\]/);
+  assert.match(graph, /\[g0\]amix=inputs=3|\[g0\]amix=inputs=3|amix=inputs=3:normalize=0:duration=longest,apad/, "总输出是：画面轨的原声、音乐、人声组三路");
+
+  // 删掉编组：送过去的轨改回直接输出。
+  t = run(t, [{ type: "remove_bus", id: "talk" }]);
+  assert.deepEqual([t.buses, t.tracks.some((x) => x.bus)], [[], false]);
 });

@@ -20,9 +20,24 @@ export interface Grade {
   temperature: number;
   /** 正的偏品红，负的偏绿。 */
   tint: number;
+  /** 分区的明暗：只提亮或压暗暗部、中间调、亮部。老数据里没有，按 0 算。 */
+  shadows?: number;
+  mids?: number;
+  highs?: number;
 }
-export const GRADE_KEYS: Array<keyof Grade> = ["exposure", "contrast", "saturation", "temperature", "tint"];
-export const GRADE_LABEL: Record<keyof Grade, string> = { exposure: "曝光", contrast: "对比", saturation: "饱和", temperature: "色温", tint: "色调" };
+export const GRADE_KEYS: Array<"exposure" | "contrast" | "saturation" | "temperature" | "tint"> = ["exposure", "contrast", "saturation", "temperature", "tint"];
+export const TONE_KEYS: Array<"shadows" | "mids" | "highs"> = ["shadows", "mids", "highs"];
+export const GRADE_LABEL: Record<keyof Grade, string> = { exposure: "曝光", contrast: "对比", saturation: "饱和", temperature: "色温", tint: "色调", shadows: "暗部", mids: "中间调", highs: "亮部" };
+/**
+ * 分区明暗对应的曲线：输入 0、0.25、0.5、0.75、1 这五个亮度各变成多少。没动就是 null。
+ * 导出和预览用的是同一组点（导出是平滑曲线，预览是折线，中间会差一点点）。
+ */
+export function toneCurve(grade: Grade | undefined): number[] | null {
+  const [s, m, h] = [grade?.shadows ?? 0, grade?.mids ?? 0, grade?.highs ?? 0];
+  if (Math.abs(s) < 0.001 && Math.abs(m) < 0.001 && Math.abs(h) < 0.001) return null;
+  const c = (v: number) => Math.round(Math.min(1, Math.max(0, v)) * 1000) / 1000;
+  return [c(s * 0.12), c(0.25 + s * 0.12 + m * 0.05), c(0.5 + m * 0.15), c(0.75 + h * 0.12 + m * 0.05), c(1 + h * 0.12)];
+}
 export const NO_GRADE: Grade = { exposure: 0, contrast: 0, saturation: 0, temperature: 0, tint: 0 };
 export const LOOKS: Array<{ id: string; label: string; grade: Grade }> = [
   { id: "film", label: "电影感", grade: { exposure: -0.05, contrast: 0.25, saturation: -0.1, temperature: 0.1, tint: 0 } },
@@ -33,7 +48,7 @@ export const LOOKS: Array<{ id: string; label: string; grade: Grade }> = [
   { id: "midnight", label: "午夜", grade: { exposure: -0.2, contrast: 0.15, saturation: -0.15, temperature: -0.5, tint: 0 } },
 ];
 export function isGraded(grade: Grade | undefined): grade is Grade {
-  return !!grade && GRADE_KEYS.some((k) => Math.abs(grade[k]) > 0.001);
+  return !!grade && (GRADE_KEYS.some((k) => Math.abs(grade[k]) > 0.001) || toneCurve(grade) !== null);
 }
 
 /** 一条轨的效果链，按这个顺序处理：切低频 → 降噪 → 压缩 → 音量。 */
@@ -46,6 +61,18 @@ export interface TrackFx {
   compress: boolean;
   /** 自动让路：别的轨有声音时把这条轨压低，常用在音乐轨上。 */
   duck?: boolean;
+  /** 三段均衡：低频（100 赫兹上下）、中频（1000 赫兹上下）、高频（8000 赫兹上下）各加减多少分贝，−12 到 12。 */
+  eq?: { low: number; mid: number; high: number };
+  /** 限幅：这条轨的峰值不超过 −1 分贝，防止爆音。 */
+  limit?: boolean;
+}
+
+/** 编组：几条轨先混在一起，过一遍编组自己的效果和音量，再去总输出。比如把几条人声轨编成一组一起压缩。 */
+export interface Bus {
+  id: string;
+  name: string;
+  volume: number;
+  fx?: TrackFx;
 }
 export const NO_FX: TrackFx = { highpass: 0, denoise: 0, compress: false };
 export const LOUDNESS_TARGETS: Array<{ value: number; label: string }> = [
@@ -65,17 +92,20 @@ export interface Track {
   /** 这条轨的音量，1 是原样。老数据里没有，按 1 算。 */
   volume?: number;
   fx?: TrackFx;
+  /** 送到哪个编组。不写就直接去总输出。 */
+  bus?: string;
 }
 
 /** adjust 是调整层：自己没有画面，它的调色作用在它下面所有的画面上，只在它占的这段时间里生效。 */
 export type ClipKind = "video" | "image" | "audio" | "text" | "adjust";
 
 /** 可以做关键帧的属性。x、y 是相对画面宽高的偏移（0 是居中，0.5 是往右或往下半个画面）；scale 1 是刚好放进画面；opacity 0 到 1。 */
-export type KeyProp = "x" | "y" | "scale" | "opacity" | "mask";
-export const KEY_PROPS: KeyProp[] = ["x", "y", "scale", "opacity", "mask"];
-export const KEY_LABEL: Record<KeyProp, string> = { x: "左右", y: "上下", scale: "缩放", opacity: "不透明度", mask: "蒙版大小" };
-const KEY_DEFAULT: Record<KeyProp, number> = { x: 0, y: 0, scale: 1, opacity: 1, mask: 0.8 };
-const KEY_RANGE: Record<KeyProp, [number, number]> = { x: [-2, 2], y: [-2, 2], scale: [0.05, 8], opacity: [0, 1], mask: [0.05, 1] };
+/** volume 是声音的：片段里音量随时间的变化（音量线），1 是这个片段设的音量。其余是画面的。 */
+export type KeyProp = "x" | "y" | "scale" | "opacity" | "mask" | "volume";
+export const KEY_PROPS: KeyProp[] = ["x", "y", "scale", "opacity", "mask", "volume"];
+export const KEY_LABEL: Record<KeyProp, string> = { x: "左右", y: "上下", scale: "缩放", opacity: "不透明度", mask: "蒙版大小", volume: "音量线" };
+const KEY_DEFAULT: Record<KeyProp, number> = { x: 0, y: 0, scale: 1, opacity: 1, mask: 0.8, volume: 1 };
+const KEY_RANGE: Record<KeyProp, [number, number]> = { x: [-2, 2], y: [-2, 2], scale: [0.05, 8], opacity: [0, 1], mask: [0.05, 1], volume: [0, 2] };
 
 /** t 是从片段开头算起的秒数。 */
 export interface Keyframe {
@@ -175,13 +205,17 @@ export interface Timeline {
   /** 入点和出点：圈出一段时间，提走、抽掉都只动这一段。没圈就没有。 */
   range?: { in: number; out: number } | null;
   markers?: Marker[];
+  buses?: Bus[];
   createdAt: string;
   updatedAt: string;
 }
 
 export type TimelineOp =
   | { type: "add_track"; track: Track; index?: number }
-  | { type: "update_track"; id: string; patch: Partial<Pick<Track, "name" | "locked" | "off" | "volume" | "fx">> }
+  | { type: "update_track"; id: string; patch: Partial<Pick<Track, "name" | "locked" | "off" | "volume" | "fx">> & { bus?: string | null } }
+  | { type: "add_bus"; bus: Bus }
+  | { type: "update_bus"; id: string; patch: Partial<Pick<Bus, "name" | "volume" | "fx">> }
+  | { type: "remove_bus"; id: string }
   | { type: "set_speed"; id: string; speed: number; to?: number }
   | { type: "set_master"; grade?: Grade; loudness?: number | null }
   | { type: "remove_track"; id: string }
@@ -286,13 +320,22 @@ function readGrade(v: unknown): Grade | undefined {
   const o = v as Record<string, unknown>;
   const grade = { ...NO_GRADE };
   for (const key of GRADE_KEYS) if (finite(o[key])) grade[key] = clamp(o[key] as number, -1, 1);
+  for (const key of TONE_KEYS) if (finite(o[key]) && o[key] !== 0) grade[key] = clamp(o[key] as number, -1, 1);
   return grade;
+}
+
+function readEq(v: unknown): TrackFx["eq"] | undefined {
+  if (typeof v !== "object" || v === null) return undefined;
+  const o = v as Record<string, unknown>;
+  const band = (x: unknown) => (finite(x) ? clamp(Math.round(x * 2) / 2, -12, 12) : 0);
+  const eq = { low: band(o.low), mid: band(o.mid), high: band(o.high) };
+  return eq.low || eq.mid || eq.high ? eq : undefined;
 }
 
 function readFx(v: unknown): TrackFx | undefined {
   if (typeof v !== "object" || v === null) return undefined;
   const o = v as Record<string, unknown>;
-  return { highpass: finite(o.highpass) ? clamp(Math.round(o.highpass), 0, 400) : 0, denoise: ([0, 1, 2, 3] as const).find((n) => n === o.denoise) ?? 0, compress: o.compress === true, ...(o.duck === true ? { duck: true } : {}) };
+  return { highpass: finite(o.highpass) ? clamp(Math.round(o.highpass), 0, 400) : 0, denoise: ([0, 1, 2, 3] as const).find((n) => n === o.denoise) ?? 0, compress: o.compress === true, ...(o.duck === true ? { duck: true } : {}), ...(readEq(o.eq) ? { eq: readEq(o.eq) } : {}), ...(o.limit === true ? { limit: true } : {}) };
 }
 
 /** 片段的播放速度。 */
@@ -367,15 +410,32 @@ export function normalizeTimelineOps(timeline: Timeline, input: unknown, makeId:
       }
       case "update_track": {
         const p = ((op.patch as Record<string, unknown> | undefined) ?? op) as Record<string, unknown>;
-        const patch: Partial<Pick<Track, "name" | "locked" | "off" | "volume" | "fx">> = {};
+        const patch: Extract<TimelineOp, { type: "update_track" }>["patch"] = {};
         if (typeof p.name === "string" && p.name.trim()) patch.name = p.name.trim().slice(0, 40);
         if (typeof p.locked === "boolean") patch.locked = p.locked;
         if (typeof p.off === "boolean") patch.off = p.off;
         if (finite(p.volume)) patch.volume = clamp(p.volume, 0, 4);
         const fx = readFx(p.fx);
         if (fx) patch.fx = fx;
+        if (p.bus === null || p.bus === "") patch.bus = null;
+        else if (typeof p.bus === "string") patch.bus = p.bus.slice(0, 80);
         return { type: "update_track", id: id(), patch };
       }
+      case "add_bus": {
+        const b = ((op.bus as Record<string, unknown> | undefined) ?? op) as Record<string, unknown>;
+        return { type: "add_bus", bus: { id: str(b.id, 80) || `bus-${makeId()}`, name: (str(b.name, 40) ?? "").trim() || "编组", volume: finite(b.volume) ? clamp(b.volume, 0, 4) : 1, ...(readFx(b.fx) ? { fx: { ...readFx(b.fx)!, duck: undefined } } : {}) } };
+      }
+      case "update_bus": {
+        const p = ((op.patch as Record<string, unknown> | undefined) ?? op) as Record<string, unknown>;
+        const patch: Extract<TimelineOp, { type: "update_bus" }>["patch"] = {};
+        if (typeof p.name === "string" && p.name.trim()) patch.name = p.name.trim().slice(0, 40);
+        if (finite(p.volume)) patch.volume = clamp(p.volume, 0, 4);
+        const fx = readFx(p.fx);
+        if (fx) patch.fx = { ...fx, duck: undefined };
+        return { type: "update_bus", id: id(), patch };
+      }
+      case "remove_bus":
+        return { type: "remove_bus", id: id() };
       case "remove_track":
         return { type: "remove_track", id: id() };
       case "set_speed":
@@ -525,6 +585,7 @@ export function applyTimelineOps(timeline: Timeline, ops: TimelineOp[], now: str
   let master: Pick<Timeline, "grade" | "loudness"> = { grade: timeline.grade, loudness: timeline.loudness };
   let range = timeline.range ?? null;
   let markers = timeline.markers ?? [];
+  let buses = timeline.buses ?? [];
   /** 同一条轨上紧挨着的前一个和后一个片段（中间没有空隙才算）。 */
   const neighbours = (clip: Clip) => {
     const mine = clips.filter((c) => c.trackId === clip.trackId && c.id !== clip.id);
@@ -574,9 +635,37 @@ export function applyTimelineOps(timeline: Timeline, ops: TimelineOp[], now: str
         tracks = [...tracks.slice(0, at), { ...op.track }, ...tracks.slice(at)];
         break;
       }
-      case "update_track":
+      case "update_track": {
+        const { bus, ...rest } = op.patch;
+        if (bus && !buses.some((b) => b.id === bus)) fail(`没有编号为 ${bus} 的编组。`);
         track(op.id);
-        tracks = tracks.map((t) => (t.id === op.id ? { ...t, ...op.patch } : t));
+        tracks = tracks.map((t) => {
+          if (t.id !== op.id) return t;
+          const next: Track = { ...t, ...rest };
+          if (bus === null) delete next.bus;
+          else if (bus) next.bus = bus;
+          return next;
+        });
+        break;
+      }
+      case "add_bus":
+        if (buses.some((b) => b.id === op.bus.id)) fail(`编组编号 ${op.bus.id} 已经有了。`);
+        if (buses.length >= 8) fail("一条时间线最多 8 个编组。");
+        buses = [...buses, { ...op.bus }];
+        break;
+      case "update_bus":
+        if (!buses.some((b) => b.id === op.id)) fail(`没有编号为 ${op.id} 的编组。`);
+        buses = buses.map((b) => (b.id === op.id ? { ...b, ...op.patch } : b));
+        break;
+      case "remove_bus":
+        if (!buses.some((b) => b.id === op.id)) fail(`没有编号为 ${op.id} 的编组。`);
+        // 编组没了，送到它那里的轨改回直接去总输出。
+        buses = buses.filter((b) => b.id !== op.id);
+        tracks = tracks.map((t) => {
+          if (t.bus !== op.id) return t;
+          const { bus: _gone, ...rest } = t;
+          return rest;
+        });
         break;
       case "remove_track": {
         const t = track(op.id);
@@ -762,7 +851,9 @@ export function applyTimelineOps(timeline: Timeline, ops: TimelineOp[], now: str
       }
       case "set_key": {
         const clip = editable(op.id);
-        if (clip.kind === "audio" || clip.kind === "adjust") fail(clip.kind === "audio" ? "声音片段没有画面属性可以做关键帧。音量的变化用淡入淡出。" : "调整层没有位置和大小，不能做关键帧。");
+        if (op.prop === "volume") {
+          if (clip.kind !== "audio" && !clip.hasAudio) fail(`“${clip.name}”没有声音，画不了音量线。`);
+        } else if (clip.kind === "audio" || clip.kind === "adjust") fail(clip.kind === "audio" ? "声音片段没有画面属性可以做关键帧。音量的变化用音量线（prop 为 volume）或淡入淡出。" : "调整层没有位置和大小，不能做关键帧。");
         if (op.prop === "mask" && clip.mask.shape === "none") fail(`“${clip.name}”还没有蒙版。先给它选一个蒙版形状，再给蒙版大小做关键帧。`);
         if (op.t > clip.duration + 1e-6) fail(`关键帧的时间超出了“${clip.name}”的长度。`);
         const others = (clip.keys[op.prop] ?? []).filter((k) => Math.abs(k.t - op.t) > 0.02);
@@ -794,7 +885,7 @@ export function applyTimelineOps(timeline: Timeline, ops: TimelineOp[], now: str
   }
   if (new Set(tracks.map((t) => t.id)).size !== tracks.length) fail("有重复的轨道编号。");
 
-  return { ...timeline, ...master, tracks, clips, range, markers, revision: timeline.revision + 1, updatedAt: now };
+  return { ...timeline, ...master, tracks, clips, range, markers, buses, revision: timeline.revision + 1, updatedAt: now };
 }
 
 /** 片段被裁掉一截后，关键帧的时间跟着平移，落在外面的收到边上。 */
@@ -856,9 +947,15 @@ export function describeTimelineOps(t: Timeline, ops: TimelineOp[]): string[] {
       case "add_track":
         return `加一条${op.track.kind === "video" ? "画面" : "声音"}轨“${op.track.name}”`;
       case "update_track":
-        return `${trackName(op.id)}轨：${[op.patch.name ? `改名为“${op.patch.name}”` : "", op.patch.locked === undefined ? "" : op.patch.locked ? "锁住" : "解锁", op.patch.off === undefined ? "" : op.patch.off ? "停用" : "启用", op.patch.volume === undefined ? "" : `音量 ${Math.round(op.patch.volume * 100)}%`, op.patch.fx ? "改效果链" : ""].filter(Boolean).join("，")}`;
+        return `${trackName(op.id)}轨：${[op.patch.name ? `改名为“${op.patch.name}”` : "", op.patch.locked === undefined ? "" : op.patch.locked ? "锁住" : "解锁", op.patch.off === undefined ? "" : op.patch.off ? "停用" : "启用", op.patch.volume === undefined ? "" : `音量 ${Math.round(op.patch.volume * 100)}%`, op.patch.fx ? "改效果链" : "", op.patch.bus === undefined ? "" : op.patch.bus === null ? "不再送到编组" : "送到一个编组"].filter(Boolean).join("，")}`;
       case "remove_track":
         return `删掉${trackName(op.id)}轨`;
+      case "add_bus":
+        return `加一个编组“${op.bus.name}”`;
+      case "update_bus":
+        return `改编组${op.patch.name ? `，名字改成“${op.patch.name}”` : ""}${op.patch.volume === undefined ? "" : `，音量 ${op.patch.volume}`}${op.patch.fx ? "，改效果链" : ""}`;
+      case "remove_bus":
+        return "删掉一个编组，送到它那里的轨改回直接输出";
       case "add_clip":
         return `在${trackName(op.clip.trackId)}的第 ${op.clip.start} 秒放上${name(op.clip.id)}，长 ${op.clip.duration} 秒`;
       case "update_clip":

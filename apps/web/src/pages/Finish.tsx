@@ -2,6 +2,9 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import {
   GRADE_KEYS,
+  TONE_KEYS,
+  toneCurve,
+  type Bus,
   GRADE_LABEL,
   LOOKS,
   LOUDNESS_TARGETS,
@@ -414,25 +417,25 @@ function ColorPanel({ timeline, play }: { timeline: Timeline; state: AppState; p
       </div>
 
       <div className="stack" style={{ gap: 10 }}>
-        {GRADE_KEYS.map((k) => (
-          <label key={k} className="slider">
+        {[...GRADE_KEYS, ...TONE_KEYS].map((k) => (
+          <label key={k} className="slider" style={k === "shadows" ? { marginTop: 8 } : undefined}>
             <span>{GRADE_LABEL[k]}</span>
             <input
               type="range"
               min={-1}
               max={1}
               step={0.01}
-              value={draft[k]}
+              value={draft[k] ?? 0}
               disabled={disabled || !!locked}
               onChange={(e) => setDraft({ ...draft, [k]: Number(e.target.value) })}
-              onPointerUp={() => draft[k] !== saved[k] && void save(draft)}
-              onKeyUp={() => draft[k] !== saved[k] && void save(draft)}
+              onPointerUp={() => (draft[k] ?? 0) !== (saved[k] ?? 0) && void save(draft)}
+              onKeyUp={() => (draft[k] ?? 0) !== (saved[k] ?? 0) && void save(draft)}
               onDoubleClick={() => void save({ ...draft, [k]: 0 })}
             />
-            <Num>{draft[k] > 0 ? `+${draft[k].toFixed(2)}` : draft[k].toFixed(2)}</Num>
+            <Num>{(draft[k] ?? 0) > 0 ? `+${(draft[k] ?? 0).toFixed(2)}` : (draft[k] ?? 0).toFixed(2)}</Num>
           </label>
         ))}
-        <span className="meta">双击一个滑块归零。</span>
+        <span className="meta">上面五项动整个画面；暗部、中间调、亮部只提亮或压暗那一段亮度。双击一个滑块归零。</span>
       </div>
       <ErrorNote error={action.error} />
       <div className="notice">预览和下面的示波器是近似的：浏览器里用颜色矩阵模拟，导出时用 ffmpeg 的滤镜算，方向和大致的量一样，细节以导出的文件为准。</div>
@@ -444,6 +447,7 @@ function ColorPanel({ timeline, play }: { timeline: Timeline; state: AppState; p
 function Scopes({ timeline, time }: { timeline: Timeline; time: number }) {
   const wave = useRef<HTMLCanvasElement>(null);
   const hist = useRef<HTMLCanvasElement>(null);
+  const parade = useRef<HTMLCanvasElement>(null);
   const [note, setNote] = useState("");
   const visible = visibleAt(timeline, time);
   const signature = `${time.toFixed(2)}|${JSON.stringify(timeline.grade ?? null)}|${visible.map((c) => `${c.id}${JSON.stringify(c.color ?? null)}`).join()}`;
@@ -472,10 +476,10 @@ function Scopes({ timeline, time }: { timeline: Timeline; time: number }) {
         layer.height = H;
         const lctx = layer.getContext("2d", { willReadFrequently: true })!;
         lctx.drawImage(el, (W - w * scale) / 2, (H - h * scale) / 2, w * scale, h * scale);
-        if (isGraded(clip.color)) applyMatrix(lctx, W, H, gradeMatrix(clip.color));
+        if (isGraded(clip.color)) applyMatrix(lctx, W, H, gradeMatrix(clip.color), toneCurve(clip.color));
         ctx.drawImage(layer, 0, 0);
       }
-      if (isGraded(timeline.grade)) applyMatrix(ctx, W, H, gradeMatrix(timeline.grade));
+      if (isGraded(timeline.grade)) applyMatrix(ctx, W, H, gradeMatrix(timeline.grade), toneCurve(timeline.grade));
       let data: Uint8ClampedArray;
       try {
         data = ctx.getImageData(0, 0, W, H).data;
@@ -485,6 +489,7 @@ function Scopes({ timeline, time }: { timeline: Timeline; time: number }) {
       setNote(visible.length ? "" : "这一刻没有画面。");
       drawWave(wave.current, data, W, H);
       drawHist(hist.current, data);
+      drawParade(parade.current, data, W, H);
     }, 120);
     return () => {
       cancelled = true;
@@ -496,17 +501,46 @@ function Scopes({ timeline, time }: { timeline: Timeline; time: number }) {
     <section className="card" aria-label="示波器">
       <div className="row between">
         <span className="name">示波器</span>
-        <span className="meta">{note || "左：亮度波形（横向对应画面从左到右，越高越亮）。右：红绿蓝三个通道的分布。"}</span>
+        <span className="meta">{note || "亮度波形（横向对应画面从左到右，越高越亮）、红绿蓝各自的波形（三个并排，看偏色）、三个通道的分布。调整层的效果没有算进来。"}</span>
       </div>
       <div className="scopes">
         <canvas ref={wave} width={256} height={128} aria-label="亮度波形" />
+        <canvas ref={parade} width={384} height={128} aria-label="红绿蓝分量波形" />
         <canvas ref={hist} width={256} height={128} aria-label="红绿蓝分布" />
       </div>
     </section>
   );
 }
 
-function applyMatrix(ctx: CanvasRenderingContext2D, w: number, h: number, m: number[]) {
+/** 分量图：红、绿、蓝各画一张波形，并排放。哪个通道整体偏高，画面就偏那个颜色。 */
+function drawParade(canvas: HTMLCanvasElement | null, data: Uint8ClampedArray, w: number, h: number) {
+  const ctx = canvas?.getContext("2d");
+  if (!canvas || !ctx) return;
+  ctx.fillStyle = "#0a0a0a";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = "rgba(255,255,255,0.14)";
+  for (const level of [0.1, 0.5, 0.9]) ctx.fillRect(0, Math.round((1 - level) * (canvas.height - 1)), canvas.width, 1);
+  const third = canvas.width / 3;
+  const colors = ["rgba(255,90,90,0.25)", "rgba(90,255,120,0.25)", "rgba(110,150,255,0.3)"];
+  for (let ch = 0; ch < 3; ch += 1) {
+    ctx.fillStyle = colors[ch]!;
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const v = data[(y * w + x) * 4 + ch]! / 255;
+        ctx.fillRect(Math.floor(ch * third + (x / w) * (third - 4)), Math.round((1 - v) * (canvas.height - 1)), 1, 1);
+      }
+    }
+  }
+}
+
+/** 五个点的查找表，点之间直线过渡。 */
+function lookup(table: number[], v: number): number {
+  const p = Math.min(0.9999, Math.max(0, v)) * 4;
+  const i = Math.floor(p);
+  return table[i]! + (table[i + 1]! - table[i]!) * (p - i);
+}
+
+function applyMatrix(ctx: CanvasRenderingContext2D, w: number, h: number, m: number[], tone: number[] | null = null) {
   const image = ctx.getImageData(0, 0, w, h);
   const d = image.data;
   for (let i = 0; i < d.length; i += 4) {
@@ -514,9 +548,8 @@ function applyMatrix(ctx: CanvasRenderingContext2D, w: number, h: number, m: num
     const r = d[i]! / 255;
     const g = d[i + 1]! / 255;
     const b = d[i + 2]! / 255;
-    d[i] = (m[0]! * r + m[1]! * g + m[2]! * b + m[4]!) * 255;
-    d[i + 1] = (m[5]! * r + m[6]! * g + m[7]! * b + m[9]!) * 255;
-    d[i + 2] = (m[10]! * r + m[11]! * g + m[12]! * b + m[14]!) * 255;
+    const out = [m[0]! * r + m[1]! * g + m[2]! * b + m[4]!, m[5]! * r + m[6]! * g + m[7]! * b + m[9]!, m[10]! * r + m[11]! * g + m[12]! * b + m[14]!];
+    for (let ch = 0; ch < 3; ch += 1) d[i + ch] = (tone ? lookup(tone, out[ch]!) : out[ch]!) * 255;
   }
   ctx.putImageData(image, 0, 0);
 }
@@ -577,17 +610,35 @@ function soundTracks(timeline: Timeline): Track[] {
 
 function Strips({ timeline }: { timeline: Timeline }) {
   const tracks = soundTracks(timeline);
+  const action = useAction();
   return (
     <section className="card" aria-label="每条轨">
       <div className="row between">
         <span className="name">每条轨</span>
-        <span className="meta">处理顺序：切低频 → 降噪 → 压缩 → 音量 → 让路。</span>
+        <span className="meta">处理顺序：切低频 → 降噪 → 压缩 → 均衡 → 音量 → 限幅 → 让路 → 编组。</span>
       </div>
       <div className="strips">
         {tracks.map((track) => (
           <Strip key={track.id} timeline={timeline} track={track} />
         ))}
       </div>
+      <div className="row between" style={{ marginTop: 6 }}>
+        <span className="name">编组</span>
+        <button type="button" className="btn sm" disabled={action.busy || (timeline.buses ?? []).length >= 8} onClick={() => void action.run(() => call("POST", `/api/timelines/${timeline.id}/ops`, { ops: [{ type: "add_bus", name: `编组 ${(timeline.buses ?? []).length + 1}` }] }))}>
+          <Sticker name="plus" size={18} />
+          加一个编组
+        </button>
+      </div>
+      {(timeline.buses ?? []).length === 0 ? (
+        <span className="meta">编组是把几条轨先混在一起，再一起过一遍效果和音量。比如两条人声轨编成一组，一起压缩、一起限幅。加了编组后，在上面每条轨的“送到”里选它。</span>
+      ) : (
+        <div className="strips">
+          {(timeline.buses ?? []).map((bus) => (
+            <BusStrip key={bus.id} timeline={timeline} bus={bus} />
+          ))}
+        </div>
+      )}
+      <ErrorNote error={action.error} />
     </section>
   );
 }
@@ -640,10 +691,93 @@ function Strip({ timeline, track }: { timeline: Timeline; track: Track }) {
         <button type="button" className={`pill${fx.compress ? " on" : ""}`} aria-pressed={fx.compress} title="把忽大忽小的人声压平" onClick={() => void update({ fx: { ...fx, compress: !fx.compress } })}>
           压缩
         </button>
+        <button type="button" className={`pill${fx.limit ? " on" : ""}`} aria-pressed={!!fx.limit} title="这条轨的峰值不超过 −1 分贝，防止爆音" onClick={() => void update({ fx: { ...fx, limit: !fx.limit } })}>
+          限幅
+        </button>
         <button type="button" className={`pill${fx.duck ? " on" : ""}`} aria-pressed={!!fx.duck} title="别的轨有声音时自动压低这条轨，常用在音乐上" onClick={() => void update({ fx: { ...fx, duck: !fx.duck } })}>
           给别的轨让路
         </button>
       </div>
+      <EqRow fx={fx} onChange={(eq) => void update({ fx: { ...fx, eq } })} />
+      {(timeline.buses ?? []).length > 0 && (
+        <label className="pill" style={{ alignSelf: "flex-start" }}>
+          送到
+          <select value={track.bus ?? ""} onChange={(e) => void update({ bus: e.target.value || null })}>
+            <option value="">总输出</option>
+            {(timeline.buses ?? []).map((b) => (
+              <option key={b.id} value={b.id}>
+                {b.name}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <ErrorNote error={action.error} />
+    </article>
+  );
+}
+
+const EQ_BANDS: Array<{ key: "low" | "mid" | "high"; label: string }> = [
+  { key: "low", label: "低频" },
+  { key: "mid", label: "中频" },
+  { key: "high", label: "高频" },
+];
+
+/** 三段均衡。每段加减多少分贝，0 是不动。 */
+function EqRow({ fx, onChange }: { fx: TrackFx; onChange: (eq: { low: number; mid: number; high: number }) => void }) {
+  const eq = { low: 0, mid: 0, high: 0, ...fx.eq };
+  return (
+    <div className="row">
+      {EQ_BANDS.map((band) => (
+        <label key={band.key} className="pill">
+          {band.label}
+          <select value={eq[band.key]} onChange={(e) => onChange({ ...eq, [band.key]: Number(e.target.value) })}>
+            {[...new Set([-12, -9, -6, -3, 0, 3, 6, 9, 12, eq[band.key]])].sort((a, b) => a - b).map((v) => (
+              <option key={v} value={v}>
+                {v > 0 ? `+${v}` : v} dB
+              </option>
+            ))}
+          </select>
+        </label>
+      ))}
+    </div>
+  );
+}
+
+function BusStrip({ timeline, bus }: { timeline: Timeline; bus: Bus }) {
+  const action = useAction();
+  const fx: TrackFx = { ...NO_FX, ...bus.fx };
+  const [volume, setVolume] = useState(bus.volume);
+  const [name, setName] = useState(bus.name);
+  useEffect(() => setVolume(bus.volume), [bus.volume]);
+  useEffect(() => setName(bus.name), [bus.name]);
+  const run = (op: Record<string, unknown>) => action.run(() => call("POST", `/api/timelines/${timeline.id}/ops`, { ops: [op] }));
+  const update = (patch: Record<string, unknown>) => run({ type: "update_bus", id: bus.id, ...patch });
+  const members = timeline.tracks.filter((t) => t.bus === bus.id);
+  const db = volume <= 0 ? "静音" : `${20 * Math.log10(volume) >= 0 ? "+" : ""}${(20 * Math.log10(volume)).toFixed(1)} dB`;
+  return (
+    <article className="strip">
+      <div className="row between" style={{ flexWrap: "nowrap" }}>
+        <input className="input sm" style={{ flex: 1, minWidth: 0 }} aria-label="编组的名字" value={name} onChange={(e) => setName(e.target.value)} onBlur={() => name.trim() && name !== bus.name && void update({ name })} onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()} />
+        <button type="button" className="mini" title="删掉这个编组，送到它的轨改回直接输出" aria-label={`删掉编组 ${bus.name}`} onClick={() => void run({ type: "remove_bus", id: bus.id })}>
+          <Sticker name="trash" size={22} />
+        </button>
+      </div>
+      <span className="meta">{members.length ? `里面有：${members.map((t) => t.name).join("、")}` : "还没有轨送到这里。在上面那条轨的“送到”里选它。"}</span>
+      <label className="slider">
+        <span>音量</span>
+        <input type="range" min={0} max={2} step={0.01} value={volume} onChange={(e) => setVolume(Number(e.target.value))} onPointerUp={() => volume !== bus.volume && void update({ volume })} onKeyUp={() => volume !== bus.volume && void update({ volume })} />
+        <Num>{db}</Num>
+      </label>
+      <div className="row">
+        <button type="button" className={`pill${fx.compress ? " on" : ""}`} aria-pressed={fx.compress} onClick={() => void update({ fx: { ...fx, compress: !fx.compress } })}>
+          压缩
+        </button>
+        <button type="button" className={`pill${fx.limit ? " on" : ""}`} aria-pressed={!!fx.limit} onClick={() => void update({ fx: { ...fx, limit: !fx.limit } })}>
+          限幅
+        </button>
+      </div>
+      <EqRow fx={fx} onChange={(eq) => void update({ fx: { ...fx, eq } })} />
       <ErrorNote error={action.error} />
     </article>
   );

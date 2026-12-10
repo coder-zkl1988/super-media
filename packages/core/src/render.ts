@@ -5,7 +5,7 @@
  * 声音全部混在一起。导出的结果和预览用的是同一份时间线数据，但预览是浏览器实时摆的，
  * 两边不保证逐像素一样，以导出为准。
  */
-import { isGraded, sourceUsed, speedOf, timelineDuration, type Clip, type Grade, type Keyframe, type Timeline, type Track } from "./timeline";
+import { isGraded, sourceUsed, speedOf, timelineDuration, toneCurve, type Clip, type Grade, type Keyframe, type Timeline, type Track } from "./timeline";
 
 export interface RenderOptions {
   /** 只量混好的声音有多响，不出文件。 */
@@ -168,10 +168,13 @@ export function renderPlan(timeline: Timeline, resolve: (src: string) => string,
 
   pictures.push(`[${base}]${[...gradeFilters(timeline.grade), ...(options.finish ?? []), "format=yuv420p"].join(",")}[vout]`);
   const buses: string[] = [];
+  /** buses 里每一路是哪条轨的，编组时要按轨找回来。 */
+  const owners: Track[] = [];
   const ducked: number[] = [];
   for (const track of timeline.tracks) {
     const labels = sounds.get(track.id);
     if (!labels || (track.volume ?? 1) <= 0) continue;
+    owners.push(track);
     const mix = labels.length > 1 ? `amix=inputs=${labels.length}:normalize=0:duration=longest` : "anull";
     filters.push(`${labels.join("")}${[mix, ...trackFilters(track)].join(",")}[t${buses.length}]`);
     if (track.fx?.duck) ducked.push(buses.length);
@@ -189,6 +192,23 @@ export function renderPlan(timeline: Timeline, resolve: (src: string) => string,
       filters.push(`[t${i}][key${i}]sidechaincompress=threshold=0.025:ratio=4:attack=20:release=500[t${i}d]`);
       buses[i] = `[t${i}d]`;
     }
+  }
+  // 编组：送到同一个编组的几条轨先混在一起，过编组自己的效果和音量，再和别的一起去总输出。
+  for (const [n2, group] of (timeline.buses ?? []).entries()) {
+    const members = owners.map((t, i) => (t.bus === group.id ? i : -1)).filter((i) => i >= 0);
+    if (!members.length) continue;
+    const label = `[g${n2}]`;
+    const chain = [members.length > 1 ? `amix=inputs=${members.length}:normalize=0:duration=longest` : "anull", ...trackFilters(group)];
+    filters.push(`${members.map((i) => buses[i]).join("")}${chain.join(",")}${label}`);
+    // 这几条轨不再单独去总输出，换成编组这一路。音量是 0 的编组等于整组静音。
+    for (const i of [...members].reverse()) {
+      buses.splice(i, 1);
+      owners.splice(i, 1);
+    }
+    if (group.volume > 0) {
+      buses.push(label);
+      owners.push({ id: group.id, kind: "audio", name: group.name, locked: false, off: false });
+    } else filters.push(`${label}anullsink`);
   }
   if (buses.length) {
     const master = [buses.length > 1 ? `amix=inputs=${buses.length}:normalize=0:duration=longest` : "anull"];
@@ -231,18 +251,26 @@ export function gradeFilters(grade: Grade | undefined): string[] {
     const b = -grade.temperature * 0.25 + grade.tint * 0.1;
     out.push(`colorbalance=rs=${n(r * 0.5)}:gs=${n(g * 0.5)}:bs=${n(b * 0.5)}:rm=${n(r)}:gm=${n(g)}:bm=${n(b)}:rh=${n(r)}:gh=${n(g)}:bh=${n(b)}`);
   }
+  // 分区明暗：一条过五个点的曲线，三个颜色通道一起动。
+  const tone = toneCurve(grade);
+  if (tone) out.push(`curves=all='${tone.map((y, i) => `${n(i / 4)}/${n(y)}`).join(" ")}'`);
   return out;
 }
 
-/** 一条轨的效果链：切低频 → 降噪 → 压缩 → 音量。 */
+/** 一条轨（或一个编组）的效果链：切低频 → 降噪 → 压缩 → 均衡 → 音量 → 限幅。 */
 export function trackFilters(track: Pick<Track, "fx" | "volume">): string[] {
   const out: string[] = [];
   const fx = track.fx;
   if (fx?.highpass) out.push(`highpass=f=${fx.highpass}`);
   if (fx?.denoise) out.push(`afftdn=nr=${[0, 8, 14, 24][fx.denoise]}:nf=-40`);
   if (fx?.compress) out.push("acompressor=threshold=-20dB:ratio=3:attack=5:release=120:makeup=2");
+  if (fx?.eq?.low) out.push(`bass=g=${n(fx.eq.low)}:f=100`);
+  if (fx?.eq?.mid) out.push(`equalizer=f=1000:t=q:w=1:g=${n(fx.eq.mid)}`);
+  if (fx?.eq?.high) out.push(`treble=g=${n(fx.eq.high)}:f=8000`);
   const volume = track.volume ?? 1;
   if (volume !== 1) out.push(`volume=${n(volume)}`);
+  // 限幅放最后：前面怎么推，出去的峰值都不超过 −1 分贝。
+  if (fx?.limit) out.push("alimiter=limit=0.891:level=false:attack=5:release=80");
   return out;
 }
 
@@ -286,6 +314,8 @@ export function chromaFilters(chroma: Clip["chroma"]): string[] {
 function soundChain(clip: Clip, id: number): string {
   const chain = ["aresample=48000", "aformat=channel_layouts=stereo", ...(clip.ramp ? [rampSound(clip, id)] : tempo(speedOf(clip)))];
   if (clip.volume !== 1) chain.push(`volume=${n(clip.volume)}`);
+  // 音量线：片段里音量随时间变，乘在片段的音量上。
+  if (clip.keys.volume?.length) chain.push(`volume='${keyExpr(clip.keys.volume, 1, "t")}':eval=frame`);
   if (clip.fadeIn > 0) chain.push(`afade=t=in:st=0:d=${n(Math.min(clip.fadeIn, clip.duration))}`);
   if (clip.fadeOut > 0) {
     const d = Math.min(clip.fadeOut, clip.duration);

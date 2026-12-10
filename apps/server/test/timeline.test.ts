@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createServer, type Server } from "node:http";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -263,6 +263,49 @@ test("导出：变速曲线、调整层、绿幕抠像、会动的蒙版，ffmpe
     const late = pixel(1);
     assert.ok(!(early[1]! > 200 && early[0]! < 80 && early[2]! < 80), `0.2 秒左上角不该还是绿幕的绿：${early}`);
     assert.ok(Math.max(...late) - Math.min(...late) < 12, `1 秒时调整层应该把颜色去掉：${late}`);
+  } finally {
+    t.close();
+  }
+});
+
+test("导出：分区明暗（片段和调整层）、均衡、限幅、编组、音量线，ffmpeg 都认；音量线真的把后半段压低了", { skip: !hasFfmpeg && "这台机器没有 ffmpeg" }, async () => {
+  const t = await boot();
+  try {
+    const work = mkdtempSync(join(tmpdir(), "sm-src-"));
+    const make = (name: string, args: string[]) => {
+      execFileSync("ffmpeg", ["-loglevel", "error", "-y", ...args, join(work, name)]);
+      return readFileSync(join(work, name));
+    };
+    const picture = await t.upload(make("a.mp4", ["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=4", "-pix_fmt", "yuv420p"]));
+    const voice = await t.upload(make("v.wav", ["-f", "lavfi", "-i", "sine=frequency=440:duration=4"]));
+    const hit = await t.upload(make("h.wav", ["-f", "lavfi", "-i", "sine=frequency=880:duration=4"]));
+    rmSync(work, { recursive: true, force: true });
+    const edited = await t.ops([
+      { type: "add_clip", kind: "video", id: "pic", src: picture.url, sourceDuration: 4, duration: 4, color: { shadows: 0.6, mids: -0.2 } },
+      { type: "add_track", kind: "video", id: "v2", name: "调整" },
+      { type: "add_clip", kind: "adjust", trackId: "v2", start: 1, duration: 2, color: { highs: -0.8 } },
+      { type: "add_clip", kind: "audio", id: "voice", src: voice.url, sourceDuration: 4, duration: 4, trackId: "a1" },
+      { type: "add_clip", kind: "audio", id: "hit", src: hit.url, sourceDuration: 4, duration: 4, trackId: "a2" },
+      { type: "add_bus", id: "all", name: "全部", fx: { compress: true, limit: true, eq: { low: -6, mid: 3, high: 2 } } },
+      { type: "update_track", id: "a1", bus: "all", fx: { eq: { low: 2, mid: 0, high: -2 }, limit: true } },
+      { type: "update_track", id: "a2", bus: "all" },
+      { type: "set_key", id: "voice", prop: "volume", t: 1.5, v: 1 },
+      { type: "set_key", id: "voice", prop: "volume", t: 2, v: 0 },
+      { type: "set_key", id: "hit", prop: "volume", t: 1.5, v: 1 },
+      { type: "set_key", id: "hit", prop: "volume", t: 2, v: 0 },
+    ]);
+    assert.equal(edited.status, 200, JSON.stringify(edited.data));
+    const started = await t.api("POST", `/api/timelines/${t.timeline.id}/export`, { short: 480 });
+    const done = await t.until(async () => ((await t.state()).exports as ExportRecord[]).find((e) => e.id === started.data.id && e.status !== "running"));
+    assert.equal(done.status, "succeeded", JSON.stringify(done.error));
+    assert.deepEqual(done.check!.problems, []);
+    // 两条音量线都在 2 秒处降到 0：成片前 1 秒有声音，后 1.5 秒基本没声音。
+    const level = (from: number, length: number) => {
+      const out = spawnSync("ffmpeg", ["-hide_banner", "-ss", String(from), "-t", String(length), "-i", join(t.dataDir, "media", done.url!.slice(7)), "-af", "volumedetect", "-vn", "-f", "null", "-"]).stderr.toString();
+      return Number(/mean_volume: (-?[\d.]+|-inf)/.exec(out)?.[1]?.replace("-inf", "-91") ?? "0");
+    };
+    const [early, late] = [level(0, 1), level(2.4, 1.4)];
+    assert.ok(early > -40 && late < early - 30, `前 1 秒 ${early} dB，后面 ${late} dB`);
   } finally {
     t.close();
   }
