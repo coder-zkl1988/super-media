@@ -1,16 +1,16 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { Link } from "react-router";
-import { KEY_LABEL, KEY_PROPS, TRANSITION_LABEL, timelineDuration, valueAt, visibleAt, type ChatSession, type Clip, type KeyProp, type Timeline, type Track } from "@super-media/core";
+import { KEY_LABEL, KEY_PROPS, TRANSITION_LABEL, isGraded, speedOf, timelineDuration, valueAt, visibleAt, type ChatSession, type Grade, type Clip, type KeyProp, type Timeline, type Track } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState, type ExportRecord } from "../api";
 import { ErrorNote, Icon, Num, Seg } from "../ui";
 import { Thread } from "./Lab";
 
 const TIMELINE_KEY = "super-media.timeline";
-const fmt = (s: number) => `${String(Math.floor(s / 60)).padStart(2, "0")}:${(s % 60).toFixed(2).padStart(5, "0")}`;
+export const fmt = (s: number) => `${String(Math.floor(s / 60)).padStart(2, "0")}:${(s % 60).toFixed(2).padStart(5, "0")}`;
 type Ops = (list: unknown[]) => Promise<boolean>;
 
 /** 把一段文字画成一张透明底的图。文字片段就是这张图，预览和导出用的是同一张，所以两边一定一样。 */
-async function renderText(text: NonNullable<Clip["text"]>, width: number, height: number): Promise<Blob> {
+export async function renderText(text: NonNullable<Clip["text"]>, width: number, height: number): Promise<Blob> {
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
@@ -34,8 +34,46 @@ async function renderText(text: NonNullable<Clip["text"]>, width: number, height
   return new Promise((resolve, reject) => canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("浏览器没能画出这段文字。"))), "image/png"));
 }
 
-/** 剪辑：多轨时间线、预览、导出、版本。 */
-export function Edit() {
+/**
+ * 调色在预览里的近似：一个 4×5 的颜色矩阵（对比 → 曝光 → 饱和 → 色温色调）。
+ * 导出用的是 ffmpeg 的滤镜，两边的算法不完全一样，预览只保证方向和大致的量是对的。
+ */
+export function gradeMatrix(grade: Grade): number[] {
+  const c = 1 + grade.contrast * 0.5;
+  const lift = 0.5 - 0.5 * c + grade.exposure * 0.3;
+  const s = Math.max(0, 1 + grade.saturation);
+  const [lr, lg, lb] = [0.299, 0.587, 0.114];
+  const shift = [grade.temperature * 0.25 + grade.tint * 0.1, -grade.tint * 0.2, -grade.temperature * 0.25 + grade.tint * 0.1].map((v) => v * 0.6);
+  const row = (i: number) => {
+    const w = [lr * (1 - s), lg * (1 - s), lb * (1 - s)];
+    w[i]! += s;
+    return [...w.map((v) => v * c), 0, lift * (w[0]! + w[1]! + w[2]!) + shift[i]!];
+  };
+  return [...row(0), ...row(1), ...row(2), 0, 0, 0, 1, 0];
+}
+
+/** 这条时间线里用到的调色，做成 SVG 滤镜给预览用。 */
+function GradeDefs({ timeline }: { timeline: Timeline }) {
+  const graded = timeline.clips.filter((c) => isGraded(c.color));
+  if (!graded.length && !isGraded(timeline.grade)) return null;
+  return (
+    <svg width="0" height="0" style={{ position: "absolute" }} aria-hidden="true">
+      {graded.map((c) => (
+        <filter key={c.id} id={`grade-${c.id}`} colorInterpolationFilters="sRGB">
+          <feColorMatrix type="matrix" values={gradeMatrix(c.color!).join(" ")} />
+        </filter>
+      ))}
+      {isGraded(timeline.grade) && (
+        <filter id={`grade-all-${timeline.id}`} colorInterpolationFilters="sRGB">
+          <feColorMatrix type="matrix" values={gradeMatrix(timeline.grade).join(" ")} />
+        </filter>
+      )}
+    </svg>
+  );
+}
+
+/** 这个项目的时间线，和现在选的是哪一条。剪辑下面的几个页面共用同一个选择。 */
+export function useTimelinePick() {
   const { state, project } = useApp();
   const [picked, setPicked] = useState<string | null>(() => {
     try {
@@ -44,9 +82,7 @@ export function Edit() {
       return null;
     }
   });
-  const action = useAction();
-  if (!state || !project) return <main className="lab" aria-busy="true" />;
-  const timelines = state.timelines.filter((t) => t.projectId === project.id);
+  const timelines = state && project ? state.timelines.filter((t) => t.projectId === project.id) : [];
   const timeline = timelines.find((t) => t.id === picked) ?? timelines[0] ?? null;
   const pick = (id: string) => {
     setPicked(id);
@@ -56,6 +92,39 @@ export function Edit() {
       // 记不住就算了。
     }
   };
+  return { state, project, timelines, timeline, pick };
+}
+
+/** 播放头：按真实时间往前走，到头就停。 */
+export function usePlayback(total: number) {
+  const [time, setTime] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  useEffect(() => {
+    if (!playing) return;
+    let last = performance.now();
+    let frame = requestAnimationFrame(function tick(now) {
+      const delta = (now - last) / 1000;
+      last = now;
+      setTime((t) => {
+        const next = t + delta;
+        if (next >= total) {
+          setPlaying(false);
+          return total;
+        }
+        return next;
+      });
+      frame = requestAnimationFrame(tick);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [playing, total]);
+  return { time, setTime, playing, setPlaying, seek: (t: number) => (setPlaying(false), setTime(Math.max(0, Math.min(total, t)))) };
+}
+
+/** 剪辑：多轨时间线、预览、导出、版本。 */
+export function Edit() {
+  const { state, project, timelines, timeline, pick } = useTimelinePick();
+  const action = useAction();
+  if (!state || !project) return <main className="lab" aria-busy="true" />;
   const create = () => action.run(async () => pick((await call<Timeline>("POST", "/api/timelines", { projectId: project.id, title: "" })).id));
 
   if (!timeline) {
@@ -82,36 +151,15 @@ export function Edit() {
 }
 
 function Workspace({ timeline, timelines, state, onPick, onCreate }: { timeline: Timeline; timelines: Timeline[]; state: AppState; onPick: (id: string) => void; onCreate: () => void }) {
-  const [time, setTime] = useState(0);
-  const [playing, setPlaying] = useState(false);
+  const total = timelineDuration(timeline);
+  const { time, setTime, playing, setPlaying } = usePlayback(total);
   const [selected, setSelected] = useState<string[]>([]);
   const [pps, setPps] = useState(60);
   const [side, setSide] = useState<"clip" | "export" | "versions" | "assistant">("clip");
   const action = useAction();
-  const total = timelineDuration(timeline);
   const ops: Ops = (list) => action.run(() => call("POST", `/api/timelines/${timeline.id}/ops`, { ops: list }));
 
   useEffect(() => setSelected((ids) => ids.filter((id) => timeline.clips.some((c) => c.id === id))), [timeline.clips]);
-
-  // 播放：按真实时间往前走，到头就停。
-  useEffect(() => {
-    if (!playing) return;
-    let last = performance.now();
-    let frame = requestAnimationFrame(function tick(now) {
-      const delta = (now - last) / 1000;
-      last = now;
-      setTime((t) => {
-        const next = t + delta;
-        if (next >= total) {
-          setPlaying(false);
-          return total;
-        }
-        return next;
-      });
-      frame = requestAnimationFrame(tick);
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [playing, total]);
 
   const clip = selected.length === 1 ? timeline.clips.find((c) => c.id === selected[0]) : undefined;
   const lockedTrack = (c: Clip) => timeline.tracks.find((t) => t.id === c.trackId)?.locked;
@@ -319,7 +367,7 @@ function Bin({ timeline, state, time }: { timeline: Timeline; state: AppState; t
 }
 
 /** 预览：把这一刻该看见的片段按上下顺序摆出来。视频和声音各自播放，所以只是个大概，以导出为准。 */
-function Preview({ timeline, time, playing }: { timeline: Timeline; time: number; playing: boolean }) {
+export function Preview({ timeline, time, playing }: { timeline: Timeline; time: number; playing: boolean }) {
   const frame = useRef<HTMLDivElement>(null);
   const visuals = visibleAt(timeline, time);
   const audioTracks = timeline.tracks.filter((t) => t.kind === "audio" && !t.off).map((t) => t.id);
@@ -330,16 +378,20 @@ function Preview({ timeline, time, playing }: { timeline: Timeline; time: number
     for (const el of frame.current?.querySelectorAll<HTMLMediaElement>("[data-clip]") ?? []) {
       const clip = timeline.clips.find((c) => c.id === el.dataset.clip);
       if (!clip) continue;
-      const want = clip.offset + (time - clip.start);
-      if (Math.abs(el.currentTime - want) > (playing ? 0.3 : 0.04)) el.currentTime = want;
-      el.volume = Math.min(1, clip.volume);
+      const speed = speedOf(clip);
+      const want = clip.offset + (time - clip.start) * speed;
+      if (Math.abs(el.currentTime - want) > (playing ? 0.3 * speed : 0.04)) el.currentTime = want;
+      if (el.playbackRate !== speed) el.playbackRate = speed;
+      // 预览里只管音量。降噪、压缩这些效果要导出才听得到。
+      el.volume = Math.max(0, Math.min(1, clip.volume * (timeline.tracks.find((t) => t.id === clip.trackId)?.volume ?? 1)));
       if (playing && el.paused) void el.play().catch(() => {});
       if (!playing && !el.paused) el.pause();
     }
   });
 
   return (
-    <div ref={frame} className="preview" style={{ aspectRatio: `${timeline.width} / ${timeline.height}` }}>
+    <div ref={frame} className="preview" style={{ aspectRatio: `${timeline.width} / ${timeline.height}`, filter: isGraded(timeline.grade) ? `url(#grade-all-${timeline.id})` : undefined }}>
+      <GradeDefs timeline={timeline} />
       {visuals.map((clip) => {
         const t = time - clip.start;
         const mask = clip.mask.shape === "ellipse" ? `radial-gradient(ellipse ${clip.mask.size * 50}% ${clip.mask.size * 50}% at center, #000 ${(1 - clip.mask.feather) * 100}%, transparent 100%)` : undefined;
@@ -350,8 +402,9 @@ function Preview({ timeline, time, playing }: { timeline: Timeline; time: number
           maskImage: mask,
           WebkitMaskImage: mask,
           clipPath: inset,
+          filter: isGraded(clip.color) ? `url(#grade-${clip.id})` : undefined,
         };
-        return clip.kind === "video" ? <video key={clip.id} data-clip={clip.id} src={clip.src} style={style} muted={!clip.hasAudio || clip.volume === 0} playsInline preload="auto" /> : <img key={clip.id} src={clip.src} alt={clip.name} style={style} />;
+        return clip.kind === "video" ? <video key={clip.id} data-clip={clip.id} src={clip.src} style={style} muted={!clip.hasAudio || clip.volume === 0} playsInline preload="auto" /> : <img key={clip.id} data-still={clip.id} src={clip.src} alt={clip.name} style={style} />;
       })}
       {sounds.map((clip) => (
         <audio key={clip.id} data-clip={clip.id} src={clip.src} preload="auto" />
@@ -570,6 +623,17 @@ function Inspector({ clip, timeline, time, ops }: { clip: Clip; timeline: Timeli
           <>
             <Field label="素材起点" value={clip.offset} onCommit={(v) => void ops([{ type: "slip_clip", id: clip.id, offset: v }])} />
             <span className="meta">素材一共 {clip.sourceDuration} 秒。改“素材起点”是错位：片段的位置和长度不变，换一段内容。</span>
+            <label className="pill" style={{ alignSelf: "flex-start" }}>
+              速度
+              <select value={speedOf(clip)} onChange={(e) => void ops([{ type: "set_speed", id: clip.id, speed: Number(e.target.value) }])}>
+                {[...new Set([0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4, speedOf(clip)])].sort((a, b) => a - b).map((v) => (
+                  <option key={v} value={v}>
+                    {v}×
+                  </option>
+                ))}
+              </select>
+            </label>
+            <span className="meta">变速不改用到哪段素材，片段在时间线上变长或变短。声音跟着变快变慢，音调不变。</span>
           </>
         )}
       </div>
@@ -636,7 +700,7 @@ function Inspector({ clip, timeline, time, ops }: { clip: Clip; timeline: Timeli
           <Field label="淡出" value={clip.fadeOut} onCommit={(v) => update({ fadeOut: v })} />
         </div>
       )}
-      <p className="meta">变速、倒放、调整层、每轨效果链放在第 7 阶段。</p>
+      <p className="meta">变速在上面“速度”里，调色和每轨效果链在“调色”“混音”两页。倒放和调整层还没做。</p>
     </div>
   );
 }
@@ -766,6 +830,7 @@ function ExportRow({ record }: { record: ExportRecord }) {
         <span className="meta">
           核对过文件：{record.check.seconds.toFixed(2)} 秒，{record.check.width}×{record.check.height}，{record.check.hasAudio ? "有声音" : "没有声音"}
           {record.bytes ? `，${(record.bytes / 1e6).toFixed(1)} MB` : ""}
+          {typeof record.check.loudness === "number" ? `，响度 ${record.check.loudness.toFixed(1)} LUFS` : ""}
           {record.check.problems.length === 0 ? "。和时间线对得上。" : ""}
         </span>
       )}

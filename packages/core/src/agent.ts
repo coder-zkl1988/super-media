@@ -196,8 +196,8 @@ export const TIMELINE_TOOLS: ToolSpec[] = [
         "改时间线。把这次要做的所有改动写成一批操作一起交上来。用户没有设成“尽量自己做”时，这批改动会先给用户看，他同意了才执行；执行前程序会自动留一个版本，可以恢复。" +
         "时间单位都是秒。操作类型：add_clip（kind 为 video、image、audio；src 用任务结果或素材的 /media/ 地址；可给 trackId、start、duration、offset，不给 start 就接在那条轨的末尾；视频和声音要给 sourceDuration）、" +
         "move_clip（id、start，可加 trackId 换轨）、trim_clip（id、edge 为 start 或 end、to 是时间线上的秒数）、slip_clip（id、offset 是从素材的第几秒用起）、split_clip（id、at）、delete_clips（ids，ripple 为 true 时后面的片段往前合拢）、" +
-        "update_clip（id 加要改的：name、volume、fadeIn、fadeOut、transition{type: none|dissolve|dip, duration}、mask{shape: none|ellipse|rect, size, feather}）、set_key（id、prop 为 x|y|scale|opacity、t 是片段里的第几秒、v 是值，v 为 null 表示删掉这一帧）、" +
-        "add_track（kind 为 video 或 audio、name）、update_track（id 加 name、locked、off）、remove_track（id）。" +
+        "update_clip（id 加要改的：name、volume、fadeIn、fadeOut、transition{type: none|dissolve|dip, duration}、mask{shape: none|ellipse|rect, size, feather}、color{exposure, contrast, saturation, temperature, tint，每项 −1 到 1，0 是不动}）、set_speed（id、speed 为 0.25 到 4，片段在时间线上跟着变长变短）、set_key（id、prop 为 x|y|scale|opacity、t 是片段里的第几秒、v 是值，v 为 null 表示删掉这一帧）、" +
+        "add_track（kind 为 video 或 audio、name）、update_track（id 加 name、locked、off、volume（0 到 2）、fx{highpass 赫兹, denoise 0 到 3, compress, duck：别的轨有声音时自动压低这条轨，常用在音乐轨}）、remove_track（id）、set_master（grade 是整条片子的调色，格式同 color；loudness 是导出时的响度目标，常用 −14（短视频）、−16（播客）、−23（广播），null 是不处理）。" +
         "规则：同一条轨上的片段不能重叠；画面片段放画面轨，声音片段放声音轨；锁住的轨道你改不了，不要去试，告诉用户。靠上的画面轨盖住靠下的。",
       parameters: obj({ summary: { type: "string", description: "一句话告诉用户你打算怎么改、为什么" }, ops: { type: "array", items: { type: "object" } } }, ["summary", "ops"]),
     },

@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync, chmodSync } from "n
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ExportRecord } from "./timeline";
-import { DEFAULT_SETTINGS, type Asset, type CanvasDoc, type ChatSession, type Script, type Timeline, type ModelRecord, type Project, type Provider, type Settings, type Task } from "@super-media/core";
+import { DEFAULT_SETTINGS, type Asset, type CanvasDoc, type ChatSession, type Script, type Timeline, type Transcript, type ModelRecord, type Project, type Provider, type Settings, type Task } from "@super-media/core";
 
 interface Data {
   providers: Provider[];
@@ -16,6 +16,7 @@ interface Data {
   scripts: Script[];
   timelines: Timeline[];
   exports: ExportRecord[];
+  transcripts: Transcript[];
   /** 资产编号用到几了。只增不减，删掉的编号不复用。 */
   assetSeq: number;
 }
@@ -50,6 +51,7 @@ export class Store {
       scripts: loaded.scripts ?? [],
       timelines: loaded.timelines ?? [],
       exports: loaded.exports ?? [],
+      transcripts: loaded.transcripts ?? [],
       assetSeq: loaded.assetSeq ?? 0,
     };
     // 至少要有一个项目，任务、资产、对话都挂在项目下面。

@@ -1,0 +1,200 @@
+/**
+ * 文字剪辑：把语音识别出的词和时间线对上，删词就是剪画面。
+ *
+ * 词的时间都是“素材里的第几秒”。同一段素材不管剪成几个片段、放在哪、变没变速，转写结果都能复用。
+ */
+import { speedOf, type Clip, type Timeline } from "./timeline";
+
+export interface Word {
+  text: string;
+  start: number;
+  end: number;
+}
+
+export interface Transcript {
+  id: string;
+  /** 转写的是哪个素材文件。 */
+  src: string;
+  words: Word[];
+  language?: string;
+  modelId: string;
+  at: string;
+}
+
+export interface Range {
+  from: number;
+  to: number;
+}
+
+const round = (n: number) => Math.round(n * 1000) / 1000;
+
+/** 读语音识别接口的返回。必须带每个词的起止时间，不然没法对着词剪。 */
+export function readTranscription(body: unknown): Word[] {
+  const raw = (body as { words?: unknown } | null)?.words;
+  if (!Array.isArray(raw) || raw.length === 0) throw new Error("这个模型没有给每个词的时间，做不了文字剪辑。换一个支持词级时间戳的语音识别模型（比如 whisper 系列）。");
+  return raw.flatMap((w: { word?: unknown; text?: unknown; start?: unknown; end?: unknown }): Word[] => {
+    const text = (typeof w?.word === "string" ? w.word : typeof w?.text === "string" ? w.text : "").trim();
+    const start = Number(w?.start);
+    const end = Number(w?.end);
+    return text && Number.isFinite(start) && Number.isFinite(end) && end > start && start >= 0 ? [{ text, start: round(start), end: round(end) }] : [];
+  });
+}
+
+/** 落在这个片段用到的那段素材里的词。 */
+export function wordsInClip(clip: Pick<Clip, "offset" | "duration" | "speed">, words: Word[]): Word[] {
+  const from = clip.offset;
+  const to = clip.offset + clip.duration * speedOf(clip);
+  return words.filter((w) => w.start >= from - 0.01 && w.end <= to + 0.01);
+}
+
+/** 素材里的时间换成时间线上的时间。 */
+export function toTimeline(clip: Pick<Clip, "start" | "offset" | "speed">, sourceTime: number): number {
+  return round(clip.start + (sourceTime - clip.offset) / speedOf(clip));
+}
+
+const FILLERS = ["嗯", "呃", "额", "啊", "那个", "这个", "就是", "然后呢", "怎么说", "就是说", "um", "uh", "er", "like", "you know"];
+
+/** 口头禅。只认整个词就是口头禅的，不动句子里正常用到的“这个”“然后”。 */
+export function findFillers(words: Word[]): Word[] {
+  const strip = (s: string) => s.replace(/[，。！？、,.!?…\s]/g, "").toLowerCase();
+  return words.filter((w) => FILLERS.includes(strip(w.text)));
+}
+
+/** 两个词之间超过 min 秒的停顿。 */
+export function findPauses(words: Word[], min: number): Range[] {
+  const out: Range[] = [];
+  for (let i = 1; i < words.length; i += 1) {
+    const gap = words[i]!.start - words[i - 1]!.end;
+    if (gap >= min) out.push({ from: words[i - 1]!.end, to: words[i]!.start });
+  }
+  return out;
+}
+
+/**
+ * 把“剪掉素材里的这几段”换成对时间线的操作：原片段换成留下来的几段，接在一起，
+ * 同一条轨上后面的片段往前补上剪掉的时间。
+ */
+export function cutOps(timeline: Timeline, clipId: string, ranges: Range[], makeId: () => string): unknown[] {
+  const clip = timeline.clips.find((c) => c.id === clipId);
+  if (!clip) throw new Error("找不到这个片段。");
+  if (!clip.sourceDuration) throw new Error("图片和文字片段没有可以按词剪的内容。");
+  const speed = speedOf(clip);
+  const from = clip.offset;
+  const to = clip.offset + clip.duration * speed;
+  // 剪掉的范围先收到片段里、按时间排好、叠在一起的并起来。
+  const cuts = ranges
+    .map((r) => ({ from: Math.max(from, r.from), to: Math.min(to, r.to) }))
+    .filter((r) => r.to - r.from > 0.01)
+    .sort((a, b) => a.from - b.from)
+    .reduce<Range[]>((merged, r) => {
+      const last = merged[merged.length - 1];
+      if (last && r.from <= last.to + 0.001) last.to = Math.max(last.to, r.to);
+      else merged.push({ ...r });
+      return merged;
+    }, []);
+  if (cuts.length === 0) return [];
+  const keep: Range[] = [];
+  let cursor = from;
+  for (const cut of cuts) {
+    if (cut.from - cursor > 0.1 * speed) keep.push({ from: cursor, to: cut.from });
+    cursor = cut.to;
+  }
+  if (to - cursor > 0.1 * speed) keep.push({ from: cursor, to });
+  if (keep.length === 0) throw new Error("这样剪，整个片段都会被剪掉。要去掉它的话直接删片段。");
+
+  const ops: unknown[] = [{ type: "delete_clips", ids: [clip.id] }];
+  let at = clip.start;
+  keep.forEach((piece, i) => {
+    const duration = round((piece.to - piece.from) / speed);
+    ops.push({
+      type: "add_clip",
+      clip: { ...clip, id: i === 0 ? `${clip.id}-${makeId()}` : `clip-${makeId()}`, start: round(at), duration, offset: round(piece.from), keys: {}, fadeIn: i === 0 ? clip.fadeIn : 0, fadeOut: i === keep.length - 1 ? clip.fadeOut : 0, transition: i === 0 ? clip.transition : { type: "none", duration: clip.transition.duration } },
+    });
+    at += duration;
+  });
+  const removed = round(clip.start + clip.duration - at);
+  // 后面的片段从前往后依次往前挪，这样挪的过程中不会互相撞上。
+  for (const later of timeline.clips.filter((c) => c.trackId === clip.trackId && c.start >= clip.start + clip.duration - 0.001).sort((a, b) => a.start - b.start)) {
+    ops.push({ type: "move_clip", id: later.id, start: round(later.start - removed) });
+  }
+  return ops;
+}
+
+export interface SubtitleLine {
+  text: string;
+  start: number;
+  end: number;
+}
+
+/** 把词拼成一行行字幕：遇到句读、长停顿、或者一行太长就断。标点不放进字幕。 */
+export function subtitleLines(words: Word[], maxChars = 16, maxGap = 0.7): SubtitleLine[] {
+  const lines: SubtitleLine[] = [];
+  let current: Word[] = [];
+  const strip = (s: string) => s.replace(/[，。！？、；：,.!?;:…“”"]/g, "");
+  const cjk = (s: string) => /[㐀-鿿]/.test(s);
+  const join = (list: Word[]) => list.map((w) => strip(w.text)).reduce((text, part) => (text && part && !cjk(text.slice(-1)) && !cjk(part[0]!) ? `${text} ${part}` : text + part), "");
+  const flush = () => {
+    const text = join(current);
+    if (text) lines.push({ text, start: current[0]!.start, end: current[current.length - 1]!.end });
+    current = [];
+  };
+  for (const word of words) {
+    const last = current[current.length - 1];
+    if (last && (word.start - last.end > maxGap || join([...current, word]).length > maxChars)) flush();
+    current.push(word);
+    if (/[，。！？；,.!?;]$/.test(word.text)) flush();
+  }
+  flush();
+  return lines;
+}
+
+function stamp(seconds: number): string {
+  const ms = Math.round(seconds * 1000);
+  const pad = (v: number, len = 2) => String(v).padStart(len, "0");
+  return `${pad(Math.floor(ms / 3_600_000))}:${pad(Math.floor(ms / 60_000) % 60)}:${pad(Math.floor(ms / 1000) % 60)},${pad(ms % 1000, 3)}`;
+}
+
+export function toSrt(lines: SubtitleLine[]): string {
+  return lines.map((line, i) => `${i + 1}\n${stamp(line.start)} --> ${stamp(line.end)}\n${line.text}\n`).join("\n");
+}
+
+/** 从长内容里挑出来的一段，可以单独做成短片。时间是素材里的时间。 */
+export interface Highlight {
+  from: number;
+  to: number;
+  title: string;
+  why: string;
+  /** 这一段说了什么。取自识别结果，不是模型写的。 */
+  text: string;
+}
+
+/** 让对话模型从一行行带编号的话里挑出适合单独成片的几段。只让它回行号，不让它复述原话。 */
+export function highlightsMessage(lines: SubtitleLine[], count: number): string {
+  return [
+    `下面是一段口播的逐句文字，每句前面是编号和起止时间（秒）。从里面挑出最多 ${count} 段适合单独剪成短视频的内容。`,
+    "每一段要求：是连续的几句；单独看能看懂，有头有尾；开头几秒就能抓住人；长度在 8 到 90 秒之间；各段之间不重叠。",
+    "没有合适的就少挑，宁缺毋滥。",
+    '只回一个 JSON：{"picks":[{"from":起始句编号,"to":结束句编号,"title":"不超过 16 个字的标题","why":"一句话说为什么这段值得单独发"}]}',
+    "",
+    ...lines.map((line, i) => `${i + 1} [${line.start.toFixed(1)}–${line.end.toFixed(1)}] ${line.text}`),
+  ].join("\n");
+}
+
+/** 读模型挑的段落。行号不对、太短太长、互相重叠的都丢掉；内容文字从我们自己的识别结果里取。 */
+export function readHighlights(answer: unknown, lines: SubtitleLine[]): Highlight[] {
+  const picks = (answer as { picks?: unknown } | null)?.picks;
+  const out: Highlight[] = [];
+  for (const pick of Array.isArray(picks) ? picks : []) {
+    const from = Number((pick as { from?: unknown })?.from);
+    const to = Number((pick as { to?: unknown })?.to);
+    if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < from || to > lines.length) continue;
+    const start = lines[from - 1]!.start;
+    const end = lines[to - 1]!.end;
+    if (end - start < 3 || end - start > 180) continue;
+    if (out.some((h) => start < h.to && end > h.from)) continue;
+    const title = typeof (pick as { title?: unknown }).title === "string" ? (pick as { title: string }).title.trim().slice(0, 40) : "";
+    const why = typeof (pick as { why?: unknown }).why === "string" ? (pick as { why: string }).why.trim().slice(0, 200) : "";
+    out.push({ from: start, to: end, title: title || `第 ${from} 到 ${to} 句`, why, text: lines.slice(from - 1, to).map((l) => l.text).join("，") });
+  }
+  return out.sort((a, b) => a.from - b.from);
+}

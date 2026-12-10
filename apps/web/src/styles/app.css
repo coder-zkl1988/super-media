@@ -305,3 +305,27 @@ textarea.input.raw-edit { height: 180px; padding: 8px 10px; font-family: ui-mono
 .tl-clip .grip { flex: 0 0 7px; align-self: stretch; cursor: ew-resize; background: rgba(16, 19, 20, 0.14); }
 .tl-clip.on .grip { background: var(--ink); }
 .tl-playhead { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--price); pointer-events: none; }
+
+/* 文字剪辑、调色、混音 */
+.side-panel.wide { flex: 1 1 380px; max-width: 460px; }
+.scrub { width: 100%; accent-color: var(--ink); }
+.words { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 1px; padding: 12px; border-radius: 10px; background: var(--surface); max-height: 38vh; overflow-y: auto; line-height: 1.9; }
+.word { border: none; background: transparent; padding: 1px 4px; border-radius: 5px; font-size: 15px; color: var(--ink); }
+.word:hover { background: var(--surface-active); }
+.word.filler { text-decoration: underline wavy var(--amber); text-underline-offset: 4px; }
+.word.now { background: var(--ink); color: var(--lime); }
+.word.cut { background: var(--flame-tint); color: var(--text-2); text-decoration: line-through; }
+.pause { margin: 0 4px; font-size: 11px; color: var(--text-2); font-family: var(--font-num); white-space: nowrap; }
+.slider { display: grid; grid-template-columns: 44px 1fr 62px; align-items: center; gap: 10px; font-size: 12.5px; color: var(--text-body); }
+.slider input[type="range"] { width: 100%; accent-color: var(--ink); }
+.slider .num { text-align: right; font-size: 13px; color: var(--ink); }
+.btn.look.on { background: var(--ink); color: var(--lime); border-color: var(--ink); }
+.scopes { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.scopes canvas { width: 100%; height: 128px; border-radius: 8px; background: var(--ink); image-rendering: pixelated; }
+.strips { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; }
+.strip { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 10px; background: var(--surface); }
+.strip.off { opacity: 0.55; }
+.measure { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.measure > div { display: flex; flex-direction: column; gap: 2px; padding: 12px; border-radius: 10px; background: var(--ink); }
+.measure .big { font-size: 30px; font-weight: 600; color: var(--lime); line-height: 1; }
+.measure .meta { color: rgba(255, 255, 255, 0.6); }

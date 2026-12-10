@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
-import type { Asset, CanvasDoc, ChatSession, ModelRecord, Script, Timeline, Project, Provider, Settings, Task } from "@super-media/core";
+import type { Asset, CanvasDoc, ChatSession, ModelRecord, Script, Timeline, Transcript, Project, Provider, Settings, Task } from "@super-media/core";
 
 export interface AppState {
   providers: Array<Provider & { keyHint: string }>;
@@ -15,6 +15,10 @@ export interface AppState {
   scripts: Script[];
   timelines: Timeline[];
   exports: ExportRecord[];
+  /** 语音识别的结果，按素材文件存。 */
+  transcripts: Transcript[];
+  /** 正在识别的素材文件。 */
+  transcribing: string[];
   timelineUndo: string[];
   /** 这台电脑上有没有 ffmpeg。没有就不能导出。 */
   ffmpeg: { available: boolean; version?: string };
@@ -48,7 +52,7 @@ export interface ExportRecord {
   url?: string;
   bytes?: number;
   notes: string[];
-  check?: { seconds: number; width: number; height: number; hasAudio: boolean; problems: string[] };
+  check?: { seconds: number; width: number; height: number; hasAudio: boolean; problems: string[]; loudness?: number; peak?: number };
   error?: { message: string; raw?: string };
   createdAt: string;
   finishedAt?: string;
