@@ -4,7 +4,12 @@
  * 能带过去的只有“哪个素材、放在哪、用哪一段、多快、多响”。调色、关键帧、蒙版、转场、
  * 每轨效果链各家的做法都不一样，带不过去，调用的地方要把这一点告诉用户。
  */
-import { speedOf, timelineDuration, type Clip, type Timeline } from "./timeline";
+import { sourceUsed, timelineDuration, type Clip, type Timeline } from "./timeline";
+
+/** 交给别的剪辑软件时，变速曲线带不过去，按这个片段的平均速度算。没做曲线的片段，平均速度就是它的速度。 */
+const speedOf = (clip: Clip) => sourceUsed(clip) / clip.duration;
+/** 调整层没有素材，别的软件里也没有对应的东西，不带过去。 */
+const portable = (timeline: Timeline): Timeline => ({ ...timeline, clips: timeline.clips.filter((c) => c.kind !== "adjust") });
 
 export interface MediaFacts {
   /** 这个素材在磁盘上的绝对路径。 */
@@ -29,6 +34,9 @@ export function handoffNotes(timeline: Timeline, target: "premiere" | "jianying"
   if (timeline.tracks.some((t) => t.fx && (t.fx.highpass || t.fx.denoise || t.fx.compress || t.fx.duck)) || typeof timeline.loudness === "number") notes.push("每轨的效果（切低频、降噪、压缩、让路）和整片的响度目标带不过去。");
   if (used((c) => c.fadeIn > 0 || c.fadeOut > 0)) notes.push("声音的淡入淡出带不过去。");
   if (used((c) => !!c.motion)) notes.push(target === "premiere" ? "动效片段是带透明通道的 WebM，Premiere 一般读不了；达芬奇可以。要在 Premiere 里用，先在这里导出成片，或者把动效片段另外转成 ProRes 4444。" : "动效片段是带透明通道的 WebM，剪映不一定读得了。");
+  if (used((c) => c.kind === "adjust")) notes.push("调整层带不过去。");
+  if (used((c) => !!c.ramp)) notes.push("变速曲线带不过去，那几个片段按平均速度匀速播放，长度不变。");
+  if (used((c) => !!c.chroma)) notes.push("抠像带不过去，要在那边重新抠。");
   if (used((c) => c.kind === "text")) notes.push("字幕和文字是作为透明底的图片带过去的，在那边不能改字。要能改的字幕，用一起导出的 SRT 文件。");
   return notes;
 }
@@ -38,6 +46,7 @@ export function handoffNotes(timeline: Timeline, target: "premiere" | "jianying"
  * 素材用绝对路径引用，不打包：文件就在这台电脑上。
  */
 export function premiereXml(timeline: Timeline, media: (src: string) => MediaFacts): string {
+  timeline = portable(timeline);
   const fps = timeline.fps;
   const rate = (pad: string) => [`${pad}<rate>`, `${pad}  <timebase>${fps}</timebase>`, `${pad}  <ntsc>FALSE</ntsc>`, `${pad}</rate>`];
   const format = (w: number, h: number, pad: string) => [`${pad}<samplecharacteristics>`, ...rate(`${pad}  `), `${pad}  <width>${w}</width>`, `${pad}  <height>${h}</height>`, `${pad}  <anamorphic>FALSE</anamorphic>`, `${pad}  <pixelaspectratio>square</pixelaspectratio>`, `${pad}  <fielddominance>none</fielddominance>`, `${pad}</samplecharacteristics>`];
@@ -162,6 +171,7 @@ export function premiereXml(timeline: Timeline, media: (src: string) => MediaFac
  * 没有在剪映里实际打开验证过；新版剪映会把草稿加密，很可能认不了。
  */
 export function jianyingDraft(timeline: Timeline, media: (src: string) => MediaFacts, makeId: () => string, now: number): { content: unknown; meta: unknown } {
+  timeline = portable(timeline);
   const us = (seconds: number) => Math.max(0, Math.round(seconds * 1e6));
   const guid = () => makeId().toUpperCase();
   const range = (start: number, duration: number) => ({ start: us(start), duration: us(duration) });

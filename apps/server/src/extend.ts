@@ -23,7 +23,7 @@ export class HandoffManager {
     if (timelineDuration(timeline) <= 0) throw new RequestError("时间线是空的，没有可以交出去的东西。");
     // 每个素材在磁盘上的位置和尺寸。尺寸读不出来就按时间线的算。
     const facts = new Map<string, MediaFacts>();
-    for (const src of new Set(timeline.clips.map((c) => c.src))) {
+    for (const src of new Set(timeline.clips.filter((c) => c.kind !== "adjust").map((c) => c.src))) {
       let path: string;
       try {
         path = this.tasks.mediaFile(src);

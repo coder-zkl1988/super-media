@@ -67,14 +67,15 @@ export interface Track {
   fx?: TrackFx;
 }
 
-export type ClipKind = "video" | "image" | "audio" | "text";
+/** adjust 是调整层：自己没有画面，它的调色作用在它下面所有的画面上，只在它占的这段时间里生效。 */
+export type ClipKind = "video" | "image" | "audio" | "text" | "adjust";
 
 /** 可以做关键帧的属性。x、y 是相对画面宽高的偏移（0 是居中，0.5 是往右或往下半个画面）；scale 1 是刚好放进画面；opacity 0 到 1。 */
-export type KeyProp = "x" | "y" | "scale" | "opacity";
-export const KEY_PROPS: KeyProp[] = ["x", "y", "scale", "opacity"];
-export const KEY_LABEL: Record<KeyProp, string> = { x: "左右", y: "上下", scale: "缩放", opacity: "不透明度" };
-const KEY_DEFAULT: Record<KeyProp, number> = { x: 0, y: 0, scale: 1, opacity: 1 };
-const KEY_RANGE: Record<KeyProp, [number, number]> = { x: [-2, 2], y: [-2, 2], scale: [0.05, 8], opacity: [0, 1] };
+export type KeyProp = "x" | "y" | "scale" | "opacity" | "mask";
+export const KEY_PROPS: KeyProp[] = ["x", "y", "scale", "opacity", "mask"];
+export const KEY_LABEL: Record<KeyProp, string> = { x: "左右", y: "上下", scale: "缩放", opacity: "不透明度", mask: "蒙版大小" };
+const KEY_DEFAULT: Record<KeyProp, number> = { x: 0, y: 0, scale: 1, opacity: 1, mask: 0.8 };
+const KEY_RANGE: Record<KeyProp, [number, number]> = { x: [-2, 2], y: [-2, 2], scale: [0.05, 8], opacity: [0, 1], mask: [0.05, 1] };
 
 /** t 是从片段开头算起的秒数。 */
 export interface Keyframe {
@@ -115,7 +116,11 @@ export interface Clip {
   mask: { shape: MaskShape; size: number; feather: number };
   /** 播放速度，1 是原速。老数据里没有，按 1 算。片段在时间线上的长度 = 用到的素材长度 ÷ 速度。 */
   speed?: number;
-  /** 这个片段的调色。 */
+  /** 变速曲线：速度从 speed 匀速变到 to。used 是这段一共用掉多少秒素材（变速曲线下它和时间线上的长度不再是简单的倍数关系）。 */
+  ramp?: { to: number; used: number };
+  /** 抠像：把接近这个颜色的地方变透明（绿幕、蓝幕）。similarity 越大抠得越多，blend 是边缘过渡。 */
+  chroma?: { color: string; similarity: number; blend: number };
+  /** 这个片段的调色。调整层的调色作用在它下面的所有画面上。 */
   color?: Grade;
   /** 文字片段的内容和样式，改了以后界面会重新画那张图。 */
   text?: { content: string; size: number; color: string; position: "top" | "middle" | "bottom" };
@@ -177,11 +182,11 @@ export interface Timeline {
 export type TimelineOp =
   | { type: "add_track"; track: Track; index?: number }
   | { type: "update_track"; id: string; patch: Partial<Pick<Track, "name" | "locked" | "off" | "volume" | "fx">> }
-  | { type: "set_speed"; id: string; speed: number }
+  | { type: "set_speed"; id: string; speed: number; to?: number }
   | { type: "set_master"; grade?: Grade; loudness?: number | null }
   | { type: "remove_track"; id: string }
   | { type: "add_clip"; clip: Clip }
-  | { type: "update_clip"; id: string; patch: Partial<Pick<Clip, "name" | "volume" | "fadeIn" | "fadeOut" | "transition" | "mask" | "text" | "src" | "color">> }
+  | { type: "update_clip"; id: string; patch: Partial<Pick<Clip, "name" | "volume" | "fadeIn" | "fadeOut" | "transition" | "mask" | "text" | "src" | "color">> & { chroma?: Clip["chroma"] | null } }
   | { type: "move_clip"; id: string; start: number; trackId?: string }
   | { type: "trim_clip"; id: string; edge: "start" | "end"; to: number; ripple?: boolean }
   | { type: "roll_edit"; id: string; to: number }
@@ -295,6 +300,46 @@ export function speedOf(clip: Pick<Clip, "speed">): number {
   return clip.speed && clip.speed > 0 ? clip.speed : 1;
 }
 
+type Timed = Pick<Clip, "speed" | "ramp" | "duration">;
+/** 这个片段一共用掉多少秒素材。 */
+export function sourceUsed(clip: Timed): number {
+  return clip.ramp ? clip.ramp.used : clip.duration * speedOf(clip);
+}
+/** 变速曲线下，用掉 used 秒素材、速度从 a 匀速变到 b，在时间线上占多长。 */
+export function rampDuration(used: number, a: number, b: number): number {
+  return Math.abs(b - a) < 1e-6 ? used / a : (used / (b - a)) * Math.log(b / a);
+}
+/** 片段播到第 local 秒时，放到了素材的第几秒（从片段用到的那段素材的开头算）。 */
+export function sourceAt(clip: Timed, local: number): number {
+  const a = speedOf(clip);
+  if (!clip.ramp || Math.abs(clip.ramp.to - a) < 1e-6) return local * a;
+  const k = (clip.ramp.to - a) / clip.ramp.used;
+  return Math.min(clip.ramp.used, (a / k) * (Math.exp(k * local) - 1));
+}
+/** 反过来：素材的第 used 秒落在片段的第几秒。 */
+export function localAt(clip: Timed, used: number): number {
+  const a = speedOf(clip);
+  if (!clip.ramp || Math.abs(clip.ramp.to - a) < 1e-6) return used / a;
+  const k = (clip.ramp.to - a) / clip.ramp.used;
+  return Math.log(1 + (k * used) / a) / k;
+}
+/** 片段播到第 local 秒那一刻的速度。 */
+export function speedAt(clip: Timed, local: number): number {
+  const a = speedOf(clip);
+  return clip.ramp ? a + ((clip.ramp.to - a) * sourceAt(clip, local)) / clip.ramp.used : a;
+}
+/** 蒙版在片段第 t 秒的大小：做了关键帧就按关键帧，没做就是固定的那个值。 */
+export function maskSizeAt(clip: Pick<Clip, "keys" | "mask">, t: number): number {
+  return clip.keys.mask?.length ? valueAt(clip, "mask", t) : clip.mask.size;
+}
+
+function readChroma(v: unknown): Clip["chroma"] | undefined {
+  if (typeof v !== "object" || v === null) return undefined;
+  const o = v as Record<string, unknown>;
+  if (typeof o.color !== "string" || !/^#[0-9a-f]{6}$/i.test(o.color)) return undefined;
+  return { color: o.color.toLowerCase(), similarity: finite(o.similarity) ? clamp(o.similarity, 0.01, 0.6) : 0.15, blend: finite(o.blend) ? clamp(o.blend, 0, 0.5) : 0.08 };
+}
+
 const media = (v: unknown): string | undefined => (typeof v === "string" && /^\/media\/[^/]+$/.test(v) ? v : undefined);
 
 /**
@@ -334,7 +379,12 @@ export function normalizeTimelineOps(timeline: Timeline, input: unknown, makeId:
       case "remove_track":
         return { type: "remove_track", id: id() };
       case "set_speed":
-        return { type: "set_speed", id: id(), speed: finite(op.speed) && op.speed >= 0.25 && op.speed <= 4 ? Math.round(op.speed * 100) / 100 : fail("速度在 0.25 到 4 之间。") };
+        return {
+          type: "set_speed",
+          id: id(),
+          speed: finite(op.speed) && op.speed >= 0.25 && op.speed <= 4 ? Math.round(op.speed * 100) / 100 : fail("速度在 0.25 到 4 之间。"),
+          ...(op.to === undefined || op.to === null ? {} : { to: finite(op.to) && op.to >= 0.25 && op.to <= 4 ? Math.round(op.to * 100) / 100 : fail("变速曲线结尾的速度 to 也在 0.25 到 4 之间。") }),
+        };
       case "set_master": {
         const out: Extract<TimelineOp, { type: "set_master" }> = { type: "set_master" };
         const grade = readGrade(op.grade);
@@ -346,8 +396,9 @@ export function normalizeTimelineOps(timeline: Timeline, input: unknown, makeId:
       case "add_clip": {
         const c = ((op.clip as Record<string, unknown> | undefined) ?? op) as Record<string, unknown>;
         const kind = c.kind as ClipKind;
-        if (!["video", "image", "audio", "text"].includes(kind)) fail("片段的 kind 只能是 video、image、audio、text。");
-        const src = media(c.src) ?? fail("片段要有 src（/media/ 下的文件）。");
+        if (!["video", "image", "audio", "text", "adjust"].includes(kind)) fail("片段的 kind 只能是 video、image、audio、text、adjust。");
+        // 调整层没有素材文件。
+        const src = kind === "adjust" ? "" : (media(c.src) ?? fail("片段要有 src（/media/ 下的文件）。"));
         const trackId = str(c.trackId ?? c.track, 80) || timeline.tracks.find((t) => t.kind === (kind === "audio" ? "audio" : "video") && !t.locked)?.id || fail("没有能放这个片段的轨道。");
         const sourceDuration = finite(c.sourceDuration) && c.sourceDuration > 0 ? round(c.sourceDuration) : undefined;
         const offset = finite(c.offset) ? Math.max(0, round(c.offset)) : 0;
@@ -367,7 +418,7 @@ export function normalizeTimelineOps(timeline: Timeline, input: unknown, makeId:
             id: str(c.id, 80) || `clip-${makeId()}`,
             trackId,
             kind,
-            name: str(c.name, 80) || { video: "视频", image: "图片", audio: "声音", text: "文字" }[kind],
+            name: str(c.name, 80) || { video: "视频", image: "图片", audio: "声音", text: "文字", adjust: "调整层" }[kind],
             src,
             start,
             duration,
@@ -382,6 +433,7 @@ export function normalizeTimelineOps(timeline: Timeline, input: unknown, makeId:
             mask: readMask(c.mask) ?? { shape: "none", size: 0.8, feather: 0.05 },
             speed: speed === 1 ? undefined : speed,
             color: readGrade(c.color),
+            chroma: kind === "video" || kind === "image" ? readChroma(c.chroma) : undefined,
             text: kind === "text" ? (readText(c.text) ?? fail("文字片段要有 text.content。")) : undefined,
             motion: kind === "video" ? readMotion(c.motion) : undefined,
           },
@@ -403,6 +455,8 @@ export function normalizeTimelineOps(timeline: Timeline, input: unknown, makeId:
         if (media(p.src)) patch.src = media(p.src);
         const color = readGrade(p.color);
         if (color) patch.color = color;
+        if (p.chroma === null) patch.chroma = null;
+        else if (readChroma(p.chroma)) patch.chroma = readChroma(p.chroma);
         return { type: "update_clip", id: id(), patch };
       }
       case "move_clip":
@@ -480,16 +534,24 @@ export function applyTimelineOps(timeline: Timeline, ops: TimelineOp[], now: str
     };
   };
   /** 一个片段的结尾最远能拉到时间线上的第几秒，开头最早能拉到第几秒（受素材长度限制）。 */
+  /** 做了变速曲线的片段，长度和素材不再是简单的倍数关系，所以不让剪，免得悄悄算错。 */
+  const noRamp = (c: Clip, what: string) => {
+    if (c.ramp) fail(`“${c.name}”做了变速曲线，不能${what}。先把它的变速曲线去掉（结尾速度设成和开头一样），改完再加回来。`);
+  };
   const latestEnd = (c: Clip) => (c.sourceDuration ? c.start + (c.sourceDuration - c.offset) / speedOf(c) : Infinity);
   const earliestStart = (c: Clip) => (c.sourceDuration ? Math.max(0, c.start - c.offset / speedOf(c)) : 0);
   /** 把片段的开头挪到 to，结尾不动。 */
   const withStart = (c: Clip, to: number): Clip => {
+    noRamp(c, "剪开头");
     const end = c.start + c.duration;
     const delta = to - c.start;
     return { ...c, start: round(to), duration: round(end - to), offset: c.sourceDuration ? round(c.offset + delta * speedOf(c)) : 0, keys: clipKeys(c.keys, delta, end - to) };
   };
   /** 把片段的结尾挪到 to，开头不动。 */
-  const withEnd = (c: Clip, to: number): Clip => ({ ...c, duration: round(to - c.start), keys: clipKeys(c.keys, 0, to - c.start) });
+  const withEnd = (c: Clip, to: number): Clip => {
+    noRamp(c, "剪结尾");
+    return { ...c, duration: round(to - c.start), keys: clipKeys(c.keys, 0, to - c.start) };
+  };
   const track = (id: string): Track => tracks.find((t) => t.id === id) ?? fail(`没有编号为 ${id} 的轨道。`);
   const fail = (message: string): never => {
     throw new TimelineError(message);
@@ -530,9 +592,16 @@ export function applyTimelineOps(timeline: Timeline, ops: TimelineOp[], now: str
         clips = [...clips, { ...op.clip }];
         break;
       }
-      case "update_clip":
-        put({ ...editable(op.id), ...op.patch });
+      case "update_clip": {
+        const clip = editable(op.id);
+        const { chroma, ...rest } = op.patch;
+        if (chroma && clip.kind !== "video" && clip.kind !== "image") fail(`“${clip.name}”不是视频或图片，没有可以抠的画面。`);
+        const next: Clip = { ...clip, ...rest };
+        if (chroma === null) delete next.chroma;
+        else if (chroma) next.chroma = chroma;
+        put(next);
         break;
+      }
       case "move_clip": {
         const clip = editable(op.id);
         if (op.trackId && track(op.trackId).locked) fail(`“${track(op.trackId).name}”这条轨锁住了，不能把片段挪上去。`);
@@ -646,11 +715,12 @@ export function applyTimelineOps(timeline: Timeline, ops: TimelineOp[], now: str
       case "slip_clip": {
         const clip = editable(op.id);
         if (!clip.sourceDuration) fail(`“${clip.name}”是图片或文字，没有可以错开的素材。`);
-        put({ ...clip, offset: round(clamp(op.offset, 0, clip.sourceDuration! - clip.duration * speedOf(clip))) });
+        put({ ...clip, offset: round(clamp(op.offset, 0, clip.sourceDuration! - sourceUsed(clip))) });
         break;
       }
       case "split_clip": {
         const clip = editable(op.id);
+        noRamp(clip, "切开");
         if (clips.some((c) => c.id === op.newId)) fail(`片段编号 ${op.newId} 已经有了。`);
         const cut = op.at - clip.start;
         if (cut < MIN || clip.duration - cut < MIN) fail(`要在“${clip.name}”中间切，现在这一刀太靠边了。`);
@@ -662,12 +732,17 @@ export function applyTimelineOps(timeline: Timeline, ops: TimelineOp[], now: str
         const clip = editable(op.id);
         if (!clip.sourceDuration) fail(`“${clip.name}”是图片或文字，没有速度可以改。直接改它的长度就行。`);
         // 用到的那段素材不变，变的是它在时间线上占多长。
-        const duration = round((clip.duration * speedOf(clip)) / op.speed);
+        const used = sourceUsed(clip);
+        const ramped = op.to !== undefined && Math.abs(op.to - op.speed) > 1e-6;
+        const duration = round(ramped ? rampDuration(used, op.speed, op.to!) : used / op.speed);
         if (duration < MIN) fail(`“${clip.name}”这样变速后比 ${MIN} 秒还短。`);
         const ratio = duration / clip.duration;
         const keys: Clip["keys"] = {};
         for (const prop of KEY_PROPS) if (clip.keys[prop]) keys[prop] = clip.keys[prop]!.map((k) => ({ t: round(k.t * ratio), v: k.v }));
-        put({ ...clip, speed: op.speed === 1 ? undefined : op.speed, duration, keys });
+        const next: Clip = { ...clip, speed: op.speed === 1 ? undefined : op.speed, duration, keys };
+        if (ramped) next.ramp = { to: op.to!, used: round(used) };
+        else delete next.ramp;
+        put(next);
         break;
       }
       case "set_master":
@@ -687,7 +762,8 @@ export function applyTimelineOps(timeline: Timeline, ops: TimelineOp[], now: str
       }
       case "set_key": {
         const clip = editable(op.id);
-        if (clip.kind === "audio") fail("声音片段没有画面属性可以做关键帧。音量的变化用淡入淡出。");
+        if (clip.kind === "audio" || clip.kind === "adjust") fail(clip.kind === "audio" ? "声音片段没有画面属性可以做关键帧。音量的变化用淡入淡出。" : "调整层没有位置和大小，不能做关键帧。");
+        if (op.prop === "mask" && clip.mask.shape === "none") fail(`“${clip.name}”还没有蒙版。先给它选一个蒙版形状，再给蒙版大小做关键帧。`);
         if (op.t > clip.duration + 1e-6) fail(`关键帧的时间超出了“${clip.name}”的长度。`);
         const others = (clip.keys[op.prop] ?? []).filter((k) => Math.abs(k.t - op.t) > 0.02);
         const next = op.v === null ? others : [...others, { t: op.t, v: op.v }].sort((a, b) => a.t - b.t);
@@ -708,6 +784,7 @@ export function applyTimelineOps(timeline: Timeline, ops: TimelineOp[], now: str
     const t = tracks.find((x) => x.id === clip.trackId) ?? fail(`片段“${clip.name}”所在的轨道不存在。`);
     if ((clip.kind === "audio") !== (t.kind === "audio")) fail(`“${clip.name}”是${clip.kind === "audio" ? "声音" : "画面"}，不能放在${t.kind === "audio" ? "声音" : "画面"}轨“${t.name}”上。`);
     if (clip.start < 0 || clip.duration < MIN - 1e-6) fail(`“${clip.name}”的位置或长度不对。`);
+    if (clip.ramp && !clip.sourceDuration) fail(`“${clip.name}”没有素材长度，做不了变速曲线。`);
   }
   for (const t of tracks) {
     const mine = clips.filter((c) => c.trackId === t.id).sort((a, b) => a.start - b.start);
@@ -733,11 +810,17 @@ function clipKeys(keys: Clip["keys"], shift: number, duration: number): Clip["ke
   return out;
 }
 
+/** 在某一刻正在生效的调整层，以及每一层压在第几条画面轨上（数字小的在上面）。 */
+export function adjustmentsAt(timeline: Pick<Timeline, "tracks" | "clips">, time: number): Array<{ clip: Clip; level: number }> {
+  const order = timeline.tracks.filter((t) => t.kind === "video" && !t.off).map((t) => t.id);
+  return timeline.clips.filter((c) => c.kind === "adjust" && order.includes(c.trackId) && isGraded(c.color) && time >= c.start && time < c.start + c.duration).map((clip) => ({ clip, level: order.indexOf(clip.trackId) }));
+}
+
 /** 在某一刻，各条画面轨上正在显示的片段，从下往上排（轨道列表里靠后的在下面）。 */
 export function visibleAt(timeline: Pick<Timeline, "tracks" | "clips">, time: number): Clip[] {
   const order = timeline.tracks.filter((t) => t.kind === "video" && !t.off).map((t) => t.id);
   return timeline.clips
-    .filter((c) => c.kind !== "audio" && order.includes(c.trackId) && time >= c.start && time < c.start + c.duration)
+    .filter((c) => c.kind !== "audio" && c.kind !== "adjust" && order.includes(c.trackId) && time >= c.start && time < c.start + c.duration)
     .sort((a, b) => order.indexOf(b.trackId) - order.indexOf(a.trackId));
 }
 
@@ -753,7 +836,7 @@ export function describeTimeline(t: Timeline): string {
     const mine = t.clips.filter((c) => c.trackId === track.id).sort((a, b) => a.start - b.start);
     lines.push(`- 轨 ${track.id}「${track.name}」（${track.kind === "video" ? "画面" : "声音"}${track.locked ? "，锁住了，不能改" : ""}${track.off ? "，已停用" : ""}）${mine.length ? "" : "：空"}`);
     for (const c of mine) {
-      const extra = [speedOf(c) !== 1 ? `${speedOf(c)} 倍速` : "", c.kind === "text" ? `文字“${clip(c.text?.content ?? "", 30)}”` : "", c.sourceDuration ? `素材长 ${c.sourceDuration} 秒，从第 ${c.offset} 秒用起` : "", c.transition.type !== "none" ? `入场${TRANSITION_LABEL[c.transition.type]} ${c.transition.duration} 秒` : "", Object.keys(c.keys).length ? `有关键帧：${Object.keys(c.keys).join("、")}` : ""].filter(Boolean);
+      const extra = [c.ramp ? `变速曲线 ${speedOf(c)}→${c.ramp.to} 倍速` : speedOf(c) !== 1 ? `${speedOf(c)} 倍速` : "", c.kind === "adjust" ? "调整层，调色作用在它下面的画面上" : "", c.chroma ? `抠掉 ${c.chroma.color}` : "", c.kind === "text" ? `文字“${clip(c.text?.content ?? "", 30)}”` : "", c.sourceDuration ? `素材长 ${c.sourceDuration} 秒，从第 ${c.offset} 秒用起` : "", c.transition.type !== "none" ? `入场${TRANSITION_LABEL[c.transition.type]} ${c.transition.duration} 秒` : "", Object.keys(c.keys).length ? `有关键帧：${Object.keys(c.keys).join("、")}` : ""].filter(Boolean);
       lines.push(`  - ${c.id} | ${c.kind} | 「${clip(c.name, 30)}」 | ${c.start} 到 ${round(c.start + c.duration)} 秒${extra.length ? ` | ${extra.join("，")}` : ""}`);
     }
   }
@@ -779,7 +862,7 @@ export function describeTimelineOps(t: Timeline, ops: TimelineOp[]): string[] {
       case "add_clip":
         return `在${trackName(op.clip.trackId)}的第 ${op.clip.start} 秒放上${name(op.clip.id)}，长 ${op.clip.duration} 秒`;
       case "update_clip":
-        return `修改${name(op.id)}：${Object.keys(op.patch).map((k) => ({ name: "名字", volume: "音量", fadeIn: "淡入", fadeOut: "淡出", transition: `入场转场改成${TRANSITION_LABEL[op.patch.transition?.type ?? "none"]}`, mask: "蒙版", text: "文字", src: "素材", color: "调色" })[k] ?? k).join("、")}`;
+        return `修改${name(op.id)}：${Object.keys(op.patch).map((k) => ({ name: "名字", volume: "音量", fadeIn: "淡入", fadeOut: "淡出", transition: `入场转场改成${TRANSITION_LABEL[op.patch.transition?.type ?? "none"]}`, mask: "蒙版", text: "文字", src: "素材", color: "调色", chroma: op.patch.chroma === null ? "取消抠像" : "抠像" })[k] ?? k).join("、")}`;
       case "move_clip":
         return `把${name(op.id)}挪到${op.trackId ? `${trackName(op.trackId)}的` : ""}第 ${op.start} 秒`;
       case "trim_clip":
@@ -803,7 +886,7 @@ export function describeTimelineOps(t: Timeline, ops: TimelineOp[]): string[] {
       case "split_clip":
         return `在第 ${op.at} 秒把${name(op.id)}切成两段`;
       case "set_speed":
-        return `把${name(op.id)}改成 ${op.speed} 倍速`;
+        return op.to !== undefined && op.to !== op.speed ? `把${name(op.id)}做成变速曲线：从 ${op.speed} 倍速匀速变到 ${op.to} 倍速` : `把${name(op.id)}改成 ${op.speed} 倍速`;
       case "set_master":
         return `整条片子：${[op.grade ? "改整体调色" : "", op.loudness === undefined ? "" : op.loudness === null ? "不再统一响度" : `导出时把响度拉到 ${op.loudness} LUFS`].filter(Boolean).join("，")}`;
       case "delete_clips":

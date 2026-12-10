@@ -163,7 +163,7 @@ export class TimelineManager {
     const timeline = this.find(timelineId);
     try {
       const ops = normalizeTimelineOps(timeline, input, id);
-      for (const op of ops) if (op.type === "add_clip") this.tasks.mediaFile(op.clip.src);
+      for (const op of ops) if (op.type === "add_clip" && op.clip.kind !== "adjust") this.tasks.mediaFile(op.clip.src);
       applyTimelineOps(timeline, ops, timeline.updatedAt);
       return ops;
     } catch (error) {
