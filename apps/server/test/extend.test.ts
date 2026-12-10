@@ -116,7 +116,7 @@ test("存储：按类别看占用；只有没人用的、放了一阵的文件�
 
     const report = (await t.api("GET", "/api/storage")).data;
     assert.equal(report.dir, t.dataDir);
-    assert.deepEqual(report.groups.map((g: any) => [g.id, g.count]), [["export", 1], ["motion", 0], ["stock", 0], ["upload", 3], ["made", 0]]);
+    assert.deepEqual(report.groups.map((g: any) => [g.id, g.count]), [["export", 1], ["motion", 0], ["proxy", 0], ["nest", 0], ["stock", 0], ["upload", 3], ["made", 0]]);
     assert.equal(report.orphans.count, 2, "没人用的导入文件和没有记录的旧成片");
     assert.match((await t.api("POST", "/api/storage/clean", { what: "all" })).data.error, /只能清/);
     const cleaned = (await t.api("POST", "/api/storage/clean", { what: "orphans" })).data;
