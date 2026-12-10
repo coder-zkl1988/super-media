@@ -206,6 +206,11 @@ export class TimelineManager {
     return timeline;
   }
 
+  /** 程序替人新建好的时间线：把建它的那几步从撤销里拿掉，免得一撤销就空了。 */
+  forget(timelineId: string): void {
+    this.history.delete(timelineId);
+  }
+
   canUndo(timelineId: string): boolean {
     return (this.history.get(timelineId)?.length ?? 0) > 0;
   }
@@ -862,16 +867,20 @@ export class TimelineManager {
     const clip = timeline.clips.find((c) => c.id === clipId);
     if (!clip || !clip.sourceDuration || (clip.kind !== "audio" && !clip.hasAudio)) throw new RequestError("要选一个有声音的片段。");
     if (!this.ffmpeg.available) throw new RequestError("这台电脑上没有找到 ffmpeg，没法分析声音。装好 ffmpeg 后重启本程序。");
+    const found = await this.tempo(clip.src);
+    if (!found || found.confidence < 0.15) throw new RequestError("这段声音里没找到明显的节拍。鼓点清楚的音乐才找得准；说话声、氛围音乐找不出来。");
+    return this.apply(timelineId, [{ type: "set_beats", clipId, bpm: found.bpm, first: found.first }]);
+  }
+
+  /** 量一个文件的节拍（前 5 分钟）。找不到返回 null。 */
+  async tempo(src: string): Promise<ReturnType<typeof findBeats>> {
     const raw = join(tmpdir(), `sm-beats-${id()}.raw`);
     const rate = 8000;
     try {
-      // 最多分析前 5 分钟，足够定出速度。
-      await this.run(["-hide_banner", "-loglevel", "error", "-y", "-t", "300", "-i", this.tasks.mediaFile(clip.src), "-vn", "-ac", "1", "-ar", String(rate), "-f", "s16le", raw]);
+      await this.run(["-hide_banner", "-loglevel", "error", "-y", "-t", "300", "-i", this.tasks.mediaFile(src), "-vn", "-ac", "1", "-ar", String(rate), "-f", "s16le", raw]);
       if (!existsSync(raw)) throw new RequestError("读不出这个文件里的声音。");
       const bytes = readFileSync(raw);
-      const found = findBeats(new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2)), rate);
-      if (!found || found.confidence < 0.15) throw new RequestError("这段声音里没找到明显的节拍。鼓点清楚的音乐才找得准；说话声、氛围音乐找不出来。");
-      return this.apply(timelineId, [{ type: "set_beats", clipId, bpm: found.bpm, first: found.first }]);
+      return findBeats(new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2)), rate);
     } finally {
       rmSync(raw, { force: true });
     }

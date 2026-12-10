@@ -2,6 +2,11 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import {
   STAGES,
+  STYLE_PRESETS,
+  budgetCheck,
+  directionLines,
+  filmTypeOf,
+  seriesNote,
   frameLookMessage,
   readFrameLooks,
   StoryError,
@@ -82,7 +87,7 @@ export class DirectorManager {
     return production;
   }
 
-  create(input: { projectId: string; brief: string; seconds: number; ratio: string; voice: string; reference?: { id: string; approach: string }; pipeline?: unknown; sources?: string }): Production {
+  create(input: { projectId: string; brief: string; seconds: number; ratio: string; voice: string; reference?: { id: string; approach: string }; pipeline?: unknown; sources?: string; filmType?: unknown; look?: unknown; budget?: unknown; series?: { id?: string; episode?: number; total?: unknown } }): Production {
     const brief = input.brief.trim().slice(0, 1000);
     if (!this.store.data.projects.some((p) => p.id === input.projectId)) throw new RequestError("找不到这个项目。");
     if (brief.length < 4) throw new RequestError("用一句话说说想做什么片子。");
@@ -90,6 +95,17 @@ export class DirectorManager {
     if (!/^\d+:\d+$/.test(input.ratio)) throw new RequestError("画幅写成 16:9 这样。");
     if (!this.chatModel()) throw new RequestError("导演模式需要一个对话模型。去“设置 · 模型与接口”接一个。");
     if (input.reference && !this.store.data.references.find((r) => r.id === input.reference!.id)?.report?.approaches.some((a) => a.id === input.reference!.approach)) throw new RequestError("找不到选的那个参考做法。");
+    // 片型：在这里做的那几种决定按哪条流程走；在别处做的不收，告诉用户去哪。
+    const type = input.filmType === undefined || input.filmType === "" ? undefined : filmTypeOf(input.filmType);
+    if (input.filmType && !type) throw new RequestError("没有这种片型。");
+    if (type?.how.kind === "elsewhere") throw new RequestError(`“${type.label}”不在这里做：${type.how.where}。`);
+    if (type?.how.kind === "production") input.pipeline = type.how.pipeline;
+    const look = this.readLook(input.look);
+    const budget = input.budget === undefined || input.budget === null || input.budget === "" ? undefined : Number(input.budget);
+    if (budget !== undefined && (!Number.isFinite(budget) || budget < 0 || budget > 100_000)) throw new RequestError("预算上限写一个 0 到 100000 之间的数（元）。");
+    const total = input.series?.total === undefined ? undefined : Math.round(Number(input.series.total));
+    if (total !== undefined && (!Number.isFinite(total) || total < 2 || total > 50)) throw new RequestError("分集的话，一共 2 到 50 集。");
+    const series = input.series?.id && input.series.episode ? { id: input.series.id, episode: input.series.episode, total: total ?? input.series.episode } : total ? { id: id(), episode: 1, total } : undefined;
     const now = new Date().toISOString();
     const pipeline = pipelineOf(input.pipeline);
     // 资料：里面的网址拿去读，剩下的字当成用户贴进来的一段资料。
@@ -98,11 +114,43 @@ export class DirectorManager {
     const sourceText = sourceUrls.reduce((text, url) => text.split(url).join(" "), given).trim().slice(0, 8000);
     // 这种流程不带旁白，就算选了音色也不配。
     if (!pipeline.narration) input.voice = "";
-    const production: Production = { id: id(), projectId: input.projectId, brief, seconds: Math.round(input.seconds), ratio: input.ratio, voice: input.voice.trim().slice(0, 80), reference: input.reference, pipeline: pipeline.id, ...(sourceUrls.length ? { sourceUrls } : {}), ...(sourceText.length >= 20 ? { sourceText } : {}), stage: "research", status: "working", taskIds: [], log: [], createdAt: now, updatedAt: now };
+    const production: Production = { id: id(), projectId: input.projectId, brief, seconds: Math.round(input.seconds), ratio: input.ratio, voice: input.voice.trim().slice(0, 80), reference: input.reference, pipeline: pipeline.id, ...(type ? { filmType: type.id } : {}), ...(look ? { look } : {}), ...(budget !== undefined ? { budget: Math.round(budget * 100) / 100 } : {}), ...(series ? { series } : {}), ...(sourceUrls.length ? { sourceUrls } : {}), ...(sourceText.length >= 20 ? { sourceText } : {}), stage: "research", status: "working", taskIds: [], log: [], createdAt: now, updatedAt: now };
     this.store.data.productions.unshift(production);
-    this.note(production, "decision", `开始制作：${brief}（${production.seconds} 秒，${production.ratio}，按“${pipeline.label}”做${production.voice ? "，带旁白" : "，不要旁白"}）`);
+    const extras = [type ? `片型“${type.label}”` : "", look ? `风格“${look.id === "custom" ? look.text.slice(0, 20) : STYLE_PRESETS.find((x) => x.id === look.id)!.label}”` : "", budget !== undefined ? `预算上限 ${yuan(production.budget!)}` : "", series ? `第 ${series.episode} 集 / 共 ${series.total} 集` : ""].filter(Boolean);
+    this.note(production, "decision", `开始制作：${brief}（${production.seconds} 秒，${production.ratio}，按“${pipeline.label}”做${production.voice ? "，带旁白" : "，不要旁白"}${extras.length ? `；${extras.join("，")}` : ""}）`);
     this.go(production);
     return production;
+  }
+
+  private readLook(input: unknown): Production["look"] {
+    if (input === undefined || input === null || input === "") return undefined;
+    const o = (typeof input === "object" ? input : {}) as Record<string, unknown>;
+    const preset = STYLE_PRESETS.find((x) => x.id === o.id);
+    if (preset) return { id: preset.id, text: preset.look };
+    const text = typeof o.text === "string" ? o.text.replace(/\s+/g, " ").trim().slice(0, 200) : "";
+    if (o.id === "custom" && text.length >= 2) return { id: "custom", text };
+    throw new RequestError("风格选一个预设，或者选“自定义”写一句。");
+  }
+
+  /** 系列的下一集：设置照这一集的来（长度、画幅、旁白、片型、风格、预算），只换要讲的内容。 */
+  next(productionId: string, brief: string): Production {
+    const p = this.find(productionId);
+    if (!p.series) throw new RequestError("这次制作不是分集的。");
+    if (p.series.episode >= p.series.total) throw new RequestError(`已经是最后一集（第 ${p.series.total} 集）了。`);
+    const taken = this.store.data.productions.filter((x) => x.series?.id === p.series!.id).map((x) => x.series!.episode);
+    const episode = Math.max(...taken) + 1;
+    if (episode > p.series.total) throw new RequestError(`这个系列的 ${p.series.total} 集都开过了。`);
+    return this.create({ projectId: p.projectId, brief, seconds: p.seconds, ratio: p.ratio, voice: p.voice, pipeline: p.pipeline, filmType: p.filmType, look: p.look, budget: p.budget, series: { id: p.series.id, episode, total: p.series.total } });
+  }
+
+  /** 同一个系列里比它早的几集，给模型看。 */
+  private seriesLines(p: Production): string[] {
+    if (!p.series) return [];
+    const before = this.store.data.productions
+      .filter((x) => x.series?.id === p.series!.id && x.series.episode < p.series!.episode)
+      .sort((a, b) => a.series!.episode - b.series!.episode)
+      .map((x) => ({ episode: x.series!.episode, brief: x.brief, title: x.scriptId ? this.store.data.scripts.find((s) => s.id === x.scriptId)?.title : undefined }));
+    return [seriesNote(p.series, before)];
   }
 
   /** 用户在停下来的地方拍板。 */
@@ -138,8 +186,9 @@ export class DirectorManager {
       this.go(p);
     } else {
       if (input.approve !== true) throw new RequestError("点同意才会开始花钱。不想做了就点停下。");
-      this.note(p, "decision", `同意花费：估价 ${yuan(p.waiting.estimate)}`);
-      this.go(p, "approved");
+      if ((p.waiting.over || p.waiting.unknown) && input.overBudget !== true) throw new RequestError(p.waiting.over ? `估价超过了这次的预算上限 ${yuan(p.budget ?? null)}。要做就勾上“这次超过上限也做”，或者去分镜里删几个镜头再回来。` : `估价算不出来（有模型没填单价），预算上限 ${yuan(p.budget ?? null)} 管不住。要做就勾上“这次超过上限也做”。`);
+      this.note(p, "decision", `同意花费：估价 ${yuan(p.waiting.estimate)}${p.waiting.over ? `，超过了上限 ${yuan(p.budget ?? null)}，你说这次也做` : p.waiting.unknown ? `，估价算不出来，上限管不住，你说照样做` : ""}`);
+      this.go(p, p.waiting.over || p.waiting.unknown ? "over-approved" : "approved");
     }
     return p;
   }
@@ -335,7 +384,7 @@ export class DirectorManager {
       const sources = await this.gather(p);
       const readable = sources.filter((s) => s.ok);
       this.step(p, "正在做前期研究");
-      p.research = readResearch(await this.ask("给一条视频做前期研究", researchMessage(p.brief, p.seconds, ref && approach ? referenceBrief(ref, approach) : undefined, readable)));
+      p.research = readResearch(await this.ask("给一条视频做前期研究", researchMessage(p.brief, p.seconds, ref && approach ? referenceBrief(ref, approach) : undefined, readable, directionLines(p, this.seriesLines(p)[0]))));
       this.alive(p);
       if (sources.length) {
         const cited = citedSources(p.research.points);
@@ -351,7 +400,7 @@ export class DirectorManager {
     const line = pipelineOf(p.pipeline);
     if (p.stage === "proposal") {
       this.step(p, "正在出方案");
-      const concepts = readConcepts(await this.ask("给一条视频出三个方案", proposalMessage(p.brief, p.seconds, p.research!, hint)), id);
+      const concepts = readConcepts(await this.ask("给一条视频出三个方案", proposalMessage(p.brief, p.seconds, p.research!, hint, directionLines(p, this.seriesLines(p)[0]))), id);
       this.alive(p);
       // 估价是程序按镜头数和单价算的，不听模型报的数。旁白按每秒 4 个字估。
       p.concepts = concepts.map((c): Concept => {
@@ -366,10 +415,13 @@ export class DirectorManager {
       const concept = p.concepts!.find((c) => c.id === p.conceptId)!;
       if (!p.scriptId) {
         this.step(p, "正在写稿子");
-        const written = readScriptText(await this.ask(line.narration ? "给一条视频写旁白稿" : "给一条没有旁白的视频写画面稿", scriptMessage(p.brief, p.seconds, p.research!, concept, hint, line.narration)), line.narration);
+        const written = readScriptText(await this.ask(line.narration ? "给一条视频写旁白稿" : "给一条没有旁白的视频写画面稿", scriptMessage(p.brief, p.seconds, p.research!, concept, hint, line.narration, directionLines(p, this.seriesLines(p)[0]))), line.narration);
         this.alive(p);
         const script = this.story.create(p.projectId, written.title, written.text);
         this.story.update(script.id, { ratio: p.ratio });
+        // 定了风格的话，每个镜头出图时都带上这句。
+        if (p.look) script.look = p.look.text;
+        if (p.series) script.episode = p.series.episode;
         p.scriptId = script.id;
         this.changed(p);
       }
@@ -403,11 +455,13 @@ export class DirectorManager {
       const toMove = line.video ? script.shots.filter((s) => !this.output(s.videoTaskId)) : [];
       const length = script.shots.reduce((sum, s) => sum + s.seconds, 0);
       const needMusic = line.music && !this.output(p.musicTaskId);
-      if (hint !== "approved" && (pending.length > 0 || toSpeak.length > 0 || toMove.length > 0 || needMusic)) {
+      if (hint !== "approved" && hint !== "over-approved" && (pending.length > 0 || toSpeak.length > 0 || toMove.length > 0 || needMusic)) {
         // 报价按现在的镜头表算：用户过脚本的时候可能加过、删过镜头。
         const e = this.estimate(pending.length, toSpeak.reduce((n, s) => n + lines.get(s.id)!.length, 0), toSpeak.length ? p.voice : "", { videoSeconds: toMove.reduce((n, s) => n + s.seconds, 0), musicSeconds: needMusic ? Math.min(600, length) : 0 });
         const done = script.shots.length - pending.length;
-        return this.wait(p, { kind: "spend", estimate: e.amount, lines: [...e.lines, ...(done ? [`另有 ${done} 个镜头已经有画面了，不重新出。`] : []), "这是估价。实际花费以任务中心里每个任务的记录为准。"] });
+        const check = budgetCheck(p.budget, this.spent(p), e.amount);
+        const budgetLine = p.budget === undefined ? [] : check.over ? [`超过了这次的预算上限 ${yuan(p.budget)}（已经花了 ${yuan(this.spent(p))}）。`] : check.unknown ? [`有模型没填单价，估价算不出来，预算上限 ${yuan(p.budget)} 管不住。`] : [`在预算上限 ${yuan(p.budget)} 以内（已经花了 ${yuan(this.spent(p))}，还剩 ${yuan(check.left)}）。`];
+        return this.wait(p, { kind: "spend", estimate: e.amount, lines: [...e.lines, ...(done ? [`另有 ${done} 个镜头已经有画面了，不重新出。`] : []), ...budgetLine, "这是估价。实际花费以任务中心里每个任务的记录为准。"], ...(check.over ? { over: true } : {}), ...(check.unknown ? { unknown: true } : {}) });
       }
       this.step(p, `正在出 ${pending.length} 张画面${toSpeak.length ? `和 ${toSpeak.length} 段旁白` : ""}`);
       const started: string[] = [];
@@ -463,7 +517,10 @@ export class DirectorManager {
       }
       this.alive(p);
       // 动态镜头：画面出来以后，再拿每张图当首帧出一段视频。出不了的镜头退回成静态图。
-      if (line.video) {
+      // 出视频之前再看一眼预算：画面和旁白实际花的加上视频的估价超过上限，就不出了（用户点过“超过也做”的除外）。
+      const videoGuard = line.video && p.budget !== undefined && hint !== "over-approved" ? budgetCheck(p.budget, this.spent(p), this.estimate(0, 0, "", { videoSeconds: script.shots.filter((s) => this.output(s.keyframeTaskId) && !this.output(s.videoTaskId)).reduce((n, s) => n + s.seconds, 0) }).amount) : null;
+      if (videoGuard?.over) this.note(p, "problem", `已经花了 ${yuan(this.spent(p))}，再出动态镜头会超过预算上限 ${yuan(p.budget!)}，所以不出了，镜头用静态图加推拉。`);
+      if (line.video && !videoGuard?.over) {
         const ready = script.shots.filter((s) => this.output(s.keyframeTaskId) && !this.output(s.videoTaskId));
         this.step(p, `正在出 ${ready.length} 段动态镜头`);
         const moving: string[] = [];

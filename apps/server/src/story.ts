@@ -618,7 +618,7 @@ export class StoryManager {
     if (shot.kind === "motion") throw new RequestError("动效块镜头不出关键帧，在镜头里点“渲染”。");
     if (!shot.description.trim()) throw new RequestError("这个镜头还没写画面。");
     const assetIds = shot.objectIds.flatMap((o) => script.objects.find((x) => x.id === o)?.assetId ?? []);
-    const task = this.tasks.createImage({ prompt: shotPrompt(shot), ratio: script.ratio, count, modelId: "auto", rewrite: true, assetIds, ...(shot.looks ? { looks: shot.looks } : {}) }, { projectId: script.projectId });
+    const task = this.tasks.createImage({ prompt: `${shotPrompt(shot)}${script.look ? `。画面风格：${script.look}` : ""}`, ratio: script.ratio, count, modelId: "auto", rewrite: true, assetIds, ...(shot.looks ? { looks: shot.looks } : {}) }, { projectId: script.projectId });
     shot.keyframeTaskId = task.id;
     shot.review = undefined;
     this.changed(script);

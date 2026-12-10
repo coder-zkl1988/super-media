@@ -7,7 +7,8 @@
  *
  * 这里只放数据的形状、给模型的话和对模型回答的核对；真正按步骤往前推在服务端。
  */
-import { StoryError, type Shot } from "./story";
+import { StoryError, type Script, type Shot } from "./story";
+import type { ModelRecord } from "./types";
 
 export type StageId = "research" | "proposal" | "script" | "assets" | "edit" | "compose";
 export const STAGES: Array<{ id: StageId; label: string; does: string }> = [
@@ -59,6 +60,91 @@ export const PIPELINES: Array<{ id: PipelineId; label: string; does: string; vid
   { id: "music", label: "画面加配乐，没有旁白", does: "每个镜头一张图，带缓慢的推拉，只有一段配乐，不说话", video: false, narration: false, music: true },
 ];
 export const pipelineOf = (id: unknown): (typeof PIPELINES)[number] => PIPELINES.find((p) => p.id === id) ?? PIPELINES[0]!;
+
+/** 一种片子要用到哪类模型。 */
+export type Need = "chat" | "image" | "speech" | "video" | "music" | "transcribe" | "lip-sync";
+export const NEED_LABEL: Record<Need, string> = { chat: "对话模型", image: "出图模型", speech: "配音模型", video: "图生视频模型", music: "音乐模型", transcribe: "语音识别模型", "lip-sync": "对口型的视频模型" };
+
+/** 接着的模型里有没有能干这件事的（只看开着的）。 */
+export function hasModelFor(models: Array<Pick<ModelRecord, "category" | "modes" | "enabled">>, need: Need): boolean {
+  const want: Record<Need, [string, string | null]> = { chat: ["chat", null], image: ["image", "text-to-image"], speech: ["speech", "tts"], video: ["video", "first-frame"], music: ["music", "music"], transcribe: ["speech", "transcribe"], "lip-sync": ["video", "lip-sync"] };
+  const [category, mode] = want[need];
+  return models.some((m) => m.enabled && m.category === category && (mode === null || (m.modes as string[]).includes(mode)));
+}
+
+/**
+ * 设计稿上的 12 种片型。在导演这里从头做的，按某一种成套流程做、再给模型一句这种片子该怎么拍；
+ * 别的片型本程序另有入口（手上已经有素材、或者要专门的模型），点了就去那里。每种都写明要哪些模型。
+ */
+export interface FilmType {
+  id: string;
+  label: string;
+  does: string;
+  needs: Need[];
+  how: { kind: "production"; pipeline: PipelineId; hint: string } | { kind: "elsewhere"; path: string; where: string };
+}
+export const FILM_TYPES: FilmType[] = [
+  { id: "explainer", label: "动画解说", does: "插画风的画面一张接一张，旁白把一件事讲清楚", needs: ["chat", "image", "speech"], how: { kind: "production", pipeline: "narrated", hint: "动画解说：每个镜头是一张插画风的说明画面，旁白把一件事一步一步讲清楚" } },
+  { id: "motion-short", label: "动效短片", does: "图形、色块和大字为主，配乐，节奏快，不说话", needs: ["chat", "image", "music"], how: { kind: "production", pipeline: "music", hint: "动效短片：画面以简洁的图形、色块和大字为主，像会动的海报，配乐，节奏快，不要旁白" } },
+  { id: "avatar", label: "数字人口播", does: "一张人像照着一段配音说话", needs: ["speech", "lip-sync"], how: { kind: "elsewhere", path: "/story/video?mode=lip-sync", where: "分镜 · 视频生成里的“音频驱动口型”：给一张人像和一段配音" } },
+  { id: "trailer", label: "电影感预告", does: "会动的电影感镜头，先吊胃口再揭晓", needs: ["chat", "image", "video", "speech"], how: { kind: "production", pipeline: "motion", hint: "电影感预告：镜头要有电影感（光影、景深、运动），结构是先制造悬念、最后揭晓，旁白少而有力" } },
+  { id: "long-to-short", label: "长片切短片", does: "手上的长视频切成几条短的", needs: ["transcribe", "chat"], how: { kind: "elsewhere", path: "/edit/transcript", where: "剪辑 · 文字剪辑里的“开始切条”" } },
+  { id: "stock-montage", label: "真实素材蒙太奇", does: "用免费的真实素材剪一条，不生成画面", needs: [], how: { kind: "elsewhere", path: "/director/footage", where: "导演 · 找素材：搜真实素材，按情绪起伏排好顺序放进时间线" } },
+  { id: "live-plus-anim", label: "实拍加动画", does: "自己拍的画面上叠标题、圈注、贴纸", needs: [], how: { kind: "elsewhere", path: "/edit/motion", where: "把实拍放上时间线，再去剪辑 · 动效里叠标题、圈注、贴纸" } },
+  { id: "dubbing", label: "翻译配音", does: "已有的片子翻成别的语言再配音", needs: ["transcribe", "chat", "speech"], how: { kind: "elsewhere", path: "/edit/delivery", where: "先在文字剪辑里识别字幕，再去剪辑 · 交付里“翻译”和“按字幕配音”。配的是你选的音色，不是原来说话人的声音（除非先克隆一个音色），也不对口型" } },
+  { id: "podcast", label: "播客转视频", does: "一段录音配上字幕和画面", needs: ["transcribe"], how: { kind: "elsewhere", path: "/edit/transcript", where: "把录音放上时间线，去剪辑 · 文字剪辑识别字幕、加大字字幕，再去动效里加标题" } },
+  { id: "screen-demo", label: "录屏演示", does: "录一段屏幕，加上圈注和说明", needs: [], how: { kind: "elsewhere", path: "/director/footage", where: "导演 · 找素材里的“录屏”录下来，再去剪辑 · 动效里加圈注和点击演示" } },
+  { id: "talking-head", label: "真人口播", does: "自己对着镜头讲，剪掉口误和停顿", needs: ["transcribe"], how: { kind: "elsewhere", path: "/edit/transcript", where: "把自己拍的放上时间线，去剪辑 · 文字剪辑里删口误、去停顿" } },
+  { id: "character", label: "角色动画", does: "资产库里的角色当主角，镜头会动", needs: ["chat", "image", "video", "speech"], how: { kind: "production", pipeline: "motion", hint: "角色动画：主角是资产库里已经定好造型的角色，每个镜头都保持同一个造型，镜头会动，像一段短动画" } },
+];
+export const filmTypeOf = (id: unknown): FilmType | undefined => FILM_TYPES.find((t) => t.id === id);
+
+/** 风格预设：定下来以后三个方案都在这个风格里变化，每个镜头出图时也带上这句。 */
+export const STYLE_PRESETS: Array<{ id: string; label: string; look: string }> = [
+  { id: "clean", label: "干净专业", look: "干净专业：留白多，颜色克制，光线均匀，构图规整，像品牌宣传片" },
+  { id: "flat", label: "扁平动效", look: "扁平插画：纯色块，没有阴影和质感，几何化的造型，配色明快" },
+  { id: "diagram", label: "极简图解", look: "极简图解：浅色底，线条图标和箭头，只用一两个强调色，像信息图" },
+  { id: "premium", label: "高级极简", look: "高级极简：大面积深色或中性色，画面里只有一个主体，光影细腻，饱和度低" },
+  { id: "hand", label: "手绘动画", look: "手绘：铅笔或马克笔的线条，纸张质感，笔触略微不规则" },
+];
+
+/** 预算上限管得住管不住：估价算不出来就管不住；花的加上要花的超过上限就算超。 */
+export function budgetCheck(budget: number | undefined, spent: number, estimate: number | null): { over: boolean; unknown: boolean; left: number | null } {
+  if (budget === undefined) return { over: false, unknown: false, left: null };
+  const left = Math.round((budget - spent) * 100) / 100;
+  if (estimate === null) return { over: false, unknown: true, left };
+  return { over: spent + estimate > budget + 1e-9, unknown: false, left };
+}
+
+/** 一个系列里前面几集的样子，交给研究、提案和写稿，免得一集一个样、讲重复的东西。 */
+export function seriesNote(series: { episode: number; total: number }, before: Array<{ episode: number; brief: string; title?: string }>): string {
+  return [`这是一个系列的第 ${series.episode} 集（一共 ${series.total} 集）。`, ...(before.length ? ["前面几集：", ...before.map((b) => `第 ${b.episode} 集：${b.brief}${b.title ? `（片名“${b.title}”）` : ""}`), "这一集不要重复前面讲过的内容，开头可以接一下上一集，风格、口吻和前面保持一致。"] : ["这是第一集，开头要交代这个系列讲什么。"])].join("\n");
+}
+
+/**
+ * 剧本页：把划好场、排好镜头的剧本排成一页完整稿：每场一个场景标题，下面是画面（动作）和念的词。
+ * 念的词按“谁（怎么说）：内容”拆开；没划场的就按原文一段一段排。
+ */
+export function screenplay(script: Pick<Script, "title" | "text" | "scenes" | "shots">): Array<{ heading: string; blocks: Array<{ kind: "action" | "line"; who?: string; how?: string; text: string }> }> {
+  const line = (raw: string) => {
+    const m = /^\s*([^：:（(\n]{1,12})\s*(?:[（(]([^）)]{1,12})[）)])?\s*[:：]\s*(.+)$/s.exec(raw);
+    return m ? { kind: "line" as const, who: m[1]!.trim(), ...(m[2] ? { how: m[2].trim() } : {}), text: m[3]!.trim() } : { kind: "line" as const, who: "旁白", text: raw.trim() };
+  };
+  if (script.scenes.length && script.shots.length) {
+    return script.scenes.map((scene) => ({
+      heading: scene.title,
+      blocks: script.shots
+        .filter((s) => s.sceneId === scene.id)
+        .flatMap((s) => [...(s.description.trim() ? [{ kind: "action" as const, text: s.description.trim() }] : []), ...(s.line.trim() ? [line(s.line)] : [])]),
+    }));
+  }
+  const blocks = script.text
+    .split(/\n+/)
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .map((p) => (/^[^：:]{1,12}[:：]/.test(p) ? line(p) : { kind: "action" as const, text: p }));
+  return blocks.length ? [{ heading: script.title, blocks }] : [];
+}
 
 /** 渲染完的自检：把成片读回来看有没有黑屏、卡住不动、长时间没声音，再抽几帧出来给人看。 */
 /** 能看图的模型看一帧的结论：ok 为 null 是它说看不出来或者没说。 */
@@ -121,6 +207,14 @@ export interface Production {
   reference?: { id: string; approach: string };
   /** 按哪一种成套流程做。老的制作没有这一项，当成“旁白加画面”。 */
   pipeline?: PipelineId;
+  /** 片型（FILM_TYPES 里的编号）。老的制作没有。 */
+  filmType?: string;
+  /** 定下的画面风格：预设的编号（自定义是 custom）和那句描述。 */
+  look?: { id: string; text: string };
+  /** 这次最多花多少（元）。没有就是不设上限。 */
+  budget?: number;
+  /** 分集：同一个系列的几次制作共用一个 id。 */
+  series?: { id: string; episode: number; total: number };
   /** 研究时要读的资料：网址，和用户直接贴的文字。 */
   sourceUrls?: string[];
   sourceText?: string;
@@ -136,7 +230,7 @@ export interface Production {
   /** 正在做的那一小步，给界面显示。 */
   step?: string;
   /** 等人定什么。 */
-  waiting?: { kind: "concept" } | { kind: "script" } | { kind: "spend"; estimate: number | null; lines: string[] };
+  waiting?: { kind: "concept" } | { kind: "script" } | { kind: "spend"; estimate: number | null; lines: string[]; over?: boolean; unknown?: boolean };
   research?: Research;
   concepts?: Concept[];
   conceptId?: string;
@@ -156,9 +250,10 @@ export interface Production {
 const list = (v: unknown, max: number, each = 200): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && !!x.trim()).map((x) => x.trim().slice(0, each)).slice(0, max) : []);
 const str = (v: unknown, max = 300): string => (typeof v === "string" ? v.trim().slice(0, max) : "");
 
-export function researchMessage(brief: string, seconds: number, reference?: string, sources: Array<{ n: number; title: string; url?: string; text: string }> = []): string {
+export function researchMessage(brief: string, seconds: number, reference?: string, sources: Array<{ n: number; title: string; url?: string; text: string }> = [], extra: string[] = []): string {
   return [
     `要做一条大约 ${seconds} 秒的视频。用户的要求是：${brief}`,
+    ...extra,
     ...(reference ? ["", "用户还给了一条参考片，下面是对它的分析和选定的做法，研究时照这个方向：", reference] : []),
     "",
     ...(sources.length
@@ -173,6 +268,16 @@ export function researchMessage(brief: string, seconds: number, reference?: stri
   ].join("\n");
 }
 
+/** 片型、风格、系列这几句额外的话，研究、提案、写稿都带上。 */
+export function directionLines(p: Pick<Production, "filmType" | "look">, series?: string): string[] {
+  const type = filmTypeOf(p.filmType);
+  return [
+    ...(type?.how.kind === "production" ? [`片型：${type.how.hint}。`] : []),
+    ...(p.look ? [`画面风格已经定了：${p.look.text}。方案和每个镜头的画面都在这个风格里，不要换成别的风格。`] : []),
+    ...(series ? [series] : []),
+  ];
+}
+
 export function readResearch(answer: unknown): Research {
   const o = (answer ?? {}) as Record<string, unknown>;
   const research: Research = { audience: str(o.audience), questions: list(o.questions, 6), points: list(o.points, 10), angles: list(o.angles, 6), unsure: list(o.unsure, 8) };
@@ -180,9 +285,10 @@ export function readResearch(answer: unknown): Research {
   return research;
 }
 
-export function proposalMessage(brief: string, seconds: number, research: Research, redo?: string): string {
+export function proposalMessage(brief: string, seconds: number, research: Research, redo?: string, extra: string[] = []): string {
   return [
     `要做一条大约 ${seconds} 秒的视频。用户的要求是：${brief}`,
+    ...extra,
     "",
     "前期研究的结论：",
     `给谁看：${research.audience}`,
@@ -209,11 +315,12 @@ export function readConcepts(answer: unknown, makeId: () => string): Array<Omit<
   return out.slice(0, 3);
 }
 
-export function scriptMessage(brief: string, seconds: number, research: Research, concept: Pick<Concept, "title" | "hook" | "outline" | "look" | "shots">, redo?: string, narration = true): string {
+export function scriptMessage(brief: string, seconds: number, research: Research, concept: Pick<Concept, "title" | "hook" | "outline" | "look" | "shots">, redo?: string, narration = true, extra: string[] = []): string {
   // 中文旁白大约每秒 4 个字。
   const chars = Math.round(seconds * 4);
   return [
     `要做一条大约 ${seconds} 秒的视频。用户的要求是：${brief}`,
+    ...extra,
     "",
     `选定的方案是“${concept.title}”。开头：${concept.hook}。分段：${concept.outline.join("；")}。画面风格：${concept.look}。`,
     `能用的要点：${research.points.join("；")}`,

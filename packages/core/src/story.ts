@@ -142,6 +142,8 @@ export interface Script {
   error?: { message: string; raw?: string };
   /** 第几集。没有就是不分集的一份剧本。 */
   episode?: number;
+  /** 定下的画面风格，每个镜头出图时带上。导演里选了风格预设的剧本才有。 */
+  look?: string;
   /** 这一集的大纲。 */
   outline?: string;
   /** 存下来的版本，旧的在前，最多 30 个。 */

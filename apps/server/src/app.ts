@@ -6,6 +6,9 @@ import { BUNDLE_LIMIT, exportProject, importProject } from "./bundle";
 import { PageError, readHtml, readJson } from "./web";
 import { CAMERA_EFFECTS, CHARACTER_VIEWS, COPY_LOOK_PROMPT, sourceUsed, speedOf, type Clip, chainMoves, moveMessages, readMoveSteps, readParts, type CharacterViewId, mergeAssetFields, mergeDirection, musicBriefMessages, readDirection, readLyrics, readMusicBrief } from "@super-media/core";
 import {
+  meaningMessage,
+  extractJson,
+  readMeaning,
   pageBlocks,
   readPageInfo,
   MODES_BY_CATEGORY,
@@ -86,7 +89,7 @@ export interface AppOptions {
   /** 导演读网页时许不许读本机和内网的地址。只有测试里打开（假网站开在本机）。 */
   allowLocalPages?: boolean;
   /** 免费素材站的地址。只在测试里换成假的。 */
-  stock?: Partial<Record<"pexels" | "pixabay" | "freesound" | "jamendo", string>>;
+  stock?: Partial<Record<"pexels" | "pixabay" | "archive" | "nasa" | "commons" | "freesound" | "jamendo", string>>;
 }
 
 type Handler = (ctx: { req: IncomingMessage; res: ServerResponse; params: Record<string, string>; body: unknown }) => Promise<unknown> | unknown;
@@ -1388,8 +1391,11 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
   on("POST", "/api/productions", ({ body }) => {
     const input = asObject(body);
     const ref = typeof input.reference === "object" && input.reference !== null ? (input.reference as Record<string, unknown>) : null;
-    return director.create({ projectId: text(input.projectId), brief: text(input.brief), seconds: Number(input.seconds), ratio: typeof input.ratio === "string" ? input.ratio : "16:9", pipeline: input.pipeline, sources: typeof input.sources === "string" ? input.sources : "", voice: typeof input.voice === "string" ? input.voice : "", reference: ref ? { id: text(ref.id), approach: text(ref.approach) } : undefined });
+    // 分集只收“一共几集”，第几集和系列编号由程序定（下一集走 /next）。
+    const episodes = typeof input.episodes === "number" && input.episodes > 1 ? { total: input.episodes } : undefined;
+    return director.create({ projectId: text(input.projectId), brief: text(input.brief), seconds: Number(input.seconds), ratio: typeof input.ratio === "string" ? input.ratio : "16:9", pipeline: input.pipeline, sources: typeof input.sources === "string" ? input.sources : "", voice: typeof input.voice === "string" ? input.voice : "", reference: ref ? { id: text(ref.id), approach: text(ref.approach) } : undefined, filmType: input.filmType, look: input.look, budget: input.budget, series: episodes });
   });
+  on("POST", "/api/productions/:id/next", ({ params, body }) => director.next(params.id!, text(asObject(body).brief)));
   on("POST", "/api/productions/:id/decide", ({ params, body }) => director.decide(params.id!, asObject(body)));
   on("POST", "/api/productions/:id/stop", ({ params }) => director.stop(params.id!));
   on("POST", "/api/productions/:id/resume", ({ params }) => director.resume(params.id!));
@@ -1402,7 +1408,55 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
   on("PUT", "/api/stock/:provider/key", ({ params, body }) => (stock.setKey(params.provider!, typeof asObject(body).key === "string" ? (asObject(body).key as string) : ""), stock.status()));
   on("POST", "/api/stock/search", ({ body }) => {
     const input = asObject(body);
-    return stock.search({ provider: text(input.provider), query: text(input.query), orientation: typeof input.orientation === "string" ? input.orientation : "any" });
+    return stock.search({ provider: text(input.provider), query: text(input.query), orientation: typeof input.orientation === "string" ? input.orientation : "any", search: typeof input.search === "string" ? input.search : undefined, extra: Array.isArray(input.extra) ? input.extra.filter((x): x is string => typeof x === "string") : undefined });
+  });
+  /** 按意思找：模型把一句话改成英文搜索词和近义词。只看文字，不看画面。 */
+  on("POST", "/api/stock/meaning", async ({ body }) => {
+    const query = text(asObject(body).query).trim();
+    if (!query) throw new RequestError("写一句要找什么画面。");
+    const { models, settings, providers } = store.data;
+    const model = selectModel(models, { category: "chat", mode: "text", preference: settings.preference.chat }).chosen?.model;
+    const provider = model && providers.find((x) => x.id === model.providerId);
+    const apiKey = model && store.key(model.providerId);
+    if (!model || !provider || !apiKey) throw new RequestError("按意思找要一个对话模型。去“设置 · 模型与接口”接一个；不接的话直接用英文词搜。");
+    const reply = (await chat({ baseUrl: provider.baseUrl, apiKey }, model.name, [{ role: "user", content: meaningMessage(query) }], { timeoutMs: 60_000 })).text;
+    return { ...read(() => readMeaning(extractJson(reply))), model: model.name };
+  });
+  on("POST", "/api/footage/own", ({ body }) => {
+    const input = asObject(body);
+    return stock.addOwn({ projectId: text(input.projectId), src: text(input.src), name: text(input.name).slice(0, 80) || "我的素材", recording: input.recording === true });
+  });
+  on("POST", "/api/footage/from-url", ({ body }) => stock.fromUrl({ projectId: text(asObject(body).projectId), url: text(asObject(body).url), allowPrivate: options.allowLocalPages === true }));
+  on("POST", "/api/footage/arrange", ({ body }) => {
+    const input = asObject(body);
+    return stock.arrange({ projectId: text(input.projectId), ids: Array.isArray(input.ids) ? input.ids.filter((x): x is string => typeof x === "string") : [], timelineId: text(input.timelineId) || undefined, order: input.order === "picked" ? "picked" : "arc" });
+  });
+  /** 把参考片的音乐提出来放进素材：立体声的用左右声道相减去掉正中间的人声，单声道的就是整条声音；顺便量节拍和响度。 */
+  on("POST", "/api/references/:id/music", async ({ params }) => {
+    const ref = store.data.references.find((r) => r.id === params.id);
+    if (!ref) throw new RequestError("找不到这次拆解。");
+    if (!timelines.ffmpeg.available) throw new RequestError("要用 ffmpeg 提取声音，这台电脑上没有找到。");
+    const info = await timelines.probe(ref.src);
+    if (!info.hasAudio) throw new RequestError("这条参考片没有声音。");
+    let url: string;
+    let separated = false;
+    try {
+      url = (await timelines.separate(ref.src)).backing;
+      separated = true;
+    } catch {
+      const name = `ref-audio-${randomUUID()}.m4a`;
+      await timelines.run(["-hide_banner", "-loglevel", "error", "-y", "-i", tasks.mediaFile(ref.src), "-vn", "-c:a", "aac", "-b:a", "192k", join(store.mediaDir, name)]);
+      if (!existsSync(join(store.mediaDir, name))) throw new RequestError("ffmpeg 没能把声音提出来。");
+      url = `/media/${name}`;
+    }
+    const beats = await timelines.tempo(ref.src).catch(() => null);
+    const loud = await timelines.measureLoudness(tasks.mediaFile(ref.src)).catch(() => null);
+    // 这是别人片子里的音乐：记成原作者的，许可写明不能直接发出去。
+    const footage = await stock.addOwn({ projectId: ref.projectId, src: url, name: ref.name, title: `“${ref.name}”的音乐${separated ? "（去了人声）" : ""}`, author: `参考片“${ref.name}”的原作者`, license: "从参考片里提取，版权归原作者，只能自己参考，发出去前要换掉" });
+    ref.music = { footageId: footage.id, url, separated, bpm: beats && beats.confidence >= 0.15 ? beats.bpm : null, loudness: loud ? Math.round(loud.loudness * 10) / 10 : null };
+    store.save();
+    tasks.emit("change");
+    return ref;
   });
   on("POST", "/api/stock/import", ({ body }) => stock.import({ projectId: text(asObject(body).projectId), provider: text(asObject(body).provider), id: text(asObject(body).id) }));
   on("DELETE", "/api/footage/:id", ({ params }) => (stock.remove(params.id!), { ok: true }));

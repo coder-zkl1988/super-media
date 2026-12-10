@@ -31,7 +31,7 @@ export interface AppState {
   templates: ProjectTemplate[];
   promptSources: PromptSource[];
   /** 素材站的密钥填了没有（只有提示，没有密钥本身）。 */
-  stock: Record<StockProvider, { hint: string }>;
+  stock: Partial<Record<StockProvider, { hint: string }>>;
   dubbing: Array<{ timelineId: string; done: number; total: number; running: boolean; notes: string[]; error?: string }>;
   timelineUndo: string[];
   /** 时间线上用到、但本机找不到的文件。 */

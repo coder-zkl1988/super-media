@@ -545,7 +545,7 @@ function Bin({ timeline, state, time, onLook }: { timeline: Timeline; state: App
   const generated = state.tasks
     .filter((t) => t.projectId === timeline.projectId && t.status === "succeeded")
     .flatMap((t) => t.outputs.map((o, i) => ({ url: o.url, kind: o.kind ?? "image", name: `${t.request.prompt.slice(0, 14)}${t.outputs.length > 1 ? ` ${i + 1}` : ""}` })));
-  const stock = state.footage.filter((f) => f.projectId === timeline.projectId).map((f) => ({ url: f.url, kind: "video", name: `${f.query.slice(0, 12)}（${f.author}）` }));
+  const stock = state.footage.filter((f) => f.projectId === timeline.projectId).map((f) => ({ url: f.url, kind: f.kind ?? "video", name: f.title ? f.title.slice(0, 16) : `${f.query.slice(0, 12)}（${f.author}）` }));
   // 这条时间线上已经用到的文件也列出来（传上来的文件刷新页面后只剩这里能找到），可以在源素材监视器里再看、再放。
   const onTimeline = timeline.clips.filter((c) => (c.kind === "video" || c.kind === "image" || c.kind === "audio") && !c.motion && !c.nest && !state.missingMedia.includes(c.src)).map((c) => ({ url: c.src, kind: c.kind, name: c.name }));
   const items = [...uploaded, ...stock, ...generated, ...onTimeline].filter((item, i, all) => item.kind === filter && all.findIndex((x) => x.url === item.url) === i).slice(0, 40);

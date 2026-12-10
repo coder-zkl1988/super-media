@@ -54,6 +54,8 @@ export interface Reference {
   /** 模型有没有真的看到画面（抽帧发给了能看图的模型）。没看到的话，它的解读只基于上面这些数字。 */
   sawFrames: boolean;
   report?: ReferenceReport;
+  /** 提取出来放进素材的音乐：separated 是用左右声道相减去掉了正中间的人声；单声道的分不开，就是整条声音。 */
+  music?: { footageId: string; url: string; separated: boolean; bpm: number | null; loudness: number | null };
   error?: { message: string; raw?: string };
   createdAt: string;
 }
