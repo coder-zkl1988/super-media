@@ -105,6 +105,8 @@ export interface Settings {
   rewritePrompts: boolean;
   /** 助手的放手程度。 */
   autonomy: "ask" | "balanced" | "free";
+  /** 导演做研究时用的搜索服务：一个返回 JSON 的地址，里面的 {q} 换成要搜的话。空着就不搜。 */
+  searchUrl?: string;
 }
 
 export const DEFAULT_SETTINGS: Settings = {

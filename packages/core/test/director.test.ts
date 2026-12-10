@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { narrationOf, parseExpr, proposalMessage, readConcepts, readCuts, readEnergy, readMotionParams, readReferenceReport, readResearch, readScriptText, referenceBrief, referenceMessage, referenceStats, researchMessage, sampleTimes, scriptMessage, tokenize } from "../src/index";
+import { citedSources, htmlToText, readDetectors, readSearchResults, readUrls, slideshowRisk, narrationOf, parseExpr, proposalMessage, readConcepts, readCuts, readEnergy, readMotionParams, readReferenceReport, readResearch, readScriptText, referenceBrief, referenceMessage, referenceStats, researchMessage, sampleTimes, scriptMessage, tokenize } from "../src/index";
 
 let n = 0;
 const makeId = () => `c${(n += 1)}`;
@@ -69,4 +69,61 @@ test("拆参考片：切点和响度是量出来的；模型只解读", () => {
   assert.deepEqual(report.approaches.map((a) => [a.title, a.shots]), [["倒着讲", 5], ["一问一答", 6]]);
   assert.throws(() => readReferenceReport({ summary: "只有总结", approaches: [] }, makeId), /解读不能用/);
   assert.equal(referenceBrief({ name: "爆款", seconds: 10, stats, report: { ...report, approaches: [] } }, report.approaches[0]!), "参考片“爆款”：10 秒，3 个镜头，平均 3.33 秒一个。前快后慢\n留下：开头 1.5 秒就切\n换掉：结尾太长\n选定的做法“倒着讲”：先给结果再回放");
+});
+
+test("读网页和搜索结果：只留字，不留脚本；搜索结果认几种常见格式", () => {
+  const page = htmlToText(`<html><head><title> 标题 &amp; 副题 </title><style>p{}</style></head><body><!-- 注释 --><script>alert(1)</script><nav>导航</nav><h1>大标题</h1><p>第一段&nbsp;&lt;完&gt; &#8212; &#x4e2d;</p><div>第二段<br>换行</div><footer>页脚</footer></body></html>`);
+  assert.deepEqual(page, { title: "标题 & 副题", text: "大标题\n第一段 <完> — 中\n第二段\n换行" });
+  assert.equal(htmlToText(`<p>${"字".repeat(100)}</p>`, 10).text.length, 10);
+  assert.deepEqual(readSearchResults({ results: [{ url: "https://a.com/1", title: "甲", content: "摘要" }, { url: "javascript:alert(1)", title: "坏" }, { url: "https://a.com/1", title: "重复" }, { link: "http://b.com", name: "乙" }] }), [
+    { url: "https://a.com/1", title: "甲", snippet: "摘要" },
+    { url: "http://b.com", title: "乙", snippet: "" },
+  ]);
+  assert.equal(readSearchResults({ items: [{ link: "https://c.com", title: "丙", snippet: "s" }] })[0]!.url, "https://c.com");
+  assert.equal(readSearchResults({ web: { results: [{ url: "https://d.com", title: "丁", description: "d" }] } })[0]!.snippet, "d");
+  assert.equal(readSearchResults({ organic: Array.from({ length: 9 }, (_, i) => ({ link: `https://e.com/${i}` })) }, 3).length, 3);
+  assert.deepEqual(readSearchResults("乱的"), []);
+  assert.deepEqual(readUrls("看这个 https://a.com/x?y=1，还有\nhttp://b.com/c）。 https://a.com/x?y=1 ftp://no"), ["https://a.com/x?y=1", "http://b.com/c"]);
+  assert.equal(readUrls(Array.from({ length: 9 }, (_, i) => `https://a.com/${i}`).join("\n")).length, 5);
+  assert.deepEqual([...citedSources(["甲 [1]", "乙【2、3】", "丙 [x]", "丁[4, 5]"])], [1, 2, 3, 4, 5]);
+  const asked = researchMessage("讲露营", 30, undefined, [{ n: 1, title: "手册", url: "https://a.com", text: "正文" }]);
+  assert.match(asked, /【资料 1】手册（https:\/\/a\.com）\n正文/);
+  assert.doesNotMatch(asked, /你现在不能上网查资料/);
+  assert.match(researchMessage("讲露营", 30), /你现在不能上网查资料/);
+  assert.match(scriptMessage("讲露营", 30, { audience: "a", questions: [], points: ["p"], angles: [], unsure: [] }, { title: "t", hook: "h", outline: ["o"], look: "l", shots: 3 }, undefined, false), /没有旁白，只有画面和配乐[\s\S]*不要写旁白、对白、字幕/);
+});
+
+test("像不像幻灯片：景别单一、全是静态图、一样长、写得空、话太满，各自扣分；有变化的镜头表分低", () => {
+  const flat = Array.from({ length: 8 }, (_, i) => ({ description: i % 2 ? "一张图" : "一张图表", size: "中景" as const, camera: "static", seconds: 5, line: "旁白：" + "字".repeat(28) }));
+  const bad = slideshowRisk(flat, "narrated");
+  assert.deepEqual(bad.dimensions.map((d) => [d.label, d.score]), [["重复", 5], ["不动", 4], ["节奏平", 3], ["镜头空", 5], ["话太满", 4.5]]);
+  assert.deepEqual([bad.average, bad.verdict], [4.3, "很像"]);
+  const sizes = ["远景", "中景", "特写", "近景", "全景", "中景"] as const;
+  const moves = ["push-in", "static", "pan-left", "follow", "static", "orbit"];
+  const good = slideshowRisk(sizes.map((size, i) => ({ description: `第 ${i} 个镜头：${"阿岳在山脊上做不同的事".slice(0, 6 + i)}，光线从左边来`, size, camera: moves[i]!, seconds: [3, 6, 2, 5, 4, 7][i]!, line: i % 2 ? "" : "旁白：短短一句" })), "motion");
+  assert.deepEqual(good.dimensions.map((d) => d.score), [0, 1.3, 0, 0, 0]);
+  assert.deepEqual([good.average, good.verdict], [0.26, "不像"]);
+  // 一样的镜头表，换成静态图的流程，“不动”这一项就高了；没有旁白的流程不扣“话太满”。
+  assert.equal(slideshowRisk(flat, "motion").dimensions[1]!.score, 4);
+  assert.equal(slideshowRisk(flat, "music").dimensions[4]!.reason, "没有旁白");
+  assert.deepEqual(slideshowRisk([], "narrated"), { average: 5, verdict: "很像", dimensions: [] });
+});
+
+test("成片自检：读检测器说的话；一直到片尾的那一段也算；没有声音的片子不查声音", () => {
+  const log = [
+    "[blackdetect @ 0x1] black_start:0 black_end:1.5 black_duration:1.5",
+    "[freezedetect @ 0x2] lavfi.freezedetect.freeze_start: 4.2",
+    "[freezedetect @ 0x2] lavfi.freezedetect.freeze_duration: 3.1",
+    "[freezedetect @ 0x2] lavfi.freezedetect.freeze_end: 7.3",
+    "[freezedetect @ 0x2] lavfi.freezedetect.freeze_start: 20",
+    "[silencedetect @ 0x3] silence_start: -0.01",
+    "[silencedetect @ 0x3] silence_end: 5 | silence_duration: 5.01",
+  ].join("\n");
+  assert.deepEqual(readDetectors(log, 24, true), [
+    { label: "黑屏", ok: false, note: "第 0.0–1.5 秒是黑的" },
+    { label: "画面卡住", ok: false, note: "第 4.2–7.3 秒、第 20.0–24.0 秒画面一动不动" },
+    { label: "声音", ok: false, note: "第 0.0–5.0 秒没有声音" },
+  ]);
+  assert.deepEqual(readDetectors("", 10, false, false).map((c) => [c.ok, c.note]), [[true, "没有超过半秒的黑屏"], [true, "这条片子全是静态图加缓慢的推拉，没查"], [true, "这条片子本来就没有声音，没查"]]);
+  assert.equal(readDetectors("silence_start: 0\n", 10, true)[2]!.note, "从头到尾没有声音");
 });

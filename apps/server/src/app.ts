@@ -51,6 +51,8 @@ export interface AppOptions {
   pollMs?: number;
   /** ffmpeg 和 ffprobe 的命令名或路径。不给就用环境里的。 */
   bin?: { ffmpeg: string; ffprobe: string };
+  /** 导演读网页时许不许读本机和内网的地址。只有测试里打开（假网站开在本机）。 */
+  allowLocalPages?: boolean;
   /** 免费素材站的地址。只在测试里换成假的。 */
   stock?: { pexels?: string; pixabay?: string };
 }
@@ -70,7 +72,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
   const story = new StoryManager(store, tasks, () => skills, canvases);
   const transcripts = new TranscriptManager(store, tasks, timelines, () => skills);
   const localize = new LocalizeManager(store, tasks, timelines, () => skills);
-  const director = new DirectorManager(store, tasks, story, timelines, () => skills);
+  const director = new DirectorManager(store, tasks, story, timelines, () => skills, options.allowLocalPages === true);
   const references = new ReferenceManager(store, tasks, timelines, director, () => skills);
   const stock = new StockManager(store, tasks, timelines, options.stock);
   const handoff = new HandoffManager(store, tasks, timelines);
@@ -236,6 +238,11 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     if (input.monthlyBudget === null || (typeof input.monthlyBudget === "number" && input.monthlyBudget >= 0)) s.monthlyBudget = input.monthlyBudget;
     if (typeof input.rewritePrompts === "boolean") s.rewritePrompts = input.rewritePrompts;
     if (input.autonomy === "ask" || input.autonomy === "balanced" || input.autonomy === "free") s.autonomy = input.autonomy;
+    if (typeof input.searchUrl === "string") {
+      const url = input.searchUrl.trim().slice(0, 500);
+      if (url && (!/^https?:\/\//i.test(url) || !url.includes("{q}"))) throw new RequestError("搜索地址要以 http:// 或 https:// 开头，并且带 {q}（它会被换成要搜的话）。");
+      s.searchUrl = url || undefined;
+    }
     if (input.preference && typeof input.preference === "object") {
       for (const key of Object.keys(s.preference) as Array<keyof Settings["preference"]>) {
         const value = input.preference[key];
@@ -590,7 +597,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
   on("POST", "/api/productions", ({ body }) => {
     const input = asObject(body);
     const ref = typeof input.reference === "object" && input.reference !== null ? (input.reference as Record<string, unknown>) : null;
-    return director.create({ projectId: text(input.projectId), brief: text(input.brief), seconds: Number(input.seconds), ratio: typeof input.ratio === "string" ? input.ratio : "16:9", voice: typeof input.voice === "string" ? input.voice : "", reference: ref ? { id: text(ref.id), approach: text(ref.approach) } : undefined });
+    return director.create({ projectId: text(input.projectId), brief: text(input.brief), seconds: Number(input.seconds), ratio: typeof input.ratio === "string" ? input.ratio : "16:9", pipeline: input.pipeline, sources: typeof input.sources === "string" ? input.sources : "", voice: typeof input.voice === "string" ? input.voice : "", reference: ref ? { id: text(ref.id), approach: text(ref.approach) } : undefined });
   });
   on("POST", "/api/productions/:id/decide", ({ params, body }) => director.decide(params.id!, asObject(body)));
   on("POST", "/api/productions/:id/stop", ({ params }) => director.stop(params.id!));
