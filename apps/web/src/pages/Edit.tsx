@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { Link } from "react-router";
-import { GRADE_KEYS, GRADE_LABEL, KEY_LABEL, KEY_PROPS, NO_GRADE, TRANSITION_LABEL, adjustmentsAt, isGraded, maskSizeAt, sourceAt, speedAt, speedOf, timelineDuration, valueAt, visibleAt, type ChatSession, type Grade, type Clip, type KeyProp, type Marker, type Timeline, type Track } from "@super-media/core";
+import { GRADE_KEYS, GRADE_LABEL, KEY_LABEL, KEY_PROPS, NO_GRADE, TONE_KEYS, TRANSITION_LABEL, toneCurve, adjustmentsAt, isGraded, maskSizeAt, sourceAt, speedAt, speedOf, timelineDuration, valueAt, visibleAt, type ChatSession, type Grade, type Clip, type KeyProp, type Marker, type Timeline, type Track } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState, type ExportRecord } from "../api";
 import { ErrorNote, Icon, Num, Seg, Sticker } from "../ui";
 import { Thread } from "./Lab";
@@ -79,6 +79,19 @@ function chromaMatrix(chroma: NonNullable<Clip["chroma"]>): number[] | null {
   return null;
 }
 
+/** 分区明暗在预览里是一张五个点的查找表，三个通道用同一张。 */
+function Tone({ grade }: { grade: Grade }) {
+  const table = toneCurve(grade)?.join(" ");
+  if (!table) return null;
+  return (
+    <feComponentTransfer>
+      <feFuncR type="table" tableValues={table} />
+      <feFuncG type="table" tableValues={table} />
+      <feFuncB type="table" tableValues={table} />
+    </feComponentTransfer>
+  );
+}
+
 function GradeDefs({ timeline }: { timeline: Timeline }) {
   const graded = timeline.clips.filter((c) => isGraded(c.color));
   const keyed = timeline.clips.filter((c) => c.chroma && chromaMatrix(c.chroma));
@@ -88,6 +101,7 @@ function GradeDefs({ timeline }: { timeline: Timeline }) {
       {graded.map((c) => (
         <filter key={c.id} id={`grade-${c.id}`} colorInterpolationFilters="sRGB">
           <feColorMatrix type="matrix" values={gradeMatrix(c.color!).join(" ")} />
+          <Tone grade={c.color!} />
         </filter>
       ))}
       {keyed.map((c) => (
@@ -98,6 +112,7 @@ function GradeDefs({ timeline }: { timeline: Timeline }) {
       {isGraded(timeline.grade) && (
         <filter id={`grade-all-${timeline.id}`} colorInterpolationFilters="sRGB">
           <feColorMatrix type="matrix" values={gradeMatrix(timeline.grade).join(" ")} />
+          <Tone grade={timeline.grade} />
         </filter>
       )}
     </svg>
@@ -481,7 +496,7 @@ export function Preview({ timeline, time, playing }: { timeline: Timeline; time:
       if (Math.abs(el.currentTime - want) > (playing ? 0.3 * speed : 0.04)) el.currentTime = want;
       if (el.playbackRate !== speed) el.playbackRate = speed;
       // 预览里只管音量。降噪、压缩这些效果要导出才听得到。
-      el.volume = Math.max(0, Math.min(1, clip.volume * (timeline.tracks.find((t) => t.id === clip.trackId)?.volume ?? 1)));
+      el.volume = Math.max(0, Math.min(1, clip.volume * valueAt(clip, "volume", time - clip.start) * (timeline.tracks.find((t) => t.id === clip.trackId)?.volume ?? 1)));
       if (playing && el.paused) void el.play().catch(() => {});
       if (!playing && !el.paused) el.pause();
     }
@@ -772,7 +787,7 @@ function Inspector({ clip, timeline, time, ops }: { clip: Clip; timeline: Timeli
       {clip.kind === "adjust" && (
         <div className="stack">
           <span className="meta">调整层：下面这几项作用在它下面所有的画面上，只在它占的这段时间里生效。想换作用的时间，拖它或者拖它的两头。</span>
-          {GRADE_KEYS.map((key) => (
+          {[...GRADE_KEYS, ...TONE_KEYS].map((key) => (
             <label key={key} className="row" style={{ flexWrap: "nowrap" }}>
               <span className="meta" style={{ width: 56 }}>{GRADE_LABEL[key]}</span>
               <input type="range" min={-1} max={1} step={0.05} defaultValue={clip.color?.[key] ?? 0} key={clip.color?.[key] ?? 0} onPointerUp={(e) => update({ color: { ...NO_GRADE, ...clip.color, [key]: Number((e.target as HTMLInputElement).value) } })} onKeyUp={(e) => update({ color: { ...NO_GRADE, ...clip.color, [key]: Number((e.target as HTMLInputElement).value) } })} style={{ flex: 1 }} />
@@ -804,7 +819,7 @@ function Inspector({ clip, timeline, time, ops }: { clip: Clip; timeline: Timeli
 
           <div className="stack">
             <span className="meta">关键帧：把播放头停在片段里的某一刻，设一个值。两帧之间直线过渡。</span>
-            {KEY_PROPS.filter((prop) => prop !== "mask" || clip.mask.shape !== "none").map((prop) => (
+            {KEY_PROPS.filter((prop) => prop !== "volume" && (prop !== "mask" || clip.mask.shape !== "none")).map((prop) => (
               <KeyRow key={prop} prop={prop} clip={clip} local={local} inside={inside} ops={ops} />
             ))}
           </div>
@@ -875,6 +890,8 @@ function Inspector({ clip, timeline, time, ops }: { clip: Clip; timeline: Timeli
           </label>
           <Field label="淡入" value={clip.fadeIn} onCommit={(v) => update({ fadeIn: v })} />
           <Field label="淡出" value={clip.fadeOut} onCommit={(v) => update({ fadeOut: v })} />
+          <KeyRow prop="volume" clip={clip} local={local} inside={inside} ops={ops} />
+          <span className="meta">音量线：在片段里的不同时刻打帧，音量在两帧之间直线变化，乘在上面的音量上。100% 是不变，0 是没声音。</span>
         </div>
       )}
       <p className="meta">调色和每轨效果链在“调色”“混音”两页。倒放还没做。</p>

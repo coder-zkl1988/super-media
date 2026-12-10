@@ -384,7 +384,7 @@ textarea.input.raw-edit { height: 180px; padding: 8px 10px; font-family: ui-mono
 .slider input[type="range"] { width: 100%; accent-color: var(--ink); }
 .slider .num { text-align: right; font-size: 13px; color: var(--ink); }
 .btn.look.on { background: var(--ink); color: var(--lime); border-color: var(--ink); }
-.scopes { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.scopes { display: grid; grid-template-columns: 2fr 3fr 2fr; gap: 10px; }
 .scopes canvas { width: 100%; height: 128px; border-radius: 8px; background: var(--stage); image-rendering: pixelated; }
 .strips { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; }
 .strip { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 10px; background: var(--surface); }
