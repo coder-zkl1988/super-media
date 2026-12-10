@@ -1,3 +1,4 @@
+import type { Readable } from "node:stream";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
@@ -9,7 +10,16 @@ import {
   normalizeTimelineOps,
   readImageInfo,
   readMediaInfo,
+  DELIVERY_PRESETS,
+  deliveryFrame,
+  deliveryName,
+  reframeFilters,
   renderPlan,
+  verifyDelivery,
+  type Check,
+  type DeliveryPreset,
+  type Reframe,
+  type RenderOptions,
   type RenderPlan,
   renderSize,
   timelineDuration,
@@ -31,7 +41,11 @@ export interface ExportRecord {
   id: string;
   timelineId: string;
   title: string;
-  status: "running" | "succeeded" | "failed" | "cancelled";
+  status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
+  /** 交付时同一批导出的编号、规格的名字和下载时用的文件名。 */
+  batch?: string;
+  preset?: string;
+  filename?: string;
   /** 0 到 100。 */
   progress: number;
   width: number;
@@ -44,7 +58,7 @@ export interface ExportRecord {
   /** 导出时没法照做的地方，比如某个转场被改成了淡入。 */
   notes: string[];
   /** 导出完用 ffprobe 核对的结果。 */
-  check?: { seconds: number; width: number; height: number; hasAudio: boolean; problems: string[]; /** 实测的整体响度（LUFS）和峰值（dBFS）。量不出来就没有。 */ loudness?: number; peak?: number };
+  check?: { seconds: number; width: number; height: number; hasAudio: boolean; problems: string[]; /** 一项一项核对的结果。 */ checks?: Check[]; /** 实测的整体响度（LUFS）和峰值（dBFS）。量不出来就没有。 */ loudness?: number; peak?: number };
   error?: { message: string; raw?: string };
   createdAt: string;
   finishedAt?: string;
@@ -57,6 +71,19 @@ export interface Probe {
   hasAudio: boolean;
   width: number | null;
   height: number | null;
+  fps?: number | null;
+  videoCodec?: string | null;
+  audioCodec?: string | null;
+}
+
+/** 一次要跑的导出。 */
+interface Job {
+  record: ExportRecord;
+  timeline: Timeline;
+  render: RenderOptions;
+  out: { width: number; height: number };
+  /** 响度目标；null 是不处理。 */
+  loudness: number | null;
 }
 
 /**
@@ -77,7 +104,7 @@ export class TimelineManager {
     private bin = { ffmpeg: process.env.SUPER_MEDIA_FFMPEG ?? "ffmpeg", ffprobe: process.env.SUPER_MEDIA_FFPROBE ?? "ffprobe" },
   ) {
     for (const record of store.data.exports) {
-      if (record.status === "running") {
+      if (record.status === "running" || record.status === "queued") {
         record.status = "failed";
         record.finishedAt = new Date().toISOString();
         record.error = { message: "导出到一半时程序被关掉了。再导一次。" };
@@ -231,15 +258,18 @@ export class TimelineManager {
 
   private ffprobe(file: string): Promise<Probe | null> {
     return new Promise((resolve) => {
-      execFile(this.bin.ffprobe, ["-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height", "-of", "json", file], { timeout: 20_000 }, (error, stdout) => {
+      execFile(this.bin.ffprobe, ["-v", "error", "-show_entries", "format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate", "-of", "json", file], { timeout: 20_000 }, (error, stdout) => {
         if (error) return resolve(null);
         try {
-          const data = JSON.parse(stdout) as { format?: { duration?: string }; streams?: Array<{ codec_type?: string; width?: number; height?: number }> };
+          const data = JSON.parse(stdout) as { format?: { duration?: string }; streams?: Array<{ codec_type?: string; codec_name?: string; width?: number; height?: number; avg_frame_rate?: string }> };
           const video = data.streams?.find((s) => s.codec_type === "video");
-          const audio = data.streams?.some((s) => s.codec_type === "audio") ?? false;
+          const sound = data.streams?.find((s) => s.codec_type === "audio");
+          const audio = !!sound;
+          const [num, den] = (video?.avg_frame_rate ?? "").split("/").map(Number);
+          const fps = num && den ? Math.round((num / den) * 1000) / 1000 : null;
           const seconds = Number(data.format?.duration);
           if (!video && !audio) return resolve(null);
-          resolve({ kind: video ? "video" : "audio", seconds: Number.isFinite(seconds) ? Math.round(seconds * 1000) / 1000 : null, hasAudio: audio, width: video?.width ?? null, height: video?.height ?? null });
+          resolve({ kind: video ? "video" : "audio", seconds: Number.isFinite(seconds) ? Math.round(seconds * 1000) / 1000 : null, hasAudio: audio, width: video?.width ?? null, height: video?.height ?? null, fps, videoCodec: video?.codec_name ?? null, audioCodec: sound?.codec_name ?? null });
         } catch {
           resolve(null);
         }
@@ -283,97 +313,153 @@ export class TimelineManager {
   // ---- 导出 ----
 
   startExport(timelineId: string, short: number): ExportRecord {
+    const timeline = this.ready(timelineId);
+    if (![480, 720, 1080, 1440, 2160].includes(short)) throw new RequestError("清晰度只能是 480、720、1080、1440 或 2160。");
+    const size = renderSize(timeline, short);
+    const record = this.record(timeline, size, "running");
+    this.check(timeline, size);
+    this.store.data.exports.unshift(record);
+    this.changed();
+    void this.launch({ record, timeline: structuredClone(timeline), render: { ...size, fps: timeline.fps }, out: size, loudness: timeline.loudness ?? null });
+    return record;
+  }
+
+  /**
+   * 交付：按几个规格各导一份，排成一队一个一个来（同时跑几个 ffmpeg 会把电脑拖死）。
+   * 排队时就把时间线拍一张快照，排队期间再改时间线不影响这一批。
+   */
+  deliver(timelineId: string, input: { presets: string[]; reframe: Reframe; platformLoudness: boolean }): ExportRecord[] {
+    const timeline = this.ready(timelineId);
+    const presets = [...new Set(input.presets)].map((presetId) => DELIVERY_PRESETS.find((p) => p.id === presetId) ?? null);
+    if (presets.length === 0 || presets.includes(null)) throw new RequestError("至少选一个规格，而且只能选列出来的那些。");
+    const snapshot = structuredClone(timeline);
+    const batch = id();
+    const jobs = (presets as DeliveryPreset[]).map((preset): Job => {
+      const frame = deliveryFrame(timeline, preset, input.reframe);
+      const record = this.record(timeline, frame.out, "queued");
+      record.batch = batch;
+      record.preset = preset.label;
+      record.filename = deliveryName(timeline.title, preset, frame.out);
+      if (frame.note) record.notes.push(frame.note);
+      return { record, timeline: snapshot, render: { ...frame.canvas, fps: timeline.fps, finish: reframeFilters(frame, input.reframe), crf: preset.crf, audioKbps: preset.audioKbps }, out: frame.out, loudness: input.platformLoudness ? preset.loudness : (timeline.loudness ?? null) };
+    });
+    this.check(timeline, jobs[0]!.render);
+    // 新的排在最上面，同一批里保持选的顺序。
+    this.store.data.exports.unshift(...jobs.map((j) => j.record));
+    this.changed();
+    this.queue = this.queue.then(async () => {
+      for (const job of jobs) {
+        if (job.record.status !== "queued") continue;
+        job.record.status = "running";
+        this.changed();
+        await this.launch(job);
+      }
+    });
+    return jobs.map((j) => j.record);
+  }
+
+  private queue: Promise<void> = Promise.resolve();
+
+  private ready(timelineId: string): Timeline {
     const timeline = this.find(timelineId);
     if (!this.ffmpeg.available) throw new RequestError("这台电脑上没有找到 ffmpeg，导不出视频。装好 ffmpeg（并确认在命令行里能直接运行 ffmpeg）后重启本程序。");
     if (timelineDuration(timeline) <= 0) throw new RequestError("时间线是空的，没有可以导出的东西。");
-    if (![480, 720, 1080, 1440, 2160].includes(short)) throw new RequestError("清晰度只能是 480、720、1080、1440 或 2160。");
-    const size = renderSize(timeline, short);
-    const record: ExportRecord = { id: id(), timelineId, title: timeline.title, status: "running", progress: 0, ...size, fps: timeline.fps, duration: timelineDuration(timeline), notes: [], createdAt: new Date().toISOString() };
-    const name = `export-${record.id}.mp4`;
-    const output = join(this.store.mediaDir, name);
-    let plan;
-    const resolve = (src: string) => this.tasks.mediaFile(src);
+    return timeline;
+  }
+
+  private record(timeline: Timeline, size: { width: number; height: number }, status: "running" | "queued"): ExportRecord {
+    return { id: id(), timelineId: timeline.id, title: timeline.title, status, progress: 0, ...size, fps: timeline.fps, duration: timelineDuration(timeline), notes: [], createdAt: new Date().toISOString() };
+  }
+
+  /** 开始之前先试着排一遍命令：素材文件丢了的话，现在就说，不要等排到了才失败。 */
+  private check(timeline: Timeline, size: { width: number; height: number }): void {
     try {
-      plan = renderPlan(timeline, resolve, output, { ...size, fps: timeline.fps });
+      renderPlan(timeline, (src) => this.tasks.mediaFile(src), "x.mp4", { ...size, fps: timeline.fps });
     } catch (error) {
       throw error instanceof RequestError ? new RequestError(`有一个片段的素材文件找不到了，导不出来。把它删掉或者换一个素材。`) : new RequestError((error as Error).message);
     }
-    record.notes = plan.notes;
-    this.store.data.exports.unshift(record);
-    this.changed();
+  }
 
-    const render = (plan: RenderPlan) => {
-      const child = spawn(this.bin.ffmpeg, plan.args, { stdio: ["ignore", "pipe", "pipe"] });
-      this.jobs.set(record.id, child);
-      let log = "";
-      let buffered = "";
-      child.stderr.on("data", (chunk: Buffer) => {
-        log = (log + chunk.toString()).slice(-4000);
-      });
-      child.stdout.on("data", (chunk: Buffer) => {
-        buffered += chunk.toString();
-        const lines = buffered.split("\n");
-        buffered = lines.pop() ?? "";
-        for (const line of lines) {
-          // ffmpeg 报的进度单位是微秒。
-          const match = /^out_time_(?:us|ms)=(\d+)/.exec(line);
-          if (!match) continue;
-          const progress = Math.min(99, Math.round((Number(match[1]) / 1e6 / plan.duration) * 100));
-          if (progress !== record.progress) {
-            record.progress = progress;
-            this.tasks.emit("change");
-          }
-        }
-      });
+  /** 真的导出一个文件：需要的话先量响度，跑 ffmpeg，导完读回来核对。不管成不成都会结束，不往外抛。 */
+  private launch(job: Job): Promise<void> {
+    const { record, timeline } = job;
+    const name = `export-${record.id}.mp4`;
+    const output = join(this.store.mediaDir, name);
+    const resolve = (src: string) => this.tasks.mediaFile(src);
+    const target = job.loudness;
+    return new Promise<void>((done) => {
       const finish = (status: ExportRecord["status"], error?: ExportRecord["error"]) => {
-        if (record.status !== "running") return;
-        this.jobs.delete(record.id);
-        record.status = status;
-        record.error = error;
-        record.finishedAt = new Date().toISOString();
-        if (status !== "succeeded") rmSync(output, { force: true });
-        this.changed();
+        if (record.status === "running") {
+          this.jobs.delete(record.id);
+          record.status = status;
+          record.error = error;
+          record.finishedAt = new Date().toISOString();
+          if (status !== "succeeded") rmSync(output, { force: true });
+          this.changed();
+        }
+        done();
       };
-      child.on("error", (error) => finish("failed", { message: `ffmpeg 启动不了：${error.message}` }));
-      child.on("close", (code, signal) => {
-        if (signal) return finish(signal === "SIGTERM" ? "cancelled" : "failed", { message: `ffmpeg 被系统中断了（${signal}）。可能是内存不够，试试降低清晰度。`, raw: log.slice(-2000) });
-        if (code !== 0 || !existsSync(output)) return finish("failed", { message: "ffmpeg 导出时出错了。下面是它最后说的话。", raw: log.slice(-2000) });
-        void this.ffprobe(output).then((probe) => {
-          record.url = `/media/${name}`;
-          record.bytes = statSync(output).size;
-          record.progress = 100;
-          // 导出完看一眼文件本身：长度、尺寸、有没有声音，和要的对不对。
-          if (probe) {
-            const problems: string[] = [];
-            if (probe.seconds === null || Math.abs(probe.seconds - plan.duration) > 0.3) problems.push(`时间线是 ${plan.duration} 秒，导出的文件是 ${probe.seconds ?? "读不出"} 秒`);
-            if (probe.width !== size.width || probe.height !== size.height) problems.push(`要的是 ${size.width}×${size.height}，文件是 ${probe.width}×${probe.height}`);
-            if (!probe.hasAudio) problems.push("文件里没有声音轨");
-            record.check = { seconds: probe.seconds ?? 0, width: probe.width ?? 0, height: probe.height ?? 0, hasAudio: probe.hasAudio, problems };
+      const plan = (extra: { measure?: boolean; gain?: number }) => renderPlan(timeline, resolve, output, { ...job.render, loudness: target, ...extra });
+
+      const render = (planned: RenderPlan) => {
+        record.notes = [...record.notes, ...planned.notes.filter((n) => !record.notes.includes(n))];
+        const child = spawn(this.bin.ffmpeg, planned.args, { stdio: ["ignore", "pipe", "pipe"] });
+        this.jobs.set(record.id, child);
+        let log = "";
+        let buffered = "";
+        child.stderr.on("data", (chunk: Buffer) => {
+          log = (log + chunk.toString()).slice(-4000);
+        });
+        child.stdout.on("data", (chunk: Buffer) => {
+          buffered += chunk.toString();
+          const lines = buffered.split("\n");
+          buffered = lines.pop() ?? "";
+          for (const line of lines) {
+            // ffmpeg 报的进度单位是微秒。
+            const match = /^out_time_(?:us|ms)=(\d+)/.exec(line);
+            if (!match) continue;
+            const progress = Math.min(99, Math.round((Number(match[1]) / 1e6 / planned.duration) * 100));
+            if (progress !== record.progress) {
+              record.progress = progress;
+              this.tasks.emit("change");
+            }
           }
-          // 再实测一遍响度。设了响度目标的，差得多就说出来。
-          void this.measureLoudness(output).then((measured) => {
-            if (record.check && measured) {
-              Object.assign(record.check, measured);
-              const target = timeline.loudness;
-              if (typeof target === "number" && Math.abs(measured.loudness - target) > 2) record.check.problems.push(`响度目标是 ${target} LUFS，实测是 ${measured.loudness} LUFS。内容太短或者太安静时拉不准。`);
+        });
+        child.on("error", (error) => finish("failed", { message: `ffmpeg 启动不了：${error.message}` }));
+        child.on("close", (code, signal) => {
+          if (signal) return finish(signal === "SIGTERM" ? "cancelled" : "failed", { message: `ffmpeg 被系统中断了（${signal}）。可能是内存不够，试试降低清晰度。`, raw: log.slice(-2000) });
+          if (code !== 0 || !existsSync(output)) return finish("failed", { message: "ffmpeg 导出时出错了。下面是它最后说的话。", raw: log.slice(-2000) });
+          // 导出完把文件读回来：尺寸、帧率、长度、编码、响度，和要的一项一项对。
+          void Promise.all([this.ffprobe(output), this.measureLoudness(output)]).then(([probe, measured]) => {
+            record.url = `/media/${name}`;
+            record.bytes = statSync(output).size;
+            record.progress = 100;
+            if (probe) {
+              const silent = !timeline.clips.some((c) => (c.kind === "audio" || (c.kind === "video" && c.hasAudio)) && c.volume > 0);
+              const { checks } = verifyDelivery({ ...job.out, fps: timeline.fps, seconds: planned.duration, loudness: target, silent }, { width: probe.width, height: probe.height, seconds: probe.seconds, fps: probe.fps ?? null, videoCodec: probe.videoCodec ?? null, audioCodec: probe.audioCodec ?? null, loudness: measured?.loudness ?? null, peak: measured?.peak ?? null });
+              record.check = { seconds: probe.seconds ?? 0, width: probe.width ?? 0, height: probe.height ?? 0, hasAudio: probe.hasAudio, problems: checks.filter((c) => !c.ok).map((c) => c.text), checks, ...(measured ?? {}) };
             }
             finish("succeeded");
           });
         });
-      });
-    };
+      };
 
-    // 设了响度目标：先只把声音混一遍量出现在多响，再按差多少整体加减。
-    const target = timeline.loudness;
-    if (typeof target === "number") {
-      void this.run(renderPlan(timeline, resolve, output, { ...size, fps: timeline.fps, measure: true }).args).then((log) => {
-        if (record.status !== "running") return;
-        const measured = readLoudness(log);
-        if (!measured) record.notes = [...record.notes, "量不出这条片子的响度（可能全程没有声音），响度目标没有生效。"];
-        render(measured ? renderPlan(timeline, resolve, output, { ...size, fps: timeline.fps, gain: target - measured.loudness }) : plan);
-      });
-    } else render(plan);
-    return record;
+      let first: RenderPlan;
+      try {
+        first = plan({});
+      } catch (error) {
+        return finish("failed", { message: error instanceof RequestError ? "有一个片段的素材文件找不到了，导不出来。" : (error as Error).message });
+      }
+      // 设了响度目标：先只把声音混一遍量出现在多响，再按差多少整体加减。
+      if (typeof target === "number") {
+        void this.run(plan({ measure: true }).args).then((log) => {
+          if (record.status !== "running") return done();
+          const measured = readLoudness(log);
+          if (!measured) record.notes = [...record.notes, "量不出这条片子的响度（可能全程没有声音），响度目标没有生效。"];
+          render(measured ? plan({ gain: target - measured.loudness }) : first);
+        });
+      } else render(first);
+    });
   }
 
   /** 用 ffmpeg 的 ebur128 量一个文件的整体响度和峰值。 */
@@ -395,12 +481,98 @@ export class TimelineManager {
     });
   }
 
+  /**
+   * 把界面一帧一帧画好的动效存成一段带透明通道的视频。
+   * 进来的是一串首尾相接的 PNG，直接喂给 ffmpeg，不落盘。
+   */
+  renderMotion(frames: Readable, fps: number): Promise<{ url: string; seconds: number; frames: number }> {
+    if (!this.ffmpeg.available) throw new RequestError("这台电脑上没有找到 ffmpeg，动效存不成视频。装好 ffmpeg 后重启本程序。");
+    if (!Number.isFinite(fps) || fps < 1 || fps > 60) throw new RequestError("帧率要在 1 到 60 之间。");
+    const name = `motion-${randomUUID()}.webm`;
+    const output = join(this.store.mediaDir, name);
+    return new Promise((resolve, reject) => {
+      const child = spawn(this.bin.ffmpeg, ["-hide_banner", "-loglevel", "error", "-y", "-f", "image2pipe", "-framerate", String(fps), "-c:v", "png", "-i", "-", "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-b:v", "0", "-crf", "24", "-auto-alt-ref", "0", "-deadline", "good", "-cpu-used", "5", "-row-mt", "1", output], { stdio: ["pipe", "ignore", "pipe"] });
+      let log = "";
+      let size = 0;
+      let first = true;
+      let refused: RequestError | null = null;
+      const refuse = (message: string) => {
+        refused = new RequestError(message);
+        frames.unpipe(child.stdin);
+        child.kill("SIGKILL");
+      };
+      child.stderr.on("data", (chunk: Buffer) => (log = (log + chunk.toString()).slice(-2000)));
+      child.stdin.on("error", () => {});
+      frames.on("data", (chunk: Buffer) => {
+        // 只收 PNG：看开头的几个字节，不看请求头怎么说。
+        if (first && !(chunk.length >= 8 && chunk.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])))) refuse("送来的不是 PNG 帧。");
+        first = false;
+        size += chunk.length;
+        if (size > 1_500_000_000) refuse("这段动效太大了。缩短一点，或者降低时间线的清晰度。");
+      });
+      frames.pipe(child.stdin);
+      child.on("error", (error) => reject(new RequestError(`ffmpeg 启动不了：${error.message}`)));
+      child.on("close", (code) => {
+        if (refused || code !== 0 || !existsSync(output)) {
+          rmSync(output, { force: true });
+          return reject(refused ?? new RequestError(`动效没能存成视频。ffmpeg 说：${log.trim().slice(-300) || "（没有说明）"}`));
+        }
+        void this.ffprobe(output).then((probe) => {
+          if (!probe?.seconds) {
+            rmSync(output, { force: true });
+            return reject(new RequestError("动效存出来的文件读不出长度。"));
+          }
+          resolve({ url: `/media/${name}`, seconds: probe.seconds, frames: Math.round(probe.seconds * fps) });
+        });
+      });
+    });
+  }
+
+  /** 复制成一条新的时间线，用来试另一种剪法。版本和审片意见不带过去。 */
+  duplicate(timelineId: string): Timeline {
+    const source = this.find(timelineId);
+    const now = new Date().toISOString();
+    const copy: Timeline = { ...structuredClone(source), id: id(), title: `${source.title} 副本`.slice(0, 80), revision: 0, versions: [], comments: [], createdAt: now, updatedAt: now };
+    this.store.data.timelines.unshift(copy);
+    this.changed();
+    return copy;
+  }
+
+  // ---- 审片意见 ----
+
+  addComment(timelineId: string, t: number, text: string): Timeline {
+    const timeline = this.find(timelineId);
+    const body = text.trim().slice(0, 500);
+    if (!body) throw new RequestError("意见是空的。");
+    if (!Number.isFinite(t) || t < 0) throw new RequestError("要说清楚是第几秒。");
+    timeline.comments = [...(timeline.comments ?? []), { id: id(), t: Math.round(t * 100) / 100, text: body, done: false, at: new Date().toISOString() }].sort((a, b) => a.t - b.t).slice(0, 500);
+    this.changed();
+    return timeline;
+  }
+
+  updateComment(timelineId: string, commentId: string, patch: { done?: unknown; text?: unknown }): Timeline {
+    const timeline = this.find(timelineId);
+    const comment = timeline.comments?.find((c) => c.id === commentId);
+    if (!comment) throw new RequestError("找不到这条意见。");
+    if (typeof patch.done === "boolean") comment.done = patch.done;
+    if (typeof patch.text === "string" && patch.text.trim()) comment.text = patch.text.trim().slice(0, 500);
+    this.changed();
+    return timeline;
+  }
+
+  removeComment(timelineId: string, commentId: string): Timeline {
+    const timeline = this.find(timelineId);
+    timeline.comments = (timeline.comments ?? []).filter((c) => c.id !== commentId);
+    this.changed();
+    return timeline;
+  }
+
   cancelExport(exportId: string): void {
     const child = this.jobs.get(exportId);
     const record = this.store.data.exports.find((e) => e.id === exportId);
     if (child) return void child.kill("SIGTERM");
     // 还在量响度、没开始出画面的时候取消：直接记成取消，量完之后不会再往下走。
-    if (record?.status !== "running") throw new RequestError("这次导出已经结束了。");
+    if (record?.status !== "running" && record?.status !== "queued") throw new RequestError("这次导出已经结束了。");
     record.status = "cancelled";
     record.finishedAt = new Date().toISOString();
     this.changed();
@@ -409,7 +581,7 @@ export class TimelineManager {
   removeExport(exportId: string): void {
     const record = this.store.data.exports.find((e) => e.id === exportId);
     if (!record) throw new RequestError("找不到这次导出。");
-    if (record.status === "running") throw new RequestError("还在导出，先取消。");
+    if (record.status === "running" || record.status === "queued") throw new RequestError("还在导出，先取消。");
     if (record.url) rmSync(join(this.store.mediaDir, record.url.slice("/media/".length)), { force: true });
     this.store.data.exports = this.store.data.exports.filter((e) => e.id !== exportId);
     this.changed();

@@ -197,6 +197,8 @@ createServer(async (req, res) => {
     const story = storyAnswer(last, Array.isArray(tail) && tail.some((p: { type: string }) => p.type === "image_url"));
     if (story) return send({ choices: [{ message: { content: story } }] });
     if (last.includes("适合单独剪成短视频")) return send({ choices: [{ message: { content: JSON.stringify({ picks: [{ from: 2, to: 3, title: "冬天露营先保暖", why: "一句结论加一个具体做法，单独看也完整" }] }) } }] });
+    // 翻译字幕：假装翻了，每行前面加个语言标记，行数和原文一样。
+    if (last.includes("视频字幕翻译成")) return send({ choices: [{ message: { content: JSON.stringify({ lines: [...last.matchAll(/^(\d+) (.+)$/gm)].map((m) => ({ n: Number(m[1]), text: `(fake translation) line ${m[1]}` })) }) } }] });
     if (last.includes("改写成")) return send({ choices: [{ message: { content: JSON.stringify({ prompt: "(fake rewrite) a detailed English prompt would be here", note: "假接口：没有真的改写" }) } }] });
     return send({ choices: [{ message: { content: "收到" } }] });
   }

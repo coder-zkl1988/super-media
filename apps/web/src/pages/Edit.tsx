@@ -810,22 +810,23 @@ function ExportPanel({ timeline, state }: { timeline: Timeline; state: AppState 
   );
 }
 
-function ExportRow({ record }: { record: ExportRecord }) {
+export function ExportRow({ record }: { record: ExportRecord }) {
   const action = useAction();
   return (
     <article className="stack" style={{ padding: 10, borderRadius: 10, background: "var(--surface)" }}>
       <div className="row between">
         <span className="name">
+          {record.preset ? `${record.preset} · ` : ""}
           {record.width}×{record.height}
         </span>
-        <span className={`tag ${record.status === "succeeded" ? "ok" : record.status === "failed" ? "bad" : record.status === "running" ? "ink" : ""}`}>{{ running: `导出中 ${record.progress}%`, succeeded: "导好了", failed: "没成功", cancelled: "已取消" }[record.status]}</span>
+        <span className={`tag ${record.status === "succeeded" ? "ok" : record.status === "failed" ? "bad" : record.status === "running" ? "ink" : ""}`}>{{ queued: "排队中", running: `导出中 ${record.progress}%`, succeeded: "导好了", failed: "没成功", cancelled: "已取消" }[record.status]}</span>
       </div>
       {record.status === "running" && (
         <div className="bar" aria-hidden="true">
           <div style={{ width: `${record.progress}%` }} />
         </div>
       )}
-      {record.url && <video src={record.url} controls preload="metadata" style={{ width: "100%", borderRadius: 8, background: "var(--ink)" }} aria-label="导出的视频" />}
+      {record.url && <video src={record.url} controls preload="metadata" style={{ width: "100%", maxHeight: 260, borderRadius: 8, background: "var(--ink)" }} aria-label="导出的视频" />}
       {record.check && (
         <span className="meta">
           核对过文件：{record.check.seconds.toFixed(2)} 秒，{record.check.width}×{record.check.height}，{record.check.hasAudio ? "有声音" : "没有声音"}
@@ -843,11 +844,11 @@ function ExportRow({ record }: { record: ExportRecord }) {
       {record.error && <ErrorNote error={record.error} />}
       <div className="row">
         {record.url && (
-          <a className="btn sm primary" href={record.url} download={`${record.title}.mp4`}>
+          <a className="btn sm primary" href={record.url} download={record.filename ?? `${record.title}.mp4`}>
             下载
           </a>
         )}
-        {record.status === "running" ? (
+        {record.status === "running" || record.status === "queued" ? (
           <button type="button" className="btn sm" onClick={() => void action.run(() => call("POST", `/api/exports/${record.id}/cancel`))}>
             取消
           </button>
@@ -862,7 +863,7 @@ function ExportRow({ record }: { record: ExportRecord }) {
   );
 }
 
-function Versions({ timeline }: { timeline: Timeline }) {
+export function Versions({ timeline }: { timeline: Timeline }) {
   const [name, setName] = useState("");
   const action = useAction();
   const base = `/api/timelines/${timeline.id}/versions`;
@@ -905,7 +906,7 @@ function Versions({ timeline }: { timeline: Timeline }) {
           </div>
         </div>
       ))}
-      <p className="meta">每隔一段时间自动存、两版之间逐条对比、给人审片，还没做。</p>
+      <p className="meta">每隔一段时间自动存还没做。</p>
     </div>
   );
 }

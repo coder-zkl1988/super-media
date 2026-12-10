@@ -1,3 +1,4 @@
+import type { Brand } from "./motion";
 import type { CanvasOp } from "./canvas";
 import type { TimelineOp } from "./timeline";
 /** 项目、资产、对话：第 2 阶段的数据。 */
@@ -8,6 +9,8 @@ export interface Project {
   note: string;
   createdAt: string;
   archived: boolean;
+  /** 品牌套件：这个项目里动效块共用的颜色和字体。 */
+  brand?: Brand;
 }
 
 export type AssetKind = "character" | "scene" | "prop" | "style" | "image" | "prompt" | "text" | "voice";

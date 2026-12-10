@@ -29,10 +29,10 @@ import { call, upload, useAction, type AppState } from "../api";
 import { ErrorNote, Num, Seg } from "../ui";
 import { Preview, fmt, gradeMatrix, renderText, usePlayback, useTimelinePick } from "./Edit";
 
-type Playback = ReturnType<typeof usePlayback>;
+export type Playback = ReturnType<typeof usePlayback>;
 
 /** 文字剪辑、调色、混音共用的外壳：选时间线，左边预览，右边是各自的面板。 */
-function Stage({ title, lead, children, below }: { title: string; lead: string; children: (ctx: { timeline: Timeline; state: AppState; play: Playback }) => ReactNode; below?: (ctx: { timeline: Timeline; state: AppState; play: Playback }) => ReactNode }) {
+export function Stage({ title, lead, children, below }: { title: string; lead: string; children: (ctx: { timeline: Timeline; state: AppState; play: Playback }) => ReactNode; below?: (ctx: { timeline: Timeline; state: AppState; play: Playback }) => ReactNode }) {
   const { state, project, timelines, timeline, pick } = useTimelinePick();
   if (!state || !project) return <main className="lab" aria-busy="true" />;
   if (!timeline) {

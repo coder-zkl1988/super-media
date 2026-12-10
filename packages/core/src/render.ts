@@ -12,6 +12,14 @@ export interface RenderOptions {
   measure?: boolean;
   /** 量完之后算出来的整体增减（分贝）。 */
   gain?: number;
+  /** 响度目标。不给就用时间线自己设的。 */
+  loudness?: number | null;
+  /** 合成完再接的画面滤镜，交付时用来裁成或者垫成别的画幅。 */
+  finish?: string[];
+  /** 画质（x264 的 crf），默认 20。 */
+  crf?: number;
+  /** 声音码率（kbps），默认 192。 */
+  audioKbps?: number;
   width: number;
   height: number;
   fps: number;
@@ -85,7 +93,8 @@ export function renderPlan(timeline: Timeline, resolve: (src: string) => string,
     const start = clip.start - lead;
     const length = clip.duration + lead;
     if (still) inputs.push("-loop", "1", "-framerate", String(fps), "-t", n(length), "-i", resolve(clip.src));
-    else inputs.push("-ss", n(clip.offset - lead * speed), "-t", n(length * speed), "-i", resolve(clip.src));
+    // 动效片段是带透明通道的 VP9，要点名用 libvpx 解码，不然透明的地方会变成黑的。
+    else inputs.push("-ss", n(clip.offset - lead * speed), "-t", n(length * speed), ...(clip.motion ? ["-c:v", "libvpx-vp9"] : []), "-i", resolve(clip.src));
 
     // 片段里的第几秒：滤镜里的 t 从这一路输入的 0 开始，要减掉提前进来的那一段。
     const local = lead ? `(t-${n(lead)})` : "t";
@@ -141,7 +150,7 @@ export function renderPlan(timeline: Timeline, resolve: (src: string) => string,
     addSound(clip.trackId, `[a${index}]`);
   }
 
-  pictures.push(`[${base}]${[...gradeFilters(timeline.grade), "format=yuv420p"].join(",")}[vout]`);
+  pictures.push(`[${base}]${[...gradeFilters(timeline.grade), ...(options.finish ?? []), "format=yuv420p"].join(",")}[vout]`);
   const buses: string[] = [];
   const ducked: number[] = [];
   for (const track of timeline.tracks) {
@@ -169,9 +178,10 @@ export function renderPlan(timeline: Timeline, resolve: (src: string) => string,
     const master = [buses.length > 1 ? `amix=inputs=${buses.length}:normalize=0:duration=longest` : "anull"];
     // 响度。准的做法是两遍：先量一遍（measure），算出差多少，再整体加减这么多（gain），后面挂一个限幅器防止爆音。
     // 整体加减不会改变声音的起伏。没有量过就直接导出的话，退回一遍过的 loudnorm，它会偏一两个单位。
-    if (typeof timeline.loudness === "number" && !options.measure) {
+    const target = options.loudness !== undefined ? options.loudness : timeline.loudness;
+    if (typeof target === "number" && !options.measure) {
       if (typeof options.gain === "number") master.push(`volume=${n(Math.max(-30, Math.min(30, options.gain)))}dB`, "alimiter=limit=0.841:level=false:attack=5:release=80");
-      else master.push(`loudnorm=I=${timeline.loudness}:TP=-1.5:LRA=11`, "aresample=48000");
+      else master.push(`loudnorm=I=${target}:TP=-1.5:LRA=11`, "aresample=48000");
     }
     filters.push(`${buses.join("")}${master.join(",")},apad,atrim=0:${n(duration)}${options.measure ? ",ebur128=peak=true" : ""}[aout]`);
   } else {
@@ -189,7 +199,7 @@ export function renderPlan(timeline: Timeline, resolve: (src: string) => string,
   return {
     duration,
     notes,
-    args: ["-hide_banner", "-nostdin", ...inputs, "-filter_complex", [...pictures, ...filters].join(";"), "-map", "[vout]", "-map", "[aout]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-r", String(fps), "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-t", n(duration), "-movflags", "+faststart", "-progress", "pipe:1", "-y", output],
+    args: ["-hide_banner", "-nostdin", ...inputs, "-filter_complex", [...pictures, ...filters].join(";"), "-map", "[vout]", "-map", "[aout]", "-c:v", "libx264", "-preset", "veryfast", "-crf", String(options.crf ?? 20), "-r", String(fps), "-c:a", "aac", "-b:a", `${options.audioKbps ?? 192}k`, "-ar", "48000", "-t", n(duration), "-movflags", "+faststart", "-progress", "pipe:1", "-y", output],
   };
 }
 
