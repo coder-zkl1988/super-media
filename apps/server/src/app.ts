@@ -4,7 +4,7 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "
 import { basename, extname, join, resolve } from "node:path";
 import { BUNDLE_LIMIT, exportProject, importProject } from "./bundle";
 import { readJson } from "./web";
-import { CAMERA_EFFECTS, CHARACTER_VIEWS, COPY_LOOK_PROMPT, chainMoves, moveMessages, readMoveSteps, readParts, type CharacterViewId, mergeAssetFields, mergeDirection, musicBriefMessages, readDirection, readLyrics, readMusicBrief } from "@super-media/core";
+import { CAMERA_EFFECTS, CHARACTER_VIEWS, COPY_LOOK_PROMPT, sourceUsed, speedOf, type Clip, chainMoves, moveMessages, readMoveSteps, readParts, type CharacterViewId, mergeAssetFields, mergeDirection, musicBriefMessages, readDirection, readLyrics, readMusicBrief } from "@super-media/core";
 import {
   MODES_BY_CATEGORY,
   PROJECT_STATUS,
@@ -148,6 +148,8 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     promptSources: store.data.promptSources,
     stock: stock.status(),
     timelineUndo: store.data.timelines.filter((t) => timelines.canUndo(t.id)).map((t) => t.id),
+    /** 时间线上用到、但本机媒体目录里找不到的文件（被删了、挪走了）。 */
+    missingMedia: missingMedia(),
     /** 这台电脑上有没有 ffmpeg。没有就不能导出。 */
     ffmpeg: timelines.ffmpeg,
     /** 正在整组执行的分镜组，形如 "画布编号:分组编号"。 */
@@ -158,6 +160,17 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     /** 助手会用哪个对话模型。没有能调工具的就是 null。 */
     assistantModelId: chats.pickModel()?.id ?? null,
   });
+
+  function missingMedia(): string[] {
+    const srcs = new Set(store.data.timelines.flatMap((t) => t.clips.map((c) => c.src)).filter((src) => src.startsWith("/media/")));
+    return [...srcs].filter((src) => {
+      try {
+        return !existsSync(tasks.mediaFile(src));
+      } catch {
+        return true;
+      }
+    });
+  }
 
   const provider = (id: string): Provider => {
     const found = store.data.providers.find((p) => p.id === id);
@@ -1189,9 +1202,85 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
   });
   on("POST", "/api/timelines/:id/ops", ({ params, body }) => timelines.apply(params.id!, asObject(body).ops));
   on("POST", "/api/timelines/:id/undo", ({ params }) => timelines.undo(params.id!));
+  /**
+   * 从网址导入：只认直接指向视频、图片、声音文件的地址（网页里嵌的视频不认）。最多 500MB、10 分钟。
+   * 存进本机媒体目录，和上传的文件一样用。
+   */
+  on("POST", "/api/media/from-url", async ({ body }) => {
+    const raw = text(asObject(body).url);
+    let url: URL;
+    try {
+      url = new URL(raw);
+    } catch {
+      throw new RequestError("这不是一个网址。");
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") throw new RequestError("只认 http 和 https 的网址。");
+    const LIMIT = 500_000_000;
+    let response: Response;
+    try {
+      response = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(600_000) });
+    } catch (error) {
+      throw new RequestError(`连不上这个网址：${(error as Error).message}`);
+    }
+    if (!response.ok || !response.body) throw new RequestError(`这个网址返回了 ${response.status}。`);
+    if (Number(response.headers.get("content-length") ?? 0) > LIMIT) throw new RequestError("文件太大了，从网址导入最多 500MB。");
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+      size += chunk.length;
+      if (size > LIMIT) throw new RequestError("文件太大了，从网址导入最多 500MB。");
+      chunks.push(Buffer.from(chunk));
+    }
+    const bytes = Buffer.concat(chunks);
+    if (/text\/html/i.test(response.headers.get("content-type") ?? "") || !(readImageInfo(bytes) || readMediaInfo(bytes) || readGlb(bytes))) throw new RequestError("这个网址给的不是视频、图片或声音文件（可能是一个网页）。要用直接指向文件的地址，网页里嵌的视频导不进来。");
+    const saved = await keepMedia(bytes);
+    const name = decodeURIComponent(basename(url.pathname)).replace(/\.[^.]+$/, "").slice(0, 30) || url.hostname;
+    return { ...saved, name };
+  });
+  /** 换素材：这个片段换成另一个文件，位置、长度、效果、关键帧都留着。新素材短了就从头用，还不够就把片段剪短。 */
+  on("POST", "/api/timelines/:id/clips/:clip/replace", async ({ params, body }) => {
+    const timeline = timelines.find(params.id!);
+    const clip = timeline.clips.find((c) => c.id === params.clip);
+    if (!clip) throw new RequestError("找不到这个片段。");
+    const src = text(asObject(body).src);
+    return timelines.apply(params.id!, [{ type: "update_clip", id: clip.id, patch: await replacement(clip, src) }]);
+  });
+  /** 重新链接：用到这个（找不到的）文件的片段都换成新文件。 */
+  on("POST", "/api/timelines/:id/relink", async ({ params, body }) => {
+    const input = asObject(body);
+    const from = text(input.from);
+    const to = text(input.to);
+    const timeline = timelines.find(params.id!);
+    const hit = timeline.clips.filter((c) => c.src === from);
+    if (!hit.length) throw new RequestError("这条时间线上没有用到这个文件的片段。");
+    const ops = [];
+    for (const clip of hit) ops.push({ type: "update_clip", id: clip.id, patch: await replacement(clip, to) });
+    return timelines.apply(params.id!, ops);
+  });
+  async function replacement(clip: Clip, src: string): Promise<Record<string, unknown>> {
+    if (clip.kind === "text" || clip.kind === "adjust") throw new RequestError("文字和调整层没有素材文件可以换。");
+    if (!src.startsWith("/media/") || !existsSync(tasks.mediaFile(src))) throw new RequestError("要换上的文件不在本机媒体目录里。");
+    const info = await timelines.probe(src);
+    const kind = info.kind === "image" ? "image" : info.kind;
+    if ((clip.kind === "audio") !== (kind === "audio")) throw new RequestError(clip.kind === "audio" ? "声音片段只能换成声音文件。" : "画面片段只能换成视频或图片。");
+    if (clip.kind === "image" && kind !== "image") throw new RequestError("图片片段只能换成图片。要换成视频，删掉它再放视频。");
+    if (clip.kind === "video" && kind !== "video") throw new RequestError("视频片段只能换成视频。");
+    if (kind === "image") return { src };
+    if (!info.seconds) throw new RequestError("读不出新文件有多长。装上 ffmpeg 后再试，或者换成 MP4。");
+    const used = sourceUsed(clip);
+    const patch: Record<string, unknown> = { src, sourceDuration: info.seconds, hasAudio: kind === "audio" ? true : info.hasAudio };
+    if (clip.offset + used > info.seconds) {
+      patch.offset = 0;
+      if (used > info.seconds) {
+        if (clip.ramp) throw new RequestError(`新文件只有 ${info.seconds} 秒，“${clip.name}”做了变速曲线又比它长，换不了。`);
+        patch.duration = Math.round((info.seconds / speedOf(clip)) * 1000) / 1000;
+      }
+    }
+    return patch;
+  }
   on("POST", "/api/timelines/:id/media", ({ params, body }) => {
     const input = asObject(body);
-    return timelines.addMedia(params.id!, { src: text(input.src), name: text(input.name) || undefined, trackId: text(input.trackId) || undefined, start: typeof input.start === "number" ? input.start : undefined, duration: typeof input.duration === "number" ? input.duration : undefined });
+    return timelines.addMedia(params.id!, { src: text(input.src), name: text(input.name) || undefined, trackId: text(input.trackId) || undefined, start: typeof input.start === "number" ? input.start : undefined, duration: typeof input.duration === "number" ? input.duration : undefined, offset: typeof input.offset === "number" ? input.offset : undefined });
   });
   on("POST", "/api/timelines/:id/versions", ({ params, body }) => timelines.saveVersion(params.id!, text(asObject(body).name)));
   on("POST", "/api/timelines/:id/versions/:version/restore", ({ params }) => timelines.restoreVersion(params.id!, params.version!));
@@ -1209,6 +1298,21 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     const input = asObject(body);
     if (typeof input.from !== "number" || typeof input.to !== "number") throw new RequestError("要说清楚是哪一段。");
     return transcripts.short(params.id!, text(input.clipId), { from: input.from, to: input.to }, typeof input.title === "string" ? input.title : "");
+  });
+  /** 只要高光的混剪：挑出来的几段按时间顺序接在一条新时间线上。 */
+  on("POST", "/api/timelines/:id/montage", ({ params, body }) => {
+    const input = asObject(body);
+    const picks = Array.isArray(input.picks) ? input.picks.map((raw) => ({ from: Number(asObject(raw).from), to: Number(asObject(raw).to) })) : [];
+    return transcripts.montage(params.id!, text(input.clipId), picks, text(input.ratio) || "same", text(input.title));
+  });
+  /** 说话人：改名字，或者把一段时间里的词标成某个人说的。 */
+  on("PATCH", "/api/transcripts/:id", ({ params, body }) => {
+    const input = asObject(body);
+    const assign = input.assign === undefined ? undefined : asObject(input.assign);
+    return transcripts.speakers(params.id!, {
+      names: input.names === undefined ? undefined : (asObject(input.names) as Record<string, unknown>),
+      assign: assign ? { from: Number(assign.from), to: Number(assign.to), speaker: text(assign.speaker) } : undefined,
+    });
   });
   on("POST", "/api/timelines/:id/shorts", ({ params, body }) => {
     const input = asObject(body);
@@ -1449,23 +1553,30 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
       if (size > 200_000_000) return json(res, 400, { error: "文件太大了，最多 200MB。" });
       chunks.push(chunk as Buffer);
     }
-    const bytes = Buffer.concat(chunks);
-    // 不信请求头说的类型，看文件本身是什么。
+    try {
+      json(res, 200, await keepMedia(Buffer.concat(chunks)));
+    } catch (error) {
+      json(res, 400, { error: (error as Error).message });
+    }
+  }
+
+  /** 把一个文件存进本机媒体目录。不信请求头说的类型，看文件本身是什么。 */
+  async function keepMedia(bytes: Buffer) {
     const info = readImageInfo(bytes);
     const media = info ? null : readMediaInfo(bytes);
     // 3D 模型（.glb）：给 3D 导演台用，最多 50MB。
     if (!info && !media && readGlb(bytes)) {
-      if (bytes.length > 50_000_000) return json(res, 400, { error: "3D 模型太大了，最多 50MB。" });
+      if (bytes.length > 50_000_000) throw new RequestError("3D 模型太大了，最多 50MB。");
       const name = `up-${randomUUID()}.glb`;
       writeFileSync(join(store.mediaDir, name), bytes);
-      return json(res, 200, { url: `/media/${name}`, kind: "model", width: null, height: null, seconds: null, bytes: bytes.length });
+      return { url: `/media/${name}`, kind: "model", width: null, height: null, seconds: null, bytes: bytes.length };
     }
-    if (!info && !media) return json(res, 400, { error: "这个文件认不出来。图片支持 PNG、JPEG、WebP；声音支持 MP3、WAV、M4A、OGG、FLAC；视频支持 MP4、MOV、WebM；3D 模型支持 .glb。" });
+    if (!info && !media) throw new RequestError("这个文件认不出来。图片支持 PNG、JPEG、WebP；声音支持 MP3、WAV、M4A、OGG、FLAC；视频支持 MP4、MOV、WebM；3D 模型支持 .glb。");
     const name = `up-${randomUUID()}.${info ? (info.format === "jpeg" ? "jpg" : info.format) : media!.ext}`;
     writeFileSync(join(store.mediaDir, name), bytes);
     // 非 MP4 的时长文件头里读不出来，有 ffprobe 就让它读。
     const probed = media && media.seconds === null ? await timelines.probe(`/media/${name}`).catch(() => null) : null;
-    json(res, 200, { url: `/media/${name}`, kind: info ? "image" : media!.kind, width: info?.width ?? probed?.width ?? null, height: info?.height ?? probed?.height ?? null, seconds: media?.seconds ?? probed?.seconds ?? null, bytes: bytes.length });
+    return { url: `/media/${name}`, kind: info ? "image" : media!.kind, width: info?.width ?? probed?.width ?? null, height: info?.height ?? probed?.height ?? null, seconds: media?.seconds ?? probed?.seconds ?? null, bytes: bytes.length };
   }
 
   function events(req: IncomingMessage, res: ServerResponse): void {

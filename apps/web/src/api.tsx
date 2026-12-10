@@ -34,6 +34,8 @@ export interface AppState {
   stock: Record<StockProvider, { hint: string }>;
   dubbing: Array<{ timelineId: string; done: number; total: number; running: boolean; notes: string[]; error?: string }>;
   timelineUndo: string[];
+  /** 时间线上用到、但本机找不到的文件。 */
+  missingMedia: string[];
   /** 轻量副本：原片的地址对应一份小的。 */
   proxies: Array<{ src: string; status: "running" | "ready" | "failed"; url?: string; error?: string }>;
   /** 这台电脑上有没有 ffmpeg。没有就不能导出。 */

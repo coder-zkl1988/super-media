@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react";
 import { Link } from "react-router";
-import { GRADE_KEYS, GRADE_LABEL, KEY_LABEL, KEY_PROPS, NO_GRADE, RAMP_PRESETS, TONE_KEYS, TRANSITION_LABEL, beatTimes, gradeTables, adjustmentsAt, isGraded, maskCenterAt, maskSizeAt, sourceAt, sourceUsed, speedAt, speedAtSource, speedOf, timelineDuration, valueAt, visibleAt, type ChatSession, type Grade, type Clip, type KeyProp, type Marker, type Timeline, type Track } from "@super-media/core";
+import { BLEND_MODES, EASES, GRADE_KEYS, GRADE_LABEL, KEY_LABEL, KEY_PROPS, NO_GRADE, RAMP_PRESETS, TONE_KEYS, TRANSITION_LABEL, beatTimes, closeGapsOps, findGaps, mainTrackId, type BlendMode, gradeTables, adjustmentsAt, isGraded, maskCenterAt, maskSizeAt, sourceAt, sourceUsed, speedAt, speedAtSource, speedOf, timelineDuration, valueAt, visibleAt, type ChatSession, type Grade, type Clip, type KeyProp, type Marker, type Timeline, type Track } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState, type ExportRecord } from "../api";
 import { ErrorNote, Icon, Num, Seg, Sticker } from "../ui";
 import { Thread } from "./Lab";
 
 const TIMELINE_KEY = "super-media.timeline";
+const ROUGH_CUT =
+  "做一版粗剪：先看看这条时间线上已有的片段和资产库里这个项目的视频、图片、配音（有剧本和镜头表的话按镜头顺序），把画面按顺序排到主轨上，每个镜头剪到合适的长度（一般 2 到 5 秒），配音放到对应镜头下面的配音轨，有音乐就铺在音乐轨。先列出你打算怎么排，再提交改动。";
 export const fmt = (s: number) => `${String(Math.floor(s / 60)).padStart(2, "0")}:${(s % 60).toFixed(2).padStart(5, "0")}`;
 type Ops = (list: unknown[]) => Promise<boolean>;
 /** 修剪工具。选择：各动各的；波纹：后面的跟着挪；滚动：挪两个片段之间的剪辑点；滑移：夹在中间的片段挪位置，前后跟着伸缩。 */
@@ -35,14 +37,28 @@ export async function renderText(text: NonNullable<Clip["text"]>, width: number,
   ctx.lineJoin = "round";
   const lines = text.content.split("\n");
   const centre = text.position === "top" ? height * 0.14 : text.position === "middle" ? height / 2 : height * 0.86;
+  // 卡拉 OK：前 highlight.chars 个字（不算换行）换一个颜色。
+  let lit = text.highlight?.chars ?? 0;
   lines.forEach((line, i) => {
     const y = centre + (i - (lines.length - 1) / 2) * size * 1.3;
     // 先描一圈深色的边，放在亮的画面上也看得清。
     ctx.strokeStyle = "rgba(0,0,0,0.75)";
     ctx.lineWidth = size * 0.14;
     ctx.strokeText(line, width / 2, y);
+    const k = Math.min(line.length, lit);
+    lit -= k;
+    if (!text.highlight || k === 0) {
+      ctx.fillStyle = text.color;
+      ctx.fillText(line, width / 2, y);
+      return;
+    }
+    const left = width / 2 - ctx.measureText(line).width / 2;
+    ctx.textAlign = "left";
+    ctx.fillStyle = text.highlight.color;
+    ctx.fillText(line.slice(0, k), left, y);
     ctx.fillStyle = text.color;
-    ctx.fillText(line, width / 2, y);
+    ctx.fillText(line.slice(k), left + ctx.measureText(line.slice(0, k)).width, y);
+    ctx.textAlign = "center";
   });
   return new Promise((resolve, reject) => canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("浏览器没能画出这段文字。"))), "image/png"));
 }
@@ -204,6 +220,10 @@ function Workspace({ timeline, timelines, state, onPick, onCreate }: { timeline:
   const [pps, setPps] = useState(60);
   const [side, setSide] = useState<"clip" | "export" | "versions" | "assistant">("clip");
   const [tool, setTool] = useState<Tool>("select");
+  // 监视器：节目（时间线拼出来的）或者源素材（左边素材里点“看一下”的那个）。
+  const [monitor, setMonitor] = useState<"program" | "source">("program");
+  const [source, setSource] = useState<{ url: string; kind: string; name: string } | null>(null);
+  const [gapAt, setGapAt] = useState(0);
   const action = useAction();
   const ops: Ops = (list) => action.run(() => call("POST", `/api/timelines/${timeline.id}/ops`, { ops: list }));
 
@@ -238,6 +258,31 @@ function Workspace({ timeline, timelines, state, onPick, onCreate }: { timeline:
       const trackId = !top || busy ? `v-${Math.random().toString(36).slice(2, 8)}` : top.id;
       await call("POST", `/api/timelines/${timeline.id}/ops`, { ops: [...(!top || busy ? [{ type: "add_track", kind: "video", id: trackId, name: "文字" }] : []), { type: "add_clip", kind: "text", src: saved.url, trackId, start: Math.round(time * 100) / 100, duration: 3, name: "文字", text }] });
     });
+
+  const gaps = useMemo(() => findGaps(timeline), [timeline.clips, timeline.tracks]); // eslint-disable-line react-hooks/exhaustive-deps
+  const nextGap = () => {
+    if (!gaps.length) return;
+    const gap = gaps[gapAt % gaps.length]!;
+    setGapAt(gapAt + 1);
+    setPlaying(false);
+    setTime(gap.from);
+  };
+  const closeGaps = () => {
+    const { ops: list } = closeGapsOps(timeline);
+    if (list.length) void ops(list);
+  };
+  /** 让智能体粗剪：叫出助手（没有就新建一段对话），把要求发过去。它要改时间线时会先给你看。 */
+  const roughCut = () =>
+    action.run(async () => {
+      setSide("assistant");
+      const session = state.chats.find((c) => c.timelineId === timeline.id) ?? (await call<ChatSession>("POST", "/api/chats", { projectId: timeline.projectId, timelineId: timeline.id }));
+      await call("POST", `/api/chats/${session.id}/messages`, { text: ROUGH_CUT });
+    });
+  const pickSource = (item: { url: string; kind: string; name: string }) => {
+    setSource(item);
+    setMonitor("source");
+    setPlaying(false);
+  };
 
   const addAdjust = () => {
     // 调整层要压在画面上面：放最上面那条画面轨，那里这段时间有东西就新开一条。
@@ -287,13 +332,31 @@ function Workspace({ timeline, timelines, state, onPick, onCreate }: { timeline:
           ))}
         </div>
         <div className="hr" />
-        <Bin timeline={timeline} state={state} time={time} />
+        <Bin timeline={timeline} state={state} time={time} onLook={pickSource} />
         {timelines.length > 1 && <NestPicker timeline={timeline} timelines={timelines} state={state} time={time} />}
       </aside>
 
       <div className="col" style={{ flex: "999 1 560px", gap: 10, minWidth: 0 }}>
         <section className="card" aria-label="预览">
-          <Preview timeline={timeline} time={time} playing={playing} />
+          <div className="row between">
+            <Seg
+              label="监视器"
+              value={monitor}
+              onChange={(v) => (setMonitor(v), setPlaying(false))}
+              small
+              options={[
+                { value: "program", label: "节目" },
+                { value: "source", label: source ? `源素材 · ${source.name.slice(0, 10)}` : "源素材", disabled: !source },
+              ]}
+            />
+            <SafeToggle />
+          </div>
+          {monitor === "source" && source ? (
+            <SourceMonitor key={source.url} item={source} timeline={timeline} time={time} />
+          ) : (
+            <Preview timeline={timeline} time={time} playing={playing} />
+          )}
+          {!(monitor === "source" && source) && (
           <div className="row between">
             <div className="row">
               <button type="button" className="btn primary sm" disabled={total === 0} onClick={() => (time >= total ? (setTime(0), setPlaying(true)) : setPlaying(!playing))}>
@@ -311,6 +374,7 @@ function Workspace({ timeline, timelines, state, onPick, onCreate }: { timeline:
               {timeline.width}×{timeline.height} · {timeline.fps} 帧。预览里转场显示成硬切，声音是各放各的；以导出的文件为准。
             </span>
           </div>
+          )}
         </section>
 
         <section className="card" aria-label="时间线">
@@ -354,6 +418,17 @@ function Workspace({ timeline, timelines, state, onPick, onCreate }: { timeline:
               <button type="button" className="btn sm" onClick={() => void ops([{ type: "add_track", kind: "audio" }])}>
                 + 声音轨
               </button>
+              <button type="button" className="btn sm" disabled={!gaps.length} title={gaps.length ? "主轨上的空隙：点一下跳到下一个" : "主轨上没有空隙"} onClick={nextGap}>
+                找空隙{gaps.length ? ` ${gaps.length}` : ""}
+              </button>
+              {gaps.some((g) => !g.blocked) && (
+                <button type="button" className="btn sm" title="把主轨上的空隙都抽掉，后面的往前合拢（跟着主轨的轨一起挪）" onClick={closeGaps}>
+                  合拢空隙
+                </button>
+              )}
+              <button type="button" className="btn sm" disabled={!state.assistantModelId || action.busy} title={state.assistantModelId ? "让助手按项目里的素材排一版粗剪，它会先给你看打算怎么改" : "要一个能调用工具的对话模型"} onClick={() => void roughCut()}>
+                让智能体粗剪
+              </button>
             </div>
             <Seg
               label="修剪工具"
@@ -373,13 +448,14 @@ function Workspace({ timeline, timelines, state, onPick, onCreate }: { timeline:
             </label>
           </div>
           <ErrorNote error={action.error} />
+          {gaps.some((g) => g.blocked) && <span className="meta">有 {gaps.filter((g) => g.blocked).length} 个空隙没法合拢：{gaps.filter((g) => g.blocked).map((g) => `${fmt(g.from)} 起（${g.blocked}）`).join("；")}。</span>}
           {(tool !== "select" || range) && (
             <span className="meta">
               {tool !== "select" && TOOL_HINT[tool]}
               {range && ` 入点 ${fmt(range.in)}，出点 ${fmt(range.out)}，圈了 ${(range.out - range.in).toFixed(2)} 秒。没选片段时，“提走”和“抽掉并合拢”动的是这一段（锁住的轨不动）。`}
             </span>
           )}
-          <Tracks timeline={timeline} time={time} pps={pps} tool={tool} selected={selected} onSelect={setSelected} onSeek={(t) => (setPlaying(false), setTime(t))} ops={ops} />
+          <Tracks timeline={timeline} time={time} pps={pps} tool={tool} selected={selected} onSelect={setSelected} onSeek={(t) => (setPlaying(false), setTime(t))} ops={ops} missing={state.missingMedia} />
           {timeline.clips.length === 0 && <p className="muted">时间线是空的。从左边的素材里点“加到时间线”。</p>}
         </section>
       </div>
@@ -397,7 +473,7 @@ function Workspace({ timeline, timelines, state, onPick, onCreate }: { timeline:
             { value: "assistant", label: "助手" },
           ]}
         />
-        {side === "clip" && (clip ? <Inspector key={clip.id} clip={clip} timeline={timeline} time={time} ops={ops} /> : <Settings timeline={timeline} selected={selected.length} ops={ops} onSeek={(t) => (setPlaying(false), setTime(t))} />)}
+        {side === "clip" && (clip ? <Inspector key={clip.id} clip={clip} timeline={timeline} time={time} ops={ops} state={state} /> : <Settings timeline={timeline} selected={selected.length} ops={ops} onSeek={(t) => (setPlaying(false), setTime(t))} />)}
         {side === "export" && <ExportPanel timeline={timeline} state={state} />}
         {side === "versions" && <Versions timeline={timeline} />}
         {side === "assistant" && <Assistant timeline={timeline} state={state} selected={selected} />}
@@ -438,17 +514,32 @@ function NestPicker({ timeline, timelines, state, time }: { timeline: Timeline; 
   );
 }
 
-function Bin({ timeline, state, time }: { timeline: Timeline; state: AppState; time: number }) {
+function Bin({ timeline, state, time, onLook }: { timeline: Timeline; state: AppState; time: number; onLook: (item: { url: string; kind: string; name: string }) => void }) {
   const [filter, setFilter] = useState<"video" | "image" | "audio">("video");
   const [uploaded, setUploaded] = useState<Array<{ url: string; kind: string; name: string }>>([]);
+  const [address, setAddress] = useState<string | null>(null);
   const input = useRef<HTMLInputElement>(null);
+  const relinkInput = useRef<HTMLInputElement>(null);
+  const [relinking, setRelinking] = useState<string | null>(null);
   const action = useAction();
+  // 这条时间线上找不到的文件（被删了、挪走了）。
+  const lost = [...new Set(timeline.clips.map((c) => c.src))].filter((src) => state.missingMedia.includes(src));
+  const fromUrl = () =>
+    action.run(async () => {
+      const saved = await call<{ url: string; kind: string; name: string }>("POST", "/api/media/from-url", { url: address?.trim() ?? "" });
+      if (saved.kind === "model") throw new Error("3D 模型放不进时间线，要用的话去 3D 导演台导入。");
+      setUploaded((list) => [{ url: saved.url, kind: saved.kind, name: saved.name }, ...list]);
+      setFilter(saved.kind as "video" | "image" | "audio");
+      setAddress(null);
+    });
   const used = new Set(timeline.clips.map((c) => c.src));
   const generated = state.tasks
     .filter((t) => t.projectId === timeline.projectId && t.status === "succeeded")
     .flatMap((t) => t.outputs.map((o, i) => ({ url: o.url, kind: o.kind ?? "image", name: `${t.request.prompt.slice(0, 14)}${t.outputs.length > 1 ? ` ${i + 1}` : ""}` })));
   const stock = state.footage.filter((f) => f.projectId === timeline.projectId).map((f) => ({ url: f.url, kind: "video", name: `${f.query.slice(0, 12)}（${f.author}）` }));
-  const items = [...uploaded, ...stock, ...generated].filter((item) => item.kind === filter).slice(0, 40);
+  // 这条时间线上已经用到的文件也列出来（传上来的文件刷新页面后只剩这里能找到），可以在源素材监视器里再看、再放。
+  const onTimeline = timeline.clips.filter((c) => (c.kind === "video" || c.kind === "image" || c.kind === "audio") && !c.motion && !c.nest && !state.missingMedia.includes(c.src)).map((c) => ({ url: c.src, kind: c.kind, name: c.name }));
+  const items = [...uploaded, ...stock, ...generated, ...onTimeline].filter((item, i, all) => item.kind === filter && all.findIndex((x) => x.url === item.url) === i).slice(0, 40);
   const add = (item: { url: string; name: string }, atPlayhead: boolean) => action.run(() => call("POST", `/api/timelines/${timeline.id}/media`, { src: item.url, name: item.name, start: atPlayhead ? Math.round(time * 100) / 100 : undefined }));
 
   return (
@@ -476,6 +567,49 @@ function Bin({ timeline, state, time }: { timeline: Timeline; state: AppState; t
           }}
         />
       </div>
+      <button type="button" className="btn quiet sm" onClick={() => setAddress(address === null ? "" : null)}>
+        {address === null ? "从网址导入" : "不从网址导入了"}
+      </button>
+      {address !== null && (
+        <div className="stack" style={{ gap: 6 }}>
+          <input className="input" aria-label="文件的网址" placeholder="https://…/片子.mp4" value={address} onChange={(e) => setAddress(e.target.value)} />
+          <button type="button" className="btn sm" disabled={action.busy || !address.trim()} onClick={() => void fromUrl()}>
+            {action.busy ? "正在下载…" : "下载到本机"}
+          </button>
+          <span className="meta">要直接指向视频、图片、声音文件的地址（最多 500MB）。网页里嵌的视频导不进来。</span>
+        </div>
+      )}
+      {lost.length > 0 && (
+        <div className="notice warn stack" style={{ gap: 6 }}>
+          <span>有 {lost.length} 个素材文件找不到了（被删了或挪走了），用到它们的片段导出会失败。</span>
+          {lost.map((src) => (
+            <div key={src} className="row between">
+              <span className="meta" title={src}>
+                {timeline.clips.find((c) => c.src === src)?.name ?? src}（{timeline.clips.filter((c) => c.src === src).length} 个片段）
+              </span>
+              <button type="button" className="btn sm" disabled={action.busy} onClick={() => (setRelinking(src), relinkInput.current?.click())}>
+                重新链接
+              </button>
+            </div>
+          ))}
+          <input
+            ref={relinkInput}
+            type="file"
+            accept="video/*,audio/*,image/png,image/jpeg,image/webp"
+            hidden
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (!file || !relinking) return;
+              void action.run(async () => {
+                const saved = await upload(file);
+                await call("POST", `/api/timelines/${timeline.id}/relink`, { from: relinking, to: saved.url });
+                setRelinking(null);
+              });
+            }}
+          />
+        </div>
+      )}
       <Seg
         label="素材类型"
         value={filter}
@@ -504,6 +638,11 @@ function Bin({ timeline, state, time }: { timeline: Timeline; state: AppState; t
               <button type="button" className="btn quiet sm" disabled={action.busy} onClick={() => void add(item, true)} title="放在播放头的位置；那里已经有片段的话会提示你">
                 放到播放头
               </button>
+              {item.kind !== "image" && (
+                <button type="button" className="btn quiet sm" onClick={() => onLook(item)} title="在源素材监视器里看，设好入点出点再放上去">
+                  看一下
+                </button>
+              )}
             </div>
           </div>
         ))}
@@ -586,13 +725,122 @@ export function Preview({ timeline, time, playing }: { timeline: Timeline; time:
           WebkitMaskImage: mask,
           clipPath: inset,
           filter: filters.length ? filters.join(" ") : undefined,
-        };
+          mixBlendMode: clip.blend && clip.blend !== "normal" ? (clip.blend === "add" ? "plus-lighter" : clip.blend) : undefined,
+        } as React.CSSProperties;
         return clip.kind === "video" ? <video key={clip.id} data-clip={clip.id} src={clip.motion ? clip.src : playable(clip.src)} style={style} muted={!clip.hasAudio || clip.volume === 0} playsInline preload="auto" /> : <img key={clip.id} data-still={clip.id} src={clip.src} alt={clip.name} style={style} />;
       })}
       {sounds.map((clip) => (
         <audio key={clip.id} data-clip={clip.id} src={clip.src} preload="auto" />
       ))}
       {visuals.length === 0 && <span className="preview-empty">{timeline.clips.length ? "这一刻没有画面" : "还没有内容"}</span>}
+      <SafeFrame width={timeline.width} height={timeline.height} />
+    </div>
+  );
+}
+
+/** 安全框的开关，记在这台浏览器里，几个页面的预览共用：none 不画；safe 画动作安全框（90%）和字幕安全框（80%）；其余是另一个画幅的裁切线。 */
+const SAFE_KEY = "super-media.safe";
+const safePref = {
+  listeners: new Set<() => void>(),
+  get: (): string => {
+    try {
+      return localStorage.getItem(SAFE_KEY) ?? "none";
+    } catch {
+      return "none";
+    }
+  },
+  set(v: string) {
+    try {
+      localStorage.setItem(SAFE_KEY, v);
+    } catch {
+      // 记不住就只在这一次生效。
+    }
+    safePref.listeners.forEach((l) => l());
+  },
+  subscribe(l: () => void) {
+    safePref.listeners.add(l);
+    return () => void safePref.listeners.delete(l);
+  },
+};
+const useSafePref = () => useSyncExternalStore(safePref.subscribe, safePref.get);
+
+function SafeToggle() {
+  const value = useSafePref();
+  return (
+    <label className="pill">
+      安全框
+      <select value={value} onChange={(e) => safePref.set(e.target.value)}>
+        <option value="none">不显示</option>
+        <option value="safe">动作 90% · 字幕 80%</option>
+        <option value="9:16">再画 9:16 裁切线</option>
+        <option value="1:1">再画 1:1 裁切线</option>
+        <option value="4:5">再画 4:5 裁切线</option>
+        <option value="2.39:1">再画 2.39:1 裁切线</option>
+      </select>
+    </label>
+  );
+}
+
+/** 盖在预览上的安全框和裁切线，只是辅助线，不进导出。 */
+function SafeFrame({ width, height }: { width: number; height: number }) {
+  const value = useSafePref();
+  if (value === "none") return null;
+  const [a, b] = value === "safe" ? [0, 0] : value.split(":").map(Number);
+  let crop: { w: number; h: number } | null = null;
+  if (a && b) {
+    const want = a / b;
+    const have = width / height;
+    crop = want < have ? { w: (want / have) * 100, h: 100 } : { w: 100, h: (have / want) * 100 };
+  }
+  return (
+    <div className="safe-frame" aria-hidden="true">
+      <span className="safe action" />
+      <span className="safe title" />
+      <span className="safe cross" />
+      {crop && <span className="safe crop" style={{ width: `${crop.w}%`, height: `${crop.h}%` }} data-label={value} />}
+    </div>
+  );
+}
+
+/**
+ * 源素材监视器：先在这里看素材、设入点出点，再把这一段放上时间线（放到播放头，或接到对应轨道的末尾）。
+ * 不动时间线，所以随便拖、随便放。
+ */
+function SourceMonitor({ item, timeline, time }: { item: { url: string; kind: string; name: string }; timeline: Timeline; time: number }) {
+  const media = useRef<HTMLVideoElement & HTMLAudioElement>(null);
+  const [now, setNow] = useState(0);
+  const [length, setLength] = useState(0);
+  const [mark, setMark] = useState<{ in: number; out: number | null }>({ in: 0, out: null });
+  const action = useAction();
+  const out = mark.out ?? length;
+  const place = (atPlayhead: boolean) =>
+    action.run(() => call("POST", `/api/timelines/${timeline.id}/media`, { src: item.url, name: item.name, offset: Math.round(mark.in * 100) / 100, duration: Math.max(0.1, Math.round((out - mark.in) * 100) / 100), start: atPlayhead ? Math.round(time * 100) / 100 : undefined }));
+  const props = { ref: media, src: item.url, controls: true, preload: "auto" as const, onTimeUpdate: () => setNow(media.current?.currentTime ?? 0), onLoadedMetadata: () => setLength(media.current?.duration ?? 0) };
+  return (
+    <div className="stack" style={{ gap: 8 }}>
+      {item.kind === "audio" ? <audio {...props} style={{ width: "100%" }} /> : <video {...props} className="source-view" style={{ aspectRatio: `${timeline.width} / ${timeline.height}` }} />}
+      <div className="row between">
+        <div className="row">
+          <button type="button" className="btn sm" onClick={() => setMark({ in: Math.min(now, out - 0.1), out: mark.out })} title="快捷键在源素材里不起作用，用这两个按钮">
+            设入点
+          </button>
+          <button type="button" className="btn sm" disabled={now <= mark.in + 0.1} onClick={() => setMark({ in: mark.in, out: now })}>
+            设出点
+          </button>
+          <span className="num">
+            {fmt(mark.in)} → {fmt(out)}（{(out - mark.in).toFixed(2)} 秒）
+          </span>
+        </div>
+        <div className="row">
+          <button type="button" className="btn primary sm" disabled={action.busy || out - mark.in < 0.1} onClick={() => void place(true)}>
+            放到播放头
+          </button>
+          <button type="button" className="btn sm" disabled={action.busy || out - mark.in < 0.1} onClick={() => void place(false)}>
+            接到末尾
+          </button>
+        </div>
+      </div>
+      <ErrorNote error={action.error} />
     </div>
   );
 }
@@ -626,7 +874,8 @@ function ProxyBar({ timeline, state }: { timeline: Timeline; state: AppState }) 
   );
 }
 
-function Tracks({ timeline, time, pps, tool, selected, onSelect, onSeek, ops }: { timeline: Timeline; time: number; pps: number; tool: Tool; selected: string[]; onSelect: (ids: string[]) => void; onSeek: (t: number) => void; ops: Ops }) {
+function Tracks({ timeline, time, pps, tool, selected, onSelect, onSeek, ops, missing }: { timeline: Timeline; time: number; pps: number; tool: Tool; selected: string[]; onSelect: (ids: string[]) => void; onSeek: (t: number) => void; ops: Ops; missing: string[] }) {
+  const main = mainTrackId(timeline);
   const [drag, setDrag] = useState<{ id: string; start: number; duration: number; trackId: string } | null>(null);
   useEffect(() => setDrag(null), [timeline.revision]);
   const total = Math.max(10, timelineDuration(timeline) + 5);
@@ -702,7 +951,7 @@ function Tracks({ timeline, time, pps, tool, selected, onSelect, onSeek, ops }: 
       <div className="tl-heads">
         <div className="tl-ruler-head" />
         {timeline.tracks.map((track) => (
-          <TrackHead key={track.id} track={track} empty={!timeline.clips.some((c) => c.trackId === track.id)} ops={ops} />
+          <TrackHead key={track.id} track={track} main={track.id === main} empty={!timeline.clips.some((c) => c.trackId === track.id)} ops={ops} />
         ))}
       </div>
       <div className="tl-scroll">
@@ -728,7 +977,7 @@ function Tracks({ timeline, time, pps, tool, selected, onSelect, onSeek, ops }: 
                 .map((c) => {
                   const shown = drag?.id === c.id ? { ...c, ...drag } : c;
                   return (
-                    <div key={c.id} className={`tl-clip ${c.kind}${selected.includes(c.id) ? " on" : ""}`} style={{ left: shown.start * pps, width: Math.max(6, shown.duration * pps) }} onPointerDown={(e) => startMove(e, c, "move")} title={`${c.name} · ${shown.duration.toFixed(2)} 秒`}>
+                    <div key={c.id} className={`tl-clip ${c.kind}${selected.includes(c.id) ? " on" : ""}${missing.includes(c.src) ? " lost" : ""}`} style={{ left: shown.start * pps, width: Math.max(6, shown.duration * pps) }} onPointerDown={(e) => startMove(e, c, "move")} title={`${c.name} · ${shown.duration.toFixed(2)} 秒${missing.includes(c.src) ? " · 文件找不到了" : ""}`}>
                       <span className="grip l" onPointerDown={(e) => startMove(e, c, "start")} />
                       <span className="label">
                         {c.transition.type !== "none" && <b>{TRANSITION_LABEL[c.transition.type]} · </b>}
@@ -736,6 +985,7 @@ function Tracks({ timeline, time, pps, tool, selected, onSelect, onSeek, ops }: 
                         {c.ramp && ` · ${[speedOf(c), ...(c.ramp.mid ?? []).map((p) => p.speed), c.ramp.to].join("→")}×`}
                         {c.nest && " ⧉"}
                         {Object.keys(c.keys).length > 0 && " ◆"}
+                        {c.blend && c.blend !== "normal" && ` · ${BLEND_MODES.find((b) => b.id === c.blend)?.label}`}
                       </span>
                       <span className="grip r" onPointerDown={(e) => startMove(e, c, "end")} />
                     </div>
@@ -750,7 +1000,7 @@ function Tracks({ timeline, time, pps, tool, selected, onSelect, onSeek, ops }: 
   );
 }
 
-function TrackHead({ track, empty, ops }: { track: Track; empty: boolean; ops: Ops }) {
+function TrackHead({ track, main, empty, ops }: { track: Track; main: boolean; empty: boolean; ops: Ops }) {
   const [name, setName] = useState(track.name);
   useEffect(() => setName(track.name), [track.name]);
   const patch = (body: Record<string, unknown>) => void ops([{ type: "update_track", id: track.id, ...body }]);
@@ -763,6 +1013,15 @@ function TrackHead({ track, empty, ops }: { track: Track; empty: boolean; ops: O
       <button type="button" className={`mini${track.off ? " on" : ""}`} aria-pressed={track.off} title={track.kind === "video" ? "隐藏：预览和导出都不算它" : "静音：预览和导出都不算它"} aria-label={`${track.kind === "video" ? "隐藏" : "静音"}轨道 ${track.name}`} onClick={() => patch({ off: !track.off })}>
         <Sticker name={track.kind === "video" ? "eye" : track.off ? "mute" : "sound"} size={22} off={track.kind === "video" && !!track.off} />
       </button>
+      {main ? (
+        <span className="mini main-mark" title="主轨：最下面那条画面轨。别的轨可以设成跟着它动" aria-label="主轨">
+          主
+        </span>
+      ) : (
+        <button type="button" className={`mini${track.follow ? " on" : ""}`} aria-pressed={!!track.follow} title={track.follow ? "跟着主轨：主轨上挪动、波纹删、波纹剪时这条轨一起动。点一下解开" : "点一下让这条轨跟着主轨：重剪画面时它一起挪（比如配音）"} aria-label={`轨道 ${track.name} 跟着主轨`} onClick={() => patch({ follow: !track.follow })}>
+          {track.follow ? "连" : "断"}
+        </button>
+      )}
       {empty && (
         <button type="button" className="mini" title="删掉这条空轨" aria-label={`删掉轨道 ${track.name}`} onClick={() => void ops([{ type: "remove_track", id: track.id }])}>
           <Sticker name="trash" size={22} />
@@ -902,7 +1161,7 @@ function Field({ label, value, onCommit, step = 0.1, min = 0, unit = "秒" }: { 
   );
 }
 
-function Inspector({ clip, timeline, time, ops }: { clip: Clip; timeline: Timeline; time: number; ops: Ops }) {
+function Inspector({ clip, timeline, time, ops, state }: { clip: Clip; timeline: Timeline; time: number; ops: Ops; state: AppState }) {
   const [name, setName] = useState(clip.name);
   const [content, setContent] = useState(clip.text?.content ?? "");
   useEffect(() => setName(clip.name), [clip.name]);
@@ -926,6 +1185,7 @@ function Inspector({ clip, timeline, time, ops }: { clip: Clip; timeline: Timeli
         <input id="cl-name" className="input" value={name} onChange={(e) => setName(e.target.value)} onBlur={() => name.trim() && name !== clip.name && update({ name })} />
       </div>
       {clip.nest && <NestNote clip={clip} timeline={timeline} />}
+      {(clip.kind === "video" || clip.kind === "image" || clip.kind === "audio") && !clip.motion && !clip.nest && <Replace clip={clip} timeline={timeline} state={state} />}
       {clip.text && (
         <>
           <div className="field">
@@ -984,6 +1244,18 @@ function Inspector({ clip, timeline, time, ops }: { clip: Clip; timeline: Timeli
         </div>
       )}
 
+      {clip.kind !== "audio" && clip.kind !== "adjust" && (
+        <label className="pill">
+          混合
+          <select value={clip.blend ?? "normal"} onChange={(e) => update({ blend: e.target.value as BlendMode })}>
+            {BLEND_MODES.map((b) => (
+              <option key={b.id} value={b.id}>
+                {b.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       {clip.kind !== "audio" && clip.kind !== "adjust" && (
         <>
           <div className="stack">
@@ -1126,17 +1398,79 @@ function NestNote({ clip, timeline }: { clip: Clip; timeline: Timeline }) {
   );
 }
 
+/** 换素材：换成这个项目里的另一个文件（或者传一个），位置、长度、效果、关键帧都留着。 */
+function Replace({ clip, timeline, state }: { clip: Clip; timeline: Timeline; state: AppState }) {
+  const [open, setOpen] = useState(false);
+  const input = useRef<HTMLInputElement>(null);
+  const action = useAction();
+  const want = clip.kind === "audio" ? "audio" : clip.kind;
+  const options = [
+    ...state.tasks.filter((t) => t.projectId === timeline.projectId && t.status === "succeeded").flatMap((t) => t.outputs.map((o, i) => ({ url: o.url, kind: o.kind ?? "image", name: `${t.request.prompt.slice(0, 14)}${t.outputs.length > 1 ? ` ${i + 1}` : ""}` }))),
+    ...state.footage.filter((f) => f.projectId === timeline.projectId).map((f) => ({ url: f.url, kind: f.kind ?? "video", name: f.title ?? f.query.slice(0, 14) })),
+  ].filter((o) => o.kind === want && o.url !== clip.src).slice(0, 40);
+  const swap = (src: string) => action.run(() => call("POST", `/api/timelines/${timeline.id}/clips/${clip.id}/replace`, { src }));
+  if (!open)
+    return (
+      <button type="button" className="btn sm" onClick={() => setOpen(true)} title="换成另一个文件，位置、长度、效果、关键帧都留着">
+        换素材
+      </button>
+    );
+  return (
+    <div className="stack" style={{ gap: 6, padding: 8, borderRadius: 8, background: "var(--surface)" }}>
+      <span className="meta">换成另一个{want === "audio" ? "声音" : want === "image" ? "图片" : "视频"}：位置、长度、效果、关键帧都留着；新素材短了就从头用，还不够就把片段剪短。</span>
+      <div className="row">
+        <select className="btn sm" aria-label="换成哪个" value="" disabled={action.busy || !options.length} onChange={(e) => e.target.value && void swap(e.target.value)}>
+          <option value="">{options.length ? "从这个项目里挑" : "这个项目里没有别的同类素材"}</option>
+          {options.map((o) => (
+            <option key={o.url} value={o.url}>
+              {o.name}
+            </option>
+          ))}
+        </select>
+        <button type="button" className="btn sm" disabled={action.busy} onClick={() => input.current?.click()}>
+          传一个
+        </button>
+        <button type="button" className="btn quiet sm" onClick={() => setOpen(false)}>
+          不换了
+        </button>
+      </div>
+      <input
+        ref={input}
+        type="file"
+        accept={want === "audio" ? "audio/*" : want === "image" ? "image/png,image/jpeg,image/webp" : "video/*"}
+        hidden
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = "";
+          if (file) void action.run(async () => call("POST", `/api/timelines/${timeline.id}/clips/${clip.id}/replace`, { src: (await upload(file)).url }));
+        }}
+      />
+      <ErrorNote error={action.error} />
+    </div>
+  );
+}
+
 function KeyRow({ prop, clip, local, inside, ops }: { prop: KeyProp; clip: Clip; local: number; inside: boolean; ops: Ops }) {
   const keys = clip.keys[prop] ?? [];
   const here = keys.find((k) => Math.abs(k.t - local) < 0.03);
   const current = valueAt(clip, prop, local);
   const percent = prop !== "x" && prop !== "y";
   const set = (v: number | null) => void ops([{ type: "set_key", id: clip.id, prop, t: Math.round(local * 100) / 100, v }]);
+  const last = here && keys[keys.length - 1] === here;
   return (
     <div className="row between" style={{ flexWrap: "nowrap" }}>
       <Field label={KEY_LABEL[prop]} value={Math.round(current * 100)} step={5} min={-200} unit={percent ? "%" : "% 画面"} onCommit={(v) => inside && set(v / 100)} />
       <span className="row" style={{ gap: 4, flexWrap: "nowrap" }}>
         <span className="meta">{keys.length ? `${keys.length} 帧` : "没有"}</span>
+        {here && !last && (
+          <select className="btn sm" aria-label={`${KEY_LABEL[prop]}从这一帧到下一帧怎么变`} title="从这一帧到下一帧怎么变" value={here.ease ?? "linear"} onChange={(e) => void ops([{ type: "set_key", id: clip.id, prop, t: here.t, v: here.v, ease: e.target.value }])}>
+            {EASES.map((e) => (
+              <option key={e.id} value={e.id}>
+                {e.label}
+              </option>
+            ))}
+          </select>
+        )}
         {here ? (
           <button type="button" className="btn quiet sm" onClick={() => set(null)}>
             删这一帧
