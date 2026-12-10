@@ -122,9 +122,69 @@ export interface Asset {
   folder?: string;
   /** 收藏了。 */
   starred?: boolean;
+  /** 角色分项写的设定：五官、发型、妆容、服装。生成时接在设定文字后面一起附给模型。 */
+  parts?: CharacterParts;
+  /** 角色的几个单独的视角（正面、左前 3/4、侧面、背面、全身），每个一张图。 */
+  views?: Partial<Record<CharacterViewId, string>>;
+  /** 正在重新出哪个视角：视角 → 任务编号。出好了由用户挑了才换。 */
+  viewTasks?: Partial<Record<CharacterViewId, string>>;
+  /** 绑定的音色念出来再调几个半音（−12 到 12）。配音出来以后在本机用 ffmpeg 调。 */
+  voicePitch?: number;
   createdAt: string;
   /** 进了回收站的时间。 */
   deletedAt?: string;
+}
+
+export interface CharacterParts {
+  face?: string;
+  hair?: string;
+  makeup?: string;
+  outfit?: string;
+}
+
+export const CHARACTER_PARTS: Array<{ key: keyof CharacterParts; label: string; hint: string; phrase: string }> = [
+  { key: "face", label: "五官", hint: "脸型、眉眼、鼻子、嘴，有没有疤或痣", phrase: "face" },
+  { key: "hair", label: "发型", hint: "长短、颜色、怎么梳", phrase: "hair" },
+  { key: "makeup", label: "妆容", hint: "素颜还是带妆、口红颜色、肤色", phrase: "makeup" },
+  { key: "outfit", label: "服装造型", hint: "穿什么、什么颜色、有什么标志的配饰", phrase: "outfit" },
+];
+
+/** 读分项设定：每项最多 200 字，空的去掉；全空就是 undefined。 */
+export function readParts(value: unknown, before: CharacterParts = {}): CharacterParts | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("分项设定的格式不对。");
+  const out: CharacterParts = { ...before };
+  for (const { key } of CHARACTER_PARTS) {
+    if (!(key in (value as object))) continue;
+    const v = (value as Record<string, unknown>)[key];
+    const text = typeof v === "string" ? v.replace(/\s+/g, " ").trim().slice(0, 200) : "";
+    if (text) out[key] = text;
+    else delete out[key];
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+export type CharacterViewId = "front" | "three-quarter" | "side" | "back" | "full";
+
+/** 角色的几个视角：用图片工具里的“多角度”从主图重出，全身是正面加一句全身。 */
+export const CHARACTER_VIEWS: Array<{ id: CharacterViewId; label: string; angle: string; extra: string }> = [
+  { id: "front", label: "正面", angle: "front", extra: "Head and shoulders, neutral expression, plain light background." },
+  { id: "three-quarter", label: "左前 3/4", angle: "three-quarter", extra: "Turned towards the viewer's left, head and shoulders, plain light background." },
+  { id: "side", label: "侧面", angle: "side", extra: "Plain light background." },
+  { id: "back", label: "背面", angle: "back", extra: "Plain light background." },
+  { id: "full", label: "全身", angle: "front", extra: "Full-length, head to toe, standing naturally, plain light background." },
+];
+
+/** 照一张照片复刻妆造：第一张是角色本人，第二张是照片。 */
+export const COPY_LOOK_PROMPT =
+  "Restyle the person in the first image with the same outfit, hairstyle and makeup as the person in the second image. Keep the first person's face, identity, skin tone, body shape and pose exactly; take only the clothing, accessories, hair styling and makeup from the second image. Plain light background.";
+
+/** 一个资产用在了哪几个项目：引用过它的生成任务、剧本里关联了它的对象、它自己所在的项目。 */
+export function assetUsage(assetId: string, data: { tasks: Array<{ projectId?: string; request: { assetIds?: string[] } }>; scripts: Array<{ projectId: string; objects: Array<{ assetId?: string }> }> }, own: string | null): string[] {
+  const projects = new Set<string>();
+  if (own) projects.add(own);
+  for (const t of data.tasks) if (t.projectId && t.request.assetIds?.includes(assetId)) projects.add(t.projectId);
+  for (const s of data.scripts) if (s.objects.some((o) => o.assetId === assetId)) projects.add(s.projectId);
+  return [...projects];
 }
 
 export interface CharacterTraits {
@@ -185,13 +245,15 @@ export function lookOf(asset: Pick<Asset, "id" | "looks">, looks: Record<string,
 
 /** 把引用的资产拼成一段附在提示词后面的设定。选了造型的，再说明这次穿的是什么。没有可用的就返回空串。 */
 export function assetBrief(assets: Asset[], looks?: Record<string, string>): string {
-  const usable = assets.filter((a) => !a.deletedAt && (a.description.trim() || lookOf(a, looks)));
+  const usable = assets.filter((a) => !a.deletedAt && (a.description.trim() || lookOf(a, looks) || (a.parts && Object.keys(a.parts).length)));
   if (usable.length === 0) return "";
   return usable
     .map((a) => {
       const look = lookOf(a, looks);
       const wear = look ? `${a.description.trim() ? "; " : ""}this time wearing the "${look.name}" outfit${look.note ? `: ${look.note}` : ""}` : "";
-      return `${ASSET_KIND_LABEL[a.kind]}「${a.name}」(${a.code}): ${a.description.trim()}${wear}`;
+      // 分项写的设定接在后面；穿了指定造型时，服装那一项不再写（以造型为准）。
+      const parts = CHARACTER_PARTS.filter((p) => a.parts?.[p.key] && !(look && p.key === "outfit")).map((p) => `${p.phrase}: ${a.parts![p.key]}`);
+      return `${ASSET_KIND_LABEL[a.kind]}「${a.name}」(${a.code}): ${a.description.trim()}${parts.length ? `${a.description.trim() ? "; " : ""}${parts.join("; ")}` : ""}${wear}`;
     })
     .join("\n");
 }
@@ -299,6 +361,8 @@ export interface ChatSession {
   timelineId?: string;
   /** 用户发上一句话时在画布上选中的节点（或时间线上选中的片段）。 */
   selected?: string[];
+  /** “对这个节点说”时只许改的节点（它和它的上游）。下一句普通的话会清掉。 */
+  scope?: string[];
 }
 
 /** 解析助手交上来的计划，丢掉格式不对的步骤。 */

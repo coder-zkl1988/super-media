@@ -101,6 +101,7 @@ function Speech({ state, projectId, model }: { state: AppState; projectId: strin
   const [speed, setSpeed] = useState(1);
   const [instructions, setInstructions] = useState("");
   const box = useRef<HTMLTextAreaElement>(null);
+  const [who, setWho] = useState("");
   const action = useAction();
   const builtin = voicesOf(model);
   const tags = !!model?.modes.includes("voice-tags");
@@ -122,6 +123,9 @@ function Speech({ state, projectId, model }: { state: AppState; projectId: strin
   // 绑了音色的角色：选一个，就用它的音色。
   const cast = state.assets.filter((a) => a.kind === "character" && a.voiceRef && !a.deletedAt && (a.projectId === null || a.projectId === projectId));
   const estimate = model ? estimateCost(model, text.trim().length / 1000) : null;
+  // 按角色选了音色、那个角色设了音调的，配出来再调。
+  const character = cast.find((c) => c.id === who && c.voiceRef === chosen);
+  const pitch = character?.voicePitch;
 
   return (
     <section className="card" aria-label="配音">
@@ -136,6 +140,7 @@ function Speech({ state, projectId, model }: { state: AppState; projectId: strin
             </button>
           ))}
         </div>
+        {pitch ? <span className="meta">按“{character!.name}”的设定，配出来再调{pitch > 0 ? "高" : "低"} {Math.abs(pitch)} 个半音（本机用 ffmpeg）。</span> : null}
         {marks > 0 && model && (
           <span className="meta">
             {tags
@@ -153,7 +158,7 @@ function Speech({ state, projectId, model }: { state: AppState; projectId: strin
         {cast.length > 0 && (
           <label className="pill" style={{ alignSelf: "flex-start" }}>
             按角色选
-            <select value={cast.find((c) => c.voiceRef === chosen)?.id ?? ""} onChange={(e) => setVoice(cast.find((c) => c.id === e.target.value)?.voiceRef ?? "")}>
+            <select value={cast.find((c) => c.voiceRef === chosen)?.id ?? ""} onChange={(e) => (setVoice(cast.find((c) => c.id === e.target.value)?.voiceRef ?? ""), setWho(e.target.value))}>
               <option value="">不按角色</option>
               {cast.map((c) => (
                 <option key={c.id} value={c.id}>
@@ -196,14 +201,14 @@ function Speech({ state, projectId, model }: { state: AppState; projectId: strin
             "没有能用的配音模型"
           )}
         </span>
-        <button type="button" className="btn" disabled={!model || !chosen || action.busy} title="用这个音色念一句固定的话，听听是什么声音。会按字数正常计费。" onClick={() => void action.run(() => call("POST", "/api/generate/speech", { projectId, prompt: SAMPLE_LINE, voice: chosen, speed, instructions }))}>
+        <button type="button" className="btn" disabled={!model || !chosen || action.busy} title="用这个音色念一句固定的话，听听是什么声音。会按字数正常计费。" onClick={() => void action.run(() => call("POST", "/api/generate/speech", { projectId, prompt: SAMPLE_LINE, voice: chosen, speed, instructions, pitch }))}>
           试听这个音色
         </button>
         <button
           type="button"
           className="btn primary lg"
           disabled={!model || !text.trim() || !chosen || action.busy}
-          onClick={() => void action.run(() => call("POST", "/api/generate/speech", { projectId, prompt: text, voice: chosen, speed, instructions }))}
+          onClick={() => void action.run(() => call("POST", "/api/generate/speech", { projectId, prompt: text, voice: chosen, speed, instructions, pitch }))}
         >
           生成配音
         </button>

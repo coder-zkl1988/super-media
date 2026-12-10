@@ -1,13 +1,14 @@
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router";
-import { ASSET_KIND_LABEL, BUILTIN_PROMPTS, folderTree, inFolder, type Asset, type AssetKind } from "@super-media/core";
+import { ASSET_KIND_LABEL, BUILTIN_PROMPTS, assetUsage, folderTree, inFolder, type Asset, type AssetKind } from "@super-media/core";
 import { PromptLibrary } from "../prompts";
 import { call, useAction, useApp } from "../api";
-import { Empty, ErrorNote, Icon, Num, Switch } from "../ui";
+import { Empty, ErrorNote, Icon, Num, Seg, Switch } from "../ui";
 import { ImportImages } from "./Extend";
 
 const KINDS = Object.keys(ASSET_KIND_LABEL) as AssetKind[];
-type Filter = "all" | AssetKind | "trash" | "starred" | "library" | `folder:${string}`;
+type Filter = "all" | AssetKind | "trash" | "starred" | "library" | `folder:${string}` | `project:${string}`;
+const VIEW_KEY = "super-media.assets-view";
 
 export function Assets() {
   const { state, project } = useApp();
@@ -18,6 +19,23 @@ export function Assets() {
   const [picked, setPicked] = useState<string | null>(() => params.get("open"));
   const [creating, setCreating] = useState(false);
   const [importing, setImporting] = useState(() => params.get("import") === "1");
+  const [view, setViewState] = useState<"grid" | "list">(() => {
+    try {
+      return localStorage.getItem(VIEW_KEY) === "list" ? "list" : "grid";
+    } catch {
+      return "grid";
+    }
+  });
+  const setView = (v: "grid" | "list") => {
+    setViewState(v);
+    try {
+      localStorage.setItem(VIEW_KEY, v);
+    } catch {
+      // 记不住就只在这次打开期间记住。
+    }
+  };
+  const [batch, setBatch] = useState(false);
+  const [chosen, setChosen] = useState<string[]>([]);
   useEffect(() => {
     const open = params.get("open");
     if (open) {
@@ -28,14 +46,17 @@ export function Assets() {
   }, [params, setParams]);
   if (!state || !project) return <main className="lab" aria-busy="true" />;
 
-  const mine = state.assets.filter((a) => a.projectId === null || a.projectId === project.id);
+  // 左边点了某个项目：看那个项目自己的资产（只读的意思是：引用它们要先设成共用）。
+  const otherProject = filter.startsWith("project:") ? filter.slice(8) : null;
+  const mine = state.assets.filter((a) => (otherProject ? (otherProject === "shared" ? a.projectId === null : a.projectId === otherProject) : a.projectId === null || a.projectId === project.id));
   const live = mine.filter((a) => !a.deletedAt);
   const trash = mine.filter((a) => a.deletedAt);
   const q = query.trim().toLowerCase();
   const folders = [...new Set(live.flatMap((a) => a.folder ?? []))].sort((x, y) => x.localeCompare(y, "zh"));
   const tree = folderTree(folders);
   // 点一个文件夹：它和它下面的子文件夹里的都列出来。
-  const inFilter = (a: Asset) => filter === "all" || (filter === "starred" ? !!a.starred : filter.startsWith("folder:") ? inFolder(a, filter.slice(7)) : a.kind === filter);
+  const inFilter = (a: Asset) => filter === "all" || otherProject !== null || (filter === "starred" ? !!a.starred : filter.startsWith("folder:") ? inFolder(a, filter.slice(7)) : a.kind === filter);
+  const usage = (a: Asset) => assetUsage(a.id, state, a.projectId).length;
   const shown = (filter === "trash" ? trash : live.filter(inFilter)).filter(
     (a) => !q || `${a.name} ${a.description} ${a.tags.join(" ")} ${a.code}`.toLowerCase().includes(q),
   );
@@ -72,6 +93,21 @@ export function Assets() {
         </div>
         {folders.length === 0 && <span className="meta">还没有文件夹。点开一个资产，在详情里填“文件夹”就有了；用“/”分层，比如“角色/主角”。</span>}
         <div className="hr" />
+        <span className="meta">按项目看</span>
+        <div className="navlist">
+          <button type="button" aria-pressed={filter === "project:shared"} onClick={() => setFilter("project:shared")}>
+            所有项目共用 <Num>{state.assets.filter((x) => x.projectId === null && !x.deletedAt).length}</Num>
+          </button>
+          {state.projects
+            .filter((p) => !p.archived)
+            .map((p) => (
+              <button key={p.id} type="button" aria-pressed={filter === `project:${p.id}`} onClick={() => setFilter(`project:${p.id}`)}>
+                {p.name}
+                {p.id === project.id ? "（当前）" : ""} <Num>{state.assets.filter((x) => x.projectId === p.id && !x.deletedAt).length}</Num>
+              </button>
+            ))}
+        </div>
+        <div className="hr" />
         <div className="navlist">
           <button type="button" aria-pressed={filter === "trash"} onClick={() => setFilter("trash")}>
             回收站 <Num>{trash.length}</Num>
@@ -88,6 +124,19 @@ export function Assets() {
             搜资产
           </label>
           <input id="aq" className="input" style={{ flex: "1 1 240px", background: "#fff" }} placeholder="搜名字、设定、标签或编号" value={query} onChange={(e) => setQuery(e.target.value)} />
+          <Seg
+            label="怎么排"
+            value={view}
+            onChange={setView}
+            small
+            options={[
+              { value: "grid", label: "宫格" },
+              { value: "list", label: "列表" },
+            ]}
+          />
+          <button type="button" className={`btn${batch ? " primary" : ""}`} style={{ height: 38 }} aria-pressed={batch} onClick={() => (setBatch((v) => !v), setChosen([]))}>
+            批量操作
+          </button>
           <button type="button" className="btn" style={{ height: 38 }} aria-expanded={importing} onClick={() => setImporting((v) => !v)}>
             导入图片
           </button>
@@ -97,6 +146,12 @@ export function Assets() {
           </button>
         </div>
         {importing && <ImportImages onClose={() => setImporting(false)} />}
+        {otherProject && otherProject !== project.id && (
+          <div className="notice">
+            {otherProject === "shared" ? "这些是所有项目共用的资产，在哪个项目里都能引用。" : `这些是“${state.projects.find((p) => p.id === otherProject)?.name ?? "另一个项目"}”自己的资产。要在当前项目里用，先在详情里勾上“所有项目共用”。`}
+          </div>
+        )}
+        {batch && <BatchBar ids={chosen} all={shown.map((a) => a.id)} onPick={setChosen} inTrash={filter === "trash"} projectId={project.id} />}
         {creating && <Create projectId={project.id} onDone={() => setCreating(false)} />}
         {filter === "library" ? (
           <div className="card">
@@ -109,9 +164,32 @@ export function Assets() {
             </Empty>
           </div>
         ) : (
+          view === "list" ? (
+            <div className="asset-list" role="list">
+              {shown.map((a) => (
+                <div key={a.id} role="listitem" className={`asset-row${a === selected ? " on" : ""}`}>
+                  {batch && <input type="checkbox" aria-label={`选中 ${a.name}`} checked={chosen.includes(a.id)} onChange={(e) => setChosen(e.target.checked ? [...chosen, a.id] : chosen.filter((x) => x !== a.id))} />}
+                  <button type="button" className="asset-row-main" onClick={() => setPicked(a.id)}>
+                    {a.video ? <video src={a.video.url} muted preload="metadata" /> : a.images[0] ? <img src={a.images[0]} alt="" loading="lazy" /> : <span className="thumb-none" />}
+                    <span className="name">
+                      {a.starred ? "★ " : ""}
+                      {a.name}
+                    </span>
+                    <span className="tag">{ASSET_KIND_LABEL[a.kind]}</span>
+                    <span className="num meta">{a.code}</span>
+                    <span className="meta">{a.folder ?? ""}</span>
+                    <span className="meta">用在 {usage(a)} 个项目</span>
+                    <span className="meta">{a.rating ? `${a.rating} 星` : ""}</span>
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : (
           <div className="assets-grid">
             {shown.map((a) => (
-              <button key={a.id} type="button" className="asset" aria-pressed={a === selected} onClick={() => setPicked(a.id)}>
+              <div key={a.id} className="asset-cell">
+              {batch && <input type="checkbox" className="asset-check" aria-label={`选中 ${a.name}`} checked={chosen.includes(a.id)} onChange={(e) => setChosen(e.target.checked ? [...chosen, a.id] : chosen.filter((x) => x !== a.id))} />}
+              <button type="button" className="asset" aria-pressed={a === selected} onClick={() => (batch ? setChosen(chosen.includes(a.id) ? chosen.filter((x) => x !== a.id) : [...chosen, a.id]) : setPicked(a.id))}>
                 {a.video ? <video className="thumb" src={a.video.url} muted preload="metadata" /> : a.images[0] ? <img className="thumb" src={a.images[0]} alt="" loading="lazy" /> : <span className="thumb">只有文字设定</span>}
                 <span className="row between" style={{ gap: 6 }}>
                   <span className="name">
@@ -125,10 +203,13 @@ export function Assets() {
                   {a.projectId === null ? " · 所有项目共用" : ""}
                   {a.rating ? ` · ${a.rating} 星` : ""}
                   {a.folder ? ` · ${a.folder}` : ""}
+                  {` · 用在 ${usage(a)} 个项目`}
                 </span>
               </button>
+              </div>
             ))}
           </div>
+          )
         )}
       </div>
 
@@ -322,5 +403,49 @@ function Editor({ asset, projectId, folders }: { asset: Asset; projectId: string
       </div>
       <ErrorNote error={action.error} />
     </>
+  );
+}
+
+/** 批量操作：勾上的一起放进文件夹、加标签、收藏、设成共用、进回收站或恢复。 */
+function BatchBar({ ids, all, onPick, inTrash, projectId }: { ids: string[]; all: string[]; onPick: (ids: string[]) => void; inTrash: boolean; projectId: string }) {
+  const action = useAction();
+  const [folder, setFolder] = useState("");
+  const [tag, setTag] = useState("");
+  const send = (body: Record<string, unknown>) => action.run(async () => (await call("POST", "/api/assets/batch", { ids, projectId, ...body }), onPick([])));
+  return (
+    <div className="card batch-bar" role="region" aria-label="批量操作">
+      <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+        <span className="meta">勾了 {ids.length} 个</span>
+        <button type="button" className="btn quiet sm" onClick={() => onPick(ids.length === all.length ? [] : all)}>
+          {ids.length === all.length ? "全不选" : "全选"}
+        </button>
+        {inTrash ? (
+          <button type="button" className="btn sm" disabled={!ids.length || action.busy} onClick={() => void send({ deleted: false })}>
+            恢复
+          </button>
+        ) : (
+          <>
+            <input className="input sm" style={{ width: 140 }} aria-label="放进哪个文件夹" placeholder="文件夹，比如 角色/主角" value={folder} onChange={(e) => setFolder(e.target.value)} />
+            <button type="button" className="btn sm" disabled={!ids.length || action.busy} onClick={() => void send({ folder })}>
+              {folder.trim() ? "放进去" : "移出文件夹"}
+            </button>
+            <input className="input sm" style={{ width: 100 }} aria-label="加一个标签" placeholder="标签" value={tag} maxLength={20} onChange={(e) => setTag(e.target.value)} />
+            <button type="button" className="btn sm" disabled={!ids.length || !tag.trim() || action.busy} onClick={() => void send({ addTag: tag })}>
+              加标签
+            </button>
+            <button type="button" className="btn sm" disabled={!ids.length || action.busy} onClick={() => void send({ starred: true })}>
+              收藏
+            </button>
+            <button type="button" className="btn sm" disabled={!ids.length || action.busy} onClick={() => void send({ shared: true })}>
+              设成所有项目共用
+            </button>
+            <button type="button" className="btn quiet sm" disabled={!ids.length || action.busy} onClick={() => window.confirm(`把 ${ids.length} 个资产放进回收站？`) && void send({ deleted: true })}>
+              放进回收站
+            </button>
+          </>
+        )}
+      </div>
+      <ErrorNote error={action.error} />
+    </div>
   );
 }

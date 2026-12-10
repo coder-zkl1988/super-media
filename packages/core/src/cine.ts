@@ -122,6 +122,21 @@ export const SEPARATE_FILTERS = {
 /** 克隆前的降噪：去掉低频的嗡嗡声，压一下底噪，再把响度拉到一个常用的水平。 */
 export const DENOISE_FILTER = "highpass=f=80,afftdn=nf=-25,loudnorm=I=-18:TP=-1.5:LRA=11";
 
+/**
+ * 调音高不改快慢：先按升降的半音数改采样率（音高和快慢一起变），再用 atempo 把快慢拉回来。
+ * atempo 每一级只能在 0.5 到 2 之间，超出的拆成几级。
+ */
+export function pitchFilter(semitones: number, sampleRate: number): string {
+  const n = Math.max(-12, Math.min(12, Math.round(semitones)));
+  const ratio = 2 ** (n / 12);
+  let tempo = 1 / ratio;
+  const steps: string[] = [];
+  while (tempo < 0.5) (steps.push("atempo=0.5"), (tempo /= 0.5));
+  while (tempo > 2) (steps.push("atempo=2"), (tempo /= 2));
+  steps.push(`atempo=${tempo.toFixed(6)}`);
+  return [`asetrate=${Math.round(sampleRate * ratio)}`, `aresample=${sampleRate}`, ...steps].join(",");
+}
+
 // ---- 素材的许可 ----
 
 /** 从知识共享许可的网址读出它叫什么、要不要署名、能不能商用。认不出的照实说认不出。 */

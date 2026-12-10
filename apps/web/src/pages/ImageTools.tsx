@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { Link, useSearchParams } from "react-router";
-import { IMAGE_TOOLS, estimateCost, freeSpot, imageToolBlocked, parseRatio, selectModel, type ImageTool, type Task } from "@super-media/core";
+import { IMAGE_TOOLS, estimateCost, imageVersions, lightPhrase, freeSpot, imageToolBlocked, parseRatio, selectModel, type ImageTool, type Task } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState, type Uploaded } from "../api";
 import { ErrorNote, Money, Num, Seg } from "../ui";
 import { ResultCard } from "./QuickGenerate";
@@ -116,6 +116,7 @@ export function ImageTools() {
       </section>
 
       <aside className="card side-panel" aria-label="结果">
+        {src && <Versions src={src} state={state} onUse={setSrc} />}
         <h2>处理出来的</h2>
         {local.length === 0 && results.length === 0 && <p className="muted">结果会出现在这里。可以拿结果接着处理。</p>}
         {local.map((item) => (
@@ -177,6 +178,7 @@ function Workbench({ src, tool, state, projectId, canvasId, nodeId, editor, onLo
   const [preset, setPreset] = useState(tool.presets?.[0]?.id ?? "");
   const [strength, setStrength] = useState(70);
   const [tone, setTone] = useState<"warm" | "neutral" | "cool">("neutral");
+  const [light, setLight] = useState<{ x: number; y: number } | null>(null);
   const [count, setCount] = useState(1);
   const [brush, setBrush] = useState(48);
   const [painted, setPainted] = useState(false);
@@ -302,7 +304,7 @@ function Workbench({ src, tool, state, projectId, canvasId, nodeId, editor, onLo
         source = (await upload(await toBlob(out))).url;
       }
       const node = await target(tool.label);
-      await call("POST", "/api/image-tools", { tool: tool.id, source, mask: maskUrl, prompt, preset, strength: tool.id === "relight" ? strength : undefined, tone, count, projectId, canvasId: node ? canvasId : undefined, nodeId: node });
+      await call("POST", "/api/image-tools", { tool: tool.id, source, mask: maskUrl, prompt, preset, strength: tool.id === "relight" ? strength : undefined, tone, light: tool.id === "relight" && light ? light : undefined, count, projectId, canvasId: node ? canvasId : undefined, nodeId: node });
       if (tool.input === "mask") clearMask();
     });
 
@@ -424,6 +426,7 @@ function Workbench({ src, tool, state, projectId, canvasId, nodeId, editor, onLo
                 { value: "cool", label: "冷" },
               ]}
             />
+            <LightPad value={light} onChange={setLight} image={src} />
           </>
         )}
 
@@ -477,5 +480,103 @@ function Workbench({ src, tool, state, projectId, canvasId, nodeId, editor, onLo
         <ErrorNote error={action.error} />
       </div>
     </div>
+  );
+}
+
+/**
+ * 拖动光源：在缩小的图上放一个“太阳”，拖到哪光就从哪来。只是写进提示词的一句话（见 lightPhrase），
+ * 模型照不照着打要看模型。
+ */
+function LightPad({ value, onChange, image }: { value: { x: number; y: number } | null; onChange: (v: { x: number; y: number } | null) => void; image: string }) {
+  const pad = useRef<HTMLDivElement>(null);
+  const place = (clientX: number, clientY: number) => {
+    const box = pad.current!.getBoundingClientRect();
+    const x = Math.round(Math.max(-1, Math.min(1, ((clientX - box.left) / box.width) * 2 - 1)) * 100) / 100;
+    const y = Math.round(Math.max(-1, Math.min(1, ((clientY - box.top) / box.height) * 2 - 1)) * 100) / 100;
+    onChange({ x, y });
+  };
+  const start = (e: ReactPointerEvent) => {
+    place(e.clientX, e.clientY);
+    const move = (m: PointerEvent) => place(m.clientX, m.clientY);
+    const up = () => (window.removeEventListener("pointermove", move), window.removeEventListener("pointerup", up));
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
+  return (
+    <div className="stack" style={{ gap: 4 }}>
+      <span className="meta">拖动光源：在图上点或拖，光就从那边打过来</span>
+      <div
+        ref={pad}
+        className="light-pad"
+        style={{ backgroundImage: `url(${image})` }}
+        role="slider"
+        aria-label="光源位置"
+        aria-valuetext={value ? lightPhrase(value) : "没定，按预设"}
+        tabIndex={0}
+        onPointerDown={start}
+        onKeyDown={(e) => {
+          const step = 0.1;
+          const v = value ?? { x: 0, y: 0 };
+          const moves: Record<string, [number, number]> = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] };
+          const d = moves[e.key];
+          if (!d) return;
+          e.preventDefault();
+          onChange({ x: Math.max(-1, Math.min(1, Math.round((v.x + d[0]) * 10) / 10)), y: Math.max(-1, Math.min(1, Math.round((v.y + d[1]) * 10) / 10)) });
+        }}
+      >
+        {value && <span className="sun" style={{ left: `${((value.x + 1) / 2) * 100}%`, top: `${((value.y + 1) / 2) * 100}%` }} aria-hidden="true" />}
+      </div>
+      <span className="row between">
+        <span className="meta">{value ? `会写进去：${lightPhrase(value)}` : "没定，光的方向按上面选的预设"}</span>
+        {value && (
+          <button type="button" className="btn quiet sm" onClick={() => onChange(null)}>
+            不定
+          </button>
+        )}
+      </span>
+    </div>
+  );
+}
+
+/** 这张图改过的版本：从原图到现在，加上拿它改出来的。点一个换成它，“对比原图”左右拖着看。 */
+function Versions({ src, state, onUse }: { src: string; state: AppState; onUse: (url: string) => void }) {
+  const versions = imageVersions(state.tasks, src);
+  const [compare, setCompare] = useState(false);
+  const [split, setSplit] = useState(50);
+  const original = versions[0]!;
+  if (versions.length < 2) return null;
+  return (
+    <section className="stack" style={{ gap: 8 }} aria-label="这张图改过的版本">
+      <div className="row between">
+        <h2>这张图改过的版本</h2>
+        {original.url !== src && (
+          <button type="button" className={`btn sm${compare ? " primary" : ""}`} aria-pressed={compare} onClick={() => setCompare((v) => !v)}>
+            对比原图
+          </button>
+        )}
+      </div>
+      {compare && original.url !== src && (
+        <div className="stack" style={{ gap: 4 }}>
+          <div className="compare">
+            <img src={src} alt="现在的" />
+            <img src={original.url} alt="原图" style={{ clipPath: `inset(0 ${100 - split}% 0 0)` }} />
+            <span className="compare-line" style={{ left: `${split}%` }} aria-hidden="true" />
+          </div>
+          <label className="row" style={{ gap: 6 }}>
+            <span className="meta">原图</span>
+            <input type="range" min={0} max={100} value={split} onChange={(e) => setSplit(Number(e.target.value))} style={{ flex: 1 }} aria-label="对比的分界" />
+            <span className="meta">现在</span>
+          </label>
+        </div>
+      )}
+      <div className="version-list">
+        {versions.map((v) => (
+          <button key={v.url} type="button" className={v.current ? "on" : undefined} aria-pressed={v.current} onClick={() => onUse(v.url)}>
+            <img src={v.url} alt="" loading="lazy" />
+            <span className="meta">{v.current ? `${v.label} · 现在` : v.label}</span>
+          </button>
+        ))}
+      </div>
+    </section>
   );
 }

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { referenceHint } from "@super-media/core";
 import {
   CanvasError,
   applyOps,
@@ -251,7 +252,9 @@ export class CanvasManager {
       // 指定的模型不会改图时让程序另挑一个会的，而不是直接失败。
       const chosen = this.store.data.models.find((m) => m.id === base.modelId);
       const modelId = chosen?.modes.includes("image-edit") ? chosen.id : "auto";
-      const task = this.tasks.createImage({ ...base, modelId, rewrite: false, edit: { tool: "reference", source: reference.url! } }, where);
+      // 参考强度只能写成一句话（接口没有这个参数），节点设了才加。
+      const hint = referenceHint(node.strength);
+      const task = this.tasks.createImage({ ...base, prompt: hint ? `${base.prompt}\n\n${hint}` : base.prompt, modelId, rewrite: false, edit: { tool: "reference", source: reference.url! } }, where);
       if (images.length > 1) this.note(task, `上游连了 ${images.length} 张图，只用了“${reference.node.title}”这一张当参考`);
       return task;
     }

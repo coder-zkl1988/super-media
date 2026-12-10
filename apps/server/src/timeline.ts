@@ -8,6 +8,7 @@ import {
   DEFAULT_BRAND,
   DENOISE_FILTER,
   SEPARATE_FILTERS,
+  pitchFilter,
   TimelineError,
   applyTimelineOps,
   emptyTimeline,
@@ -651,6 +652,21 @@ export class TimelineManager {
       if (!existsSync(target) || statSync(target).size < 100) throw new RequestError("ffmpeg 没能分出来。");
     }
     return { vocals: `/media/${out.vocals}`, backing: `/media/${out.backing}`, seconds: info.seconds };
+  }
+
+  /** 调音高：升降几个半音、快慢不变，原地换掉文件。成了返回 true。 */
+  async shiftPitch(file: string, semitones: number): Promise<boolean> {
+    if (!this.ffmpeg.available) return false;
+    const info = await this.ffprobe(file);
+    if (!info?.hasAudio) return false;
+    const temp = join(this.store.mediaDir, `pitch-${randomUUID()}.wav`);
+    // 采样率按 44100 算：配音模型出来的多是 24000、44100 或 48000，先重采样到 44100 再变调。
+    await this.run(["-hide_banner", "-loglevel", "error", "-y", "-i", file, "-af", `aresample=44100,${pitchFilter(semitones, 44100)}`, temp]);
+    if (!existsSync(temp) || statSync(temp).size < 100) return false;
+    // 原文件可能是 mp3：按原来的扩展名再写一遍，格式和文件名都不变。
+    await this.run(["-hide_banner", "-loglevel", "error", "-y", "-i", temp, file]);
+    rmSync(temp, { force: true });
+    return existsSync(file) && statSync(file).size > 100;
   }
 
   /** 降噪（克隆声音前用）：做法见 core 的 DENOISE_FILTER。存成一个新的 WAV，原文件不动。 */

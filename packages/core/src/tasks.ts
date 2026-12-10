@@ -30,7 +30,7 @@ export interface ImageRequest {
   /** 视频任务的参数。prompt 是画面里发生什么，count 是候选数。 */
   video?: VideoSpec;
   /** 配音任务的参数。prompt 是要念的稿子。 */
-  speech?: { voice: string; speed: number; instructions?: string };
+  speech?: { voice: string; speed: number; instructions?: string; pitch?: number };
   /** 音乐或音效任务的参数。prompt 是描述。 */
   music?: { seconds: number; kind: "music" | "sfx"; lyrics?: string };
   /** 克隆声音：用哪段录音。 */
@@ -69,6 +69,8 @@ export interface ImageEdit {
   source: string;
   /** 涂抹区域（透明的地方是要改的），/media/ 下的地址。 */
   mask?: string;
+  /** 跟着一起发的别的图（比如复刻妆造时的那张照片），/media/ 下的地址。 */
+  extra?: string[];
 }
 
 export interface TaskOutput {

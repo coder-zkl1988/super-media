@@ -4,7 +4,7 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "
 import { basename, extname, join, resolve } from "node:path";
 import { BUNDLE_LIMIT, exportProject, importProject } from "./bundle";
 import { readJson } from "./web";
-import { CAMERA_EFFECTS, mergeAssetFields, mergeDirection, musicBriefMessages, readDirection, readLyrics, readMusicBrief } from "@super-media/core";
+import { CAMERA_EFFECTS, CHARACTER_VIEWS, COPY_LOOK_PROMPT, readParts, type CharacterViewId, mergeAssetFields, mergeDirection, musicBriefMessages, readDirection, readLyrics, readMusicBrief } from "@super-media/core";
 import {
   MODES_BY_CATEGORY,
   PROJECT_STATUS,
@@ -105,6 +105,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
   const director = new DirectorManager(store, tasks, story, timelines, () => skills, options.allowLocalPages === true);
   const references = new ReferenceManager(store, tasks, timelines, director, () => skills);
   const stock = new StockManager(store, tasks, timelines, options.stock);
+  tasks.pitchShift = (file, semitones) => timelines.shiftPitch(file, semitones);
   const handoff = new HandoffManager(store, tasks, timelines);
   const storage = new StorageManager(store, tasks);
   const mcp = new McpServer(store, tasks, timelines, canvases, chats);
@@ -320,6 +321,12 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     ...((looks) => (looks ? { looks } : {}))(readLooks(input.looks, store.data.assets)),
   });
   const where = (input: Record<string, unknown>) => ({ projectId: text(input.projectId) || undefined });
+  /** 音高：−12 到 12 个半音的整数，0 或不给就是不调。 */
+  function readPitch(value: unknown): { pitch?: number } {
+    if (value === undefined || value === null || value === 0 || value === "") return {};
+    if (typeof value === "number" && Number.isInteger(value) && value >= -12 && value <= 12) return { pitch: value };
+    throw new RequestError("音高要是 −12 到 12 之间的整数（半音）。");
+  }
   /** 随机种子：给了整数就用它；"random" 是这次明确要随机（不跟随项目）；不给就跟随项目。 */
   function readSeed(value: unknown): { seed?: number | null } {
     if (value === undefined || value === null || value === "" || value === "project") return {};
@@ -430,7 +437,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     // 音色可以是模型自带的名字，也可以是一个音色资产（克隆出来的）。
     const voiceAsset = store.data.assets.find((a) => a.id === input.voice && a.kind === "voice" && a.voice && !a.deletedAt);
     return tasks.createSpeech(
-      { ...common(input), modelId: voiceAsset?.voice!.modelId ?? (text(input.modelId) || "auto"), speech: { voice: voiceAsset?.voice!.voiceId ?? text(input.voice), speed: num(input.speed, 1), instructions: text(input.instructions) || undefined } },
+      { ...common(input), modelId: voiceAsset?.voice!.modelId ?? (text(input.modelId) || "auto"), speech: { voice: voiceAsset?.voice!.voiceId ?? text(input.voice), speed: num(input.speed, 1), instructions: text(input.instructions) || undefined, ...readPitch(input.pitch) } },
       where(input),
     );
   });
@@ -915,6 +922,35 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     if (typeof input.folder === "string") a.folder = folder;
     if (typeof input.starred === "boolean") a.starred = input.starred || undefined;
     if (input.traits !== undefined) a.traits = readTraits(input.traits);
+    if (input.parts !== undefined) {
+      if (a.kind !== "character") throw new RequestError("只有角色能分项写设定。");
+      const parts = read(() => readParts(input.parts, a.parts));
+      if (parts) a.parts = parts;
+      else delete a.parts;
+    }
+    if (input.voicePitch !== undefined) {
+      const pitch = readPitch(input.voicePitch).pitch;
+      if (pitch) a.voicePitch = pitch;
+      else delete a.voicePitch;
+    }
+    // 视角：设一张（本机已有的图）或者清掉。
+    const view = input.view === undefined ? null : asObject(input.view);
+    if (view) {
+      if (a.kind !== "character") throw new RequestError("只有角色有视角。");
+      const id = text(view.id) as CharacterViewId;
+      if (!CHARACTER_VIEWS.some((v) => v.id === id)) throw new RequestError("没有这个视角。");
+      const image = text(view.image);
+      if (image && !readImageInfo(readFileSync(tasks.mediaFile(image)))) throw new RequestError("视角要是一张图。");
+      const views = { ...a.views };
+      if (image) views[id] = `/media/${basename(tasks.mediaFile(image))}`;
+      else delete views[id];
+      a.views = Object.keys(views).length ? views : undefined;
+      if (a.viewTasks?.[id]) {
+        const rest = { ...a.viewTasks };
+        delete rest[id];
+        a.viewTasks = Object.keys(rest).length ? rest : undefined;
+      }
+    }
     // 造型：加一套（名字加一张已经在本机的图），改一套的名字和说明，或者删一套。
     const look = input.look === undefined ? null : asObject(input.look);
     if (look) {
@@ -937,6 +973,51 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     if (input.deleted === false) delete a.deletedAt;
     saved();
     return a;
+  });
+  /** 批量操作：几个资产一起放进文件夹、加标签、收藏、进回收站或恢复。有一个找不到就都不改。 */
+  on("POST", "/api/assets/batch", ({ body }) => {
+    const input = asObject(body);
+    const ids = Array.isArray(input.ids) ? [...new Set(input.ids.filter((id): id is string => typeof id === "string"))] : [];
+    if (!ids.length) throw new RequestError("先勾上要改的资产。");
+    if (ids.length > 500) throw new RequestError("一次最多改 500 个。");
+    const picked = ids.map(asset);
+    const folder = typeof input.folder === "string" ? read(() => readFolder(input.folder as string)) : undefined;
+    const tag = typeof input.addTag === "string" ? input.addTag.trim().slice(0, 20) : "";
+    for (const a of picked) {
+      if (typeof input.folder === "string") a.folder = folder;
+      if (tag && !a.tags.includes(tag)) a.tags = [...a.tags, tag].slice(0, 12);
+      if (typeof input.starred === "boolean") a.starred = input.starred || undefined;
+      if (input.deleted === true) a.deletedAt ??= new Date().toISOString();
+      if (input.deleted === false) delete a.deletedAt;
+      if (typeof input.shared === "boolean") a.projectId = input.shared ? null : (a.projectId ?? project(text(input.projectId)).id);
+    }
+    saved();
+    return { changed: picked.length };
+  });
+  /** 重新出角色的某一个视角：从主图用“多角度”重出。出好了不自动换，等用户挑。 */
+  on("POST", "/api/assets/:id/views/:view", ({ params, body }) => {
+    const a = asset(params.id!);
+    if (a.kind !== "character") throw new RequestError("只有角色有视角。");
+    const view = CHARACTER_VIEWS.find((v) => v.id === params.view);
+    if (!view) throw new RequestError("没有这个视角。");
+    const main = a.images[0];
+    if (!main) throw new RequestError("先有一张主图，才能按它出别的视角。");
+    const task = imageToolTask({ tool: "angle", preset: view.angle, source: main, prompt: [view.extra, a.description.trim()].filter(Boolean).join(" "), count: 2, projectId: text(asObject(body).projectId) || a.projectId || undefined });
+    a.viewTasks = { ...a.viewTasks, [view.id]: task.id };
+    saved();
+    return task;
+  });
+  /** 照一张照片复刻妆造：主图和照片一起发给能改图的模型，衣服、发型、妆容照照片的，脸照主图的。出好了可以存成一套造型。 */
+  on("POST", "/api/assets/:id/copy-look", ({ params, body }) => {
+    const a = asset(params.id!);
+    if (a.kind !== "character") throw new RequestError("只有角色能复刻妆造。");
+    const main = a.images[0];
+    if (!main) throw new RequestError("先有一张主图。");
+    const photo = text(asObject(body).photo);
+    if (!photo || !readImageInfo(readFileSync(tasks.mediaFile(photo)))) throw new RequestError("要一张照片。");
+    if (!store.data.models.some((m) => m.category === "image" && m.enabled && m.modes.includes("image-edit"))) throw new RequestError("复刻妆造要一个能改图的模型（图片模型勾上“图片编辑”），它得能一次收两张图。");
+    const info = readImageInfo(readFileSync(tasks.mediaFile(main)))!;
+    return tasks.createImage({ prompt: COPY_LOOK_PROMPT, ratio: `${info.width}:${info.height}`, count: 2, modelId: "auto", rewrite: false, edit: { tool: "copy-look", source: main, extra: [`/media/${basename(tasks.mediaFile(photo))}`] } }, { projectId: text(asObject(body).projectId) || a.projectId || undefined });
   });
   /**
    * 合并两个资产（同一类的）：留下 keep，drop 的图、标签、造型并进来，用到 drop 的地方都改成 keep
@@ -988,7 +1069,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     const selected = Array.isArray(input.selected) ? input.selected.filter((id): id is string => typeof id === "string").slice(0, 50) : [];
     const refs = asObject(input.refs ?? {});
     const ids = (value: unknown) => (Array.isArray(value) ? value.filter((id): id is string => typeof id === "string").slice(0, 6) : []);
-    return chats.send(params.id!, text(input.text), selected, { first: text(refs.first) || undefined, last: text(refs.last) || undefined, assetIds: ids(refs.assetIds) });
+    return chats.send(params.id!, text(input.text), selected, { first: text(refs.first) || undefined, last: text(refs.last) || undefined, assetIds: ids(refs.assetIds) }, text(input.nodeId) || undefined);
   });
   on("POST", "/api/chats/:id/proposals/:item", ({ params, body }) => chats.decide(params.id!, params.item!, asObject(body).accept === true));
 
@@ -1199,6 +1280,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
         preset: text(input.preset),
         strength: typeof input.strength === "number" ? input.strength : undefined,
         tone: input.tone === "warm" || input.tone === "cool" ? input.tone : "neutral",
+        light: typeof asObject(input.light).x === "number" && typeof asObject(input.light).y === "number" ? { x: asObject(input.light).x as number, y: asObject(input.light).y as number } : undefined,
       });
     } catch (error) {
       throw new RequestError((error as Error).message);
@@ -1218,6 +1300,12 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
   on("POST", "/api/tasks/:id/approve", ({ params }) => tasks.approve(params.id!));
   on("POST", "/api/tasks/:id/cancel", ({ params }) => tasks.cancel(params.id!));
   on("POST", "/api/tasks/:id/retry", ({ params }) => tasks.retry(params.id!));
+  /** 照这个任务原样再做一次（画布的历史里“重试”用）。原来在画布节点上的，新任务也回到那个节点。 */
+  on("POST", "/api/tasks/:id/again", ({ params }) => {
+    const task = tasks.tasks.find((t) => t.id === params.id);
+    if (!task) throw new RequestError("找不到这个任务。");
+    return tasks.again(task.kind, structuredClone(task.request), { projectId: task.projectId, canvasId: task.canvasId, nodeId: task.canvasId && store.data.canvases.find((c) => c.id === task.canvasId)?.nodes.some((n) => n.id === task.nodeId) ? task.nodeId : undefined });
+  });
 
   // 让用户能看到“大模型现在知道什么”：把系统提示原样给出来。
   on("GET", "/api/context", () => ({ system: assembleSystemPrompt({ models: store.data.models, skills }) }));

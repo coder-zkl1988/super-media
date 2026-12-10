@@ -647,14 +647,15 @@ export class StoryManager {
    * 一句台词该用谁的声音：开头写了“名字：”、名字是这份剧本里认出来并采用了的角色、那个角色绑了音色，就用它的。
    * 音色资产带着自己的配音模型；模型自带的音色名字交给自动挑的配音模型。认不出来返回 null。
    */
-  voiceFor(script: Script, line: string): { name: string; words: string; voice: string; modelId: string } | null {
+  voiceFor(script: Script, line: string): { name: string; words: string; voice: string; modelId: string; pitch?: number } | null {
     const cast = script.objects.filter((o) => o.kind === "character" && o.assetId);
     const said = speakerOf(line, cast.map((o) => o.name));
     if (!said) return null;
     const asset = this.store.data.assets.find((a) => a.id === cast.find((o) => o.name === said.name)!.assetId && !a.deletedAt);
     if (!asset?.voiceRef) return null;
     const voiceAsset = this.store.data.assets.find((a) => a.id === asset.voiceRef && a.voice && !a.deletedAt);
-    return voiceAsset ? { ...said, voice: voiceAsset.voice!.voiceId, modelId: voiceAsset.voice!.modelId } : { ...said, voice: asset.voiceRef, modelId: "auto" };
+    const pitch = asset.voicePitch ? { pitch: asset.voicePitch } : {};
+    return voiceAsset ? { ...said, voice: voiceAsset.voice!.voiceId, modelId: voiceAsset.voice!.modelId, ...pitch } : { ...said, voice: asset.voiceRef, modelId: "auto", ...pitch };
   }
 
   /**
@@ -681,7 +682,7 @@ export class StoryManager {
       }
       try {
         const use = who ?? base!;
-        const task = this.tasks.createSpeech({ prompt: words, ratio: "1:1", count: 1, modelId: use.modelId, rewrite: false, speech: { voice: use.voice, speed: 1 } }, { projectId: script.projectId });
+        const task = this.tasks.createSpeech({ prompt: words, ratio: "1:1", count: 1, modelId: use.modelId, rewrite: false, speech: { voice: use.voice, speed: 1, ...(who?.pitch ? { pitch: who.pitch } : {}) } }, { projectId: script.projectId });
         shot.lineTaskId = task.id;
         started += 1;
       } catch (error) {

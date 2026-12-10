@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import {
   CATEGORY_LABEL,
@@ -91,6 +91,9 @@ export class TaskManager extends EventEmitter {
     store.save();
     queueMicrotask(() => this.pump());
   }
+
+  /** 调音高（升降几个半音，原地改文件）。有 ffmpeg 时由程序接上；没有就是 undefined。 */
+  pitchShift?: (file: string, semitones: number) => Promise<boolean>;
 
   get tasks(): Task[] {
     return this.store.data.tasks;
@@ -477,7 +480,8 @@ export class TaskManager extends EventEmitter {
       images = [{ bytes: result.bytes }];
     } else if (edit) {
       const source = this.mediaFile(edit.source);
-      images = await editImages(endpoint, { model: model.name, prompt, count, size, image: readFileSync(source), imageType: typeOf(source), mask: edit.mask ? readFileSync(this.mediaFile(edit.mask)) : undefined }, signal);
+      const extra = (edit.extra ?? []).map((url) => this.mediaFile(url));
+      images = await editImages(endpoint, { model: model.name, prompt, count, size, image: readFileSync(source), imageType: typeOf(source), mask: edit.mask ? readFileSync(this.mediaFile(edit.mask)) : undefined, more: extra.length ? extra.map((f) => ({ bytes: readFileSync(f), type: typeOf(f) })) : undefined }, signal);
     } else {
       // 引用的资产有图时，把图真的发给模型当参考。这需要模型能改图；不能的话只附文字设定，并如实说明。
       const refs = this.assetImages(task, model.limits.maxReferenceImages ?? 4);
@@ -614,6 +618,17 @@ export class TaskManager extends EventEmitter {
       writeFileSync(join(this.store.mediaDir, file), bytes);
       return { kind: want, url: `/media/${file}`, width: null, height: null, bytes: bytes.length, seconds: info?.seconds ?? undefined, issues };
     });
+    // 角色绑的音色要调音高的：配出来以后在本机用 ffmpeg 调（模型的接口里没有通用的音高参数）。
+    const pitch = task.kind === "speech" ? request.speech?.pitch : undefined;
+    if (pitch) {
+      task.step = "正在调音高";
+      this.changed();
+      for (const output of task.outputs) {
+        const done = this.pitchShift ? await this.pitchShift(this.mediaFile(output.url), pitch) : false;
+        if (done) output.bytes = statSync(this.mediaFile(output.url)).size;
+        else this.note(task, `要调 ${pitch > 0 ? "+" : ""}${pitch} 个半音，但没调成（没有 ffmpeg，或者 ffmpeg 出错了），用的是原来的声音`);
+      }
+    }
     // 视频按实际拿到的秒数算，读不出时长就按要的秒数算。
     if (task.kind === "video") return task.outputs.reduce((sum, o) => sum + (o.seconds ?? units), 0);
     return units;
