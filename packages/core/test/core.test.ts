@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  VIDEO_TOOLS,
+  videoTool,
+  videoToolBlocked,
+  videoToolPrompt,
   DEFAULT_SETTINGS,
   assembleSystemPrompt,
   buildRewriteMessages,
@@ -190,4 +194,17 @@ test("对话说明：放手程度和能不能看图都写进去", async () => {
   const { chatTaskText } = await import("../src/index");
   assert.match(chatTaskText("雪山之约", "ask", false), /项目「雪山之约」[\s\S]*每步都问[\s\S]*你不能看图/);
   assert.match(chatTaskText("x", "free", true), /尽量自己推进[\s\S]*你能看图/);
+});
+
+test("视频工具：每个都有说明和要的东西；缺模型时说清楚怎么接；该带的话都带上", () => {
+  assert.deepEqual(VIDEO_TOOLS.map((t) => t.id), ["upgrade", "reshoot", "extend", "restyle", "desub", "erase", "matte", "motion"]);
+  const model = (modes: string[]) => ({ id: "m", category: "video", enabled: true, modes }) as unknown as ModelRecord;
+  const reshoot = videoTool("reshoot")!;
+  assert.match(videoToolBlocked(reshoot, [model(["text-to-video"])])!, /没有通用的接口格式.*勾上“改已有的视频”.*\{video\}/);
+  assert.equal(videoToolBlocked(reshoot, [model(["video-edit"])]), null);
+  assert.match(videoToolBlocked(videoTool("motion")!, [model(["video-edit"])])!, /动作迁移/);
+  assert.throws(() => videoToolPrompt(reshoot, {}), /需要写一句话/);
+  assert.match(videoToolPrompt(reshoot, { prompt: "让他回头更慢", range: { from: 2, to: 4.5 } }), /让他回头更慢.*from 2s to 4\.5s; keep everything before and after/);
+  assert.match(videoToolPrompt(videoTool("desub")!, {}), /Remove the burned-in subtitles/);
+  assert.match(videoToolPrompt(videoTool("extend")!, { prompt: "镜头慢慢拉远" }), /Continue this video from its last frame.* 镜头慢慢拉远$/);
 });

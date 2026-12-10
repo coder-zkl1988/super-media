@@ -40,6 +40,11 @@ export interface JobInput {
   images: JobImage[];
   /** 参考音频（口型、克隆声音）。 */
   audio?: MediaData;
+  /** 改已有的视频时，那段视频。 */
+  video?: MediaData;
+  /** 用的是哪个视频工具，只动第几秒到第几秒。 */
+  tool?: string;
+  range?: { from: number; to: number };
   seconds?: number;
   ratio?: string;
   resolution?: string;
@@ -103,6 +108,7 @@ const videos: Protocol = {
   note: "POST /videos，查询 /videos/{id}，下载 /videos/{id}/content。很多中转服务用这个格式。只支持文生和一张首帧。",
   modes: ["text-to-video", "first-frame"],
   create(input) {
+    if (input.video) unsupported(this.label, "改已有的视频");
     if (last(input) || refs(input).length || input.audio) unsupported(this.label, "尾帧、多张参考图或参考音频");
     const form: FormPart[] = [
       { name: "model", value: input.model },
@@ -144,6 +150,7 @@ const ark: Protocol = {
   note: "POST /contents/generations/tasks。豆包 Seedance 用这个，接口地址填到 /api/v3。支持首帧、首尾帧、多张参考图。",
   modes: ["text-to-video", "first-frame", "first-last-frame", "subject-reference"],
   create(input) {
+    if (input.video) unsupported(this.label, "改已有的视频");
     const reference = refs(input).length > 0;
     if (reference && (first(input) || last(input))) unsupported(this.label, "同时给首尾帧和参考图");
     const content: unknown[] = [{ type: "text", text: input.prompt }];
@@ -187,6 +194,7 @@ const kling: Protocol = {
   note: "POST /text2video 或 /image2video。接口地址填到 /v1/videos，密钥填签好的 JWT。支持首帧、首尾帧。",
   modes: ["text-to-video", "first-frame", "first-last-frame"],
   create(input) {
+    if (input.video) unsupported(this.label, "改已有的视频");
     if (refs(input).length || input.audio) unsupported(this.label, "多张参考图或参考音频");
     const head = first(input);
     const tail = last(input);
@@ -348,6 +356,11 @@ const custom: Protocol = {
       last_image: last(input) ? dataUrl(last(input)!.data) : undefined,
       images,
       audio: input.audio ? dataUrl(input.audio) : undefined,
+      video: input.video ? dataUrl(input.video) : undefined,
+      video_base64: input.video?.base64,
+      tool: input.tool,
+      from: input.range?.from,
+      to: input.range?.to,
     };
     return { method: c.create.method ?? "POST", path: String(fill(c.create.path, vars)), headers: c.create.headers, json: c.create.method === "GET" ? undefined : fill(c.create.body ?? {}, vars), binary: c.resultType === "file" && !c.jobId };
   },

@@ -21,6 +21,9 @@ import {
   sizeForRatio,
   spentInMonth,
   videoMode,
+  videoTool,
+  videoToolBlocked,
+  videoToolPrompt,
   withCamera,
   type Category,
   type ImageRequest,
@@ -112,6 +115,7 @@ export class TaskManager extends EventEmitter {
 
   createVideo(input: ImageRequest, options: TaskOptions = {}): Task {
     const spec = input.video;
+    if (spec?.tool) return this.createVideoEdit(input, options);
     const mode = spec && videoMode(spec.mode);
     if (!spec || !mode) throw new RequestError("没有选生成方式。");
     const prompt = input.prompt.trim();
@@ -128,6 +132,33 @@ export class TaskManager extends EventEmitter {
     const model = this.model(decision.modelId)!;
     if (model.limits.maxSeconds && spec.seconds > model.limits.maxSeconds) throw new RequestError(`${model.name} 一段最长 ${model.limits.maxSeconds} 秒。`);
     return this.enqueue("video", { ...input, prompt }, decision, spec.seconds * input.count, options);
+  }
+
+  /** 改已有的视频。发给模型的那句话在这里就定好（不再让对话模型改写），用户写的原话留在 said 里。 */
+  private createVideoEdit(input: ImageRequest, options: TaskOptions): Task {
+    const spec = input.video!;
+    const tool = videoTool(spec.tool) ?? (() => { throw new RequestError("没有这个视频工具。"); })();
+    if (!spec.source) throw new RequestError(`“${tool.label}”要先选一段视频。`);
+    this.mediaFile(spec.source);
+    if (tool.required.includes("image") && !spec.first) throw new RequestError(`“${tool.label}”还需要一张图。`);
+    if (spec.first) this.mediaFile(spec.first);
+    this.checkCount(input.count, 4, "个候选");
+    let range = spec.range;
+    if (range) {
+      if (!tool.inputs.includes("range")) range = undefined;
+      else if (!Number.isFinite(range.from) || !Number.isFinite(range.to) || range.from < 0 || range.to - range.from < 0.2) throw new RequestError("要改的那一段，结束要比开始晚至少 0.2 秒。");
+    }
+    let prompt: string;
+    try {
+      prompt = videoToolPrompt(tool, { prompt: spec.said ?? input.prompt, range });
+    } catch (error) {
+      throw new RequestError((error as Error).message);
+    }
+    if (!Number.isFinite(spec.seconds) || spec.seconds < 1 || spec.seconds > 120) throw new RequestError("时长写 1 到 120 秒。");
+    const blocked = videoToolBlocked(tool, this.store.data.models);
+    if (blocked) throw new RequestError(blocked);
+    const decision = this.decide(input.modelId, "video", tool.needs);
+    return this.enqueue("video", { ...input, prompt, rewrite: false, video: { ...spec, range, said: spec.said ?? input.prompt.trim() } }, decision, spec.seconds * input.count, options);
   }
 
   createSpeech(input: ImageRequest, options: TaskOptions = {}): Task {
@@ -459,7 +490,8 @@ export class TaskManager extends EventEmitter {
       // 续跑时不再改写，提示词用上次的。
       const prompt = task.finalPrompt ?? withCamera(await this.prompt(task, model, signal), spec.camera);
       task.finalPrompt = prompt;
-      Object.assign(input, { prompt, images, seconds: spec.seconds, resolution: spec.resolution, withAudio: spec.withAudio, mode: videoMode(spec.mode)!.needs, audio: spec.audio ? this.media(spec.audio) : undefined });
+      const tool = videoTool(spec.tool);
+      Object.assign(input, { prompt, images, seconds: spec.seconds, resolution: spec.resolution, withAudio: spec.withAudio, mode: tool ? tool.needs : videoMode(spec.mode)!.needs, audio: spec.audio ? this.media(spec.audio) : undefined, ...(tool && spec.source ? { video: this.media(spec.source), tool: tool.id, range: spec.range } : {}) });
       want = "video";
       units = spec.seconds;
     } else if (task.kind === "speech") {

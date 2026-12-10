@@ -44,6 +44,12 @@ export interface VideoSpec {
   references?: string[];
   /** 口型用的音频。 */
   audio?: string;
+  /** 改已有的视频：用哪个工具、改哪段视频、只动哪一段。有 tool 时 mode 不起作用。 */
+  tool?: string;
+  source?: string;
+  range?: { from: number; to: number };
+  /** 用户自己写的那句话。任务的提示词是程序拼好的完整指令，重新生成时要从这句原话重新拼。 */
+  said?: string;
 }
 
 export interface ImageEdit {

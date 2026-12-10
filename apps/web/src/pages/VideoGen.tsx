@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Link } from "react-router";
-import { CAMERA_MOVES, VIDEO_MODES, estimateCost, gate, selectModel, videoModeBlocked, type VideoModeId } from "@super-media/core";
-import { call, useAction, useApp, type Uploaded } from "../api";
+import { CAMERA_MOVES, VIDEO_MODES, VIDEO_TOOLS, estimateCost, gate, selectModel, videoModeBlocked, videoToolBlocked, type Project, type VideoModeId } from "@super-media/core";
+import { call, upload, useAction, useApp, type AppState, type Uploaded } from "../api";
 import { AudioSlot, ImageList, ImageSlot } from "../pickers";
 import { ErrorNote, Money, Num, Seg, Switch } from "../ui";
 import { ResultCard } from "./QuickGenerate";
@@ -107,7 +107,6 @@ export function VideoGen() {
               </Link>
             </div>
           )}
-          <p className="meta">改已有的视频（片段重拍、续写、去字幕、抠像、变速等）要先有时间线和 ffmpeg，放在第 6、7 阶段。</p>
         </section>
 
         <section className="card" aria-label="这一段的内容">
@@ -217,6 +216,8 @@ export function VideoGen() {
           <p className="meta">带同步声音、清晰度这些选项不是每个模型都认，模型不认时会被忽略或者报错，报错的原文会原样给你看。</p>
           <ErrorNote error={action.error} />
         </section>
+
+        <VideoEdit state={state} project={project} />
       </div>
 
       <aside className="col side" style={{ flex: "1 1 340px" }}>
@@ -232,5 +233,176 @@ export function VideoGen() {
         ))}
       </aside>
     </main>
+  );
+}
+
+/** 改已有的视频：选一段视频，选一个工具，交给支持它的模型。 */
+function VideoEdit({ state, project }: { state: AppState; project: Project }) {
+  const [toolId, setToolId] = useState("upgrade");
+  const [source, setSource] = useState<{ url: string; seconds: number }>();
+  const [prompt, setPrompt] = useState("");
+  const [image, setImage] = useState<string>();
+  const [ranged, setRanged] = useState(false);
+  const [from, setFrom] = useState(0);
+  const [to, setTo] = useState(2);
+  const [modelId, setModelId] = useState("auto");
+  const picker = useRef<HTMLInputElement>(null);
+  const action = useAction();
+  const uploading = useAction();
+
+  const tool = VIDEO_TOOLS.find((t) => t.id === toolId)!;
+  const blocked = videoToolBlocked(tool, state.models);
+  const capable = state.models.filter((m) => m.category === "video" && m.enabled && m.modes.includes(tool.needs));
+  const model = modelId === "auto" ? selectModel(state.models, { category: "video", mode: tool.needs, preference: state.settings.preference.video }).chosen?.model : capable.find((m) => m.id === modelId);
+  // 这个项目里生成过的视频，选定的那个候选排前面。
+  const made = state.tasks
+    .filter((t) => t.kind === "video" && t.projectId === project.id && t.status === "succeeded")
+    .flatMap((t) => {
+      const out = t.outputs[(t.pick ?? 1) - 1] ?? t.outputs[0];
+      return out ? [{ url: out.url, seconds: out.seconds ?? t.request.video?.seconds ?? 5, label: (t.request.video?.said ?? t.request.prompt).slice(0, 24) }] : [];
+    })
+    .slice(0, 12);
+  const seconds = Math.max(1, Math.round(source?.seconds ?? 5));
+  const estimate = model ? estimateCost(model, seconds) : null;
+  const missing = !source ? "先选一段视频。" : tool.required.includes("prompt") && !prompt.trim() ? "这个工具要写一句话。" : tool.required.includes("image") && !image ? "这个工具还要一张图。" : ranged && to - from < 0.2 ? "结束要比开始晚至少 0.2 秒。" : null;
+
+  const submit = () =>
+    action.run(() =>
+      call("POST", "/api/generate/video", {
+        projectId: project.id,
+        tool: tool.id,
+        source: source!.url,
+        prompt,
+        first: tool.inputs.includes("image") ? image : undefined,
+        range: ranged && tool.inputs.includes("range") ? { from, to } : undefined,
+        seconds,
+        mode: "text",
+        modelId,
+      }),
+    );
+
+  return (
+    <section className="card" aria-label="改已有的视频">
+      <div className="card-head">
+        <h2>改已有的视频</h2>
+        <span className="meta">给一段视频，让模型在它的基础上做</span>
+      </div>
+      <div className="notice warn">
+        这一组各家模型的接口都不一样，没有通用格式，内置的几种视频协议都做不了。要用哪个，得先在<Link to="/settings/models">模型与接口</Link>里接一个支持它的模型、勾上对应的用法、自己写调用格式。这些工具没有用真的模型验证过，只核对过该带的东西都带上了。
+      </div>
+      <div className="mode-list">
+        {VIDEO_TOOLS.map((t) => {
+          const why = videoToolBlocked(t, state.models);
+          return (
+            <button key={t.id} type="button" aria-pressed={t.id === toolId} aria-disabled={!!why} title={why ?? t.hint} onClick={() => setToolId(t.id)}>
+              {t.label}
+              <span className="meta">{why ? "现在用不了" : t.hint}</span>
+            </button>
+          );
+        })}
+      </div>
+      {blocked ? (
+        <div className="notice">{blocked}</div>
+      ) : (
+        <>
+          <div className="stack">
+            <span className="meta">要改的视频</span>
+            {source && <video src={source.url} controls preload="metadata" style={{ width: "100%", maxHeight: 220, background: "var(--stage)", borderRadius: "var(--radius-md)" }} aria-label="要改的视频" />}
+            <div className="row">
+              {made.length > 0 && (
+                <label className="pill">
+                  <span className="sr">从生成过的里选</span>
+                  <select value={made.some((m) => m.url === source?.url) ? source!.url : ""} onChange={(e) => setSource(made.find((m) => m.url === e.target.value))}>
+                    <option value="">从生成过的里选…</option>
+                    {made.map((m) => (
+                      <option key={m.url} value={m.url}>
+                        {m.label}（{Math.round(m.seconds)} 秒）
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              <button type="button" className="btn sm" disabled={uploading.busy} onClick={() => picker.current?.click()}>
+                {uploading.busy ? "正在上传…" : "上传一段视频"}
+              </button>
+              <input
+                ref={picker}
+                type="file"
+                accept="video/*"
+                hidden
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = "";
+                  if (!file) return;
+                  void uploading.run(async () => {
+                    const saved: Uploaded = await upload(file);
+                    if (saved.kind !== "video") throw new Error("这个文件不是视频。");
+                    setSource({ url: saved.url, seconds: saved.seconds ?? 5 });
+                  });
+                }}
+              />
+            </div>
+            <ErrorNote error={uploading.error} />
+          </div>
+          {tool.inputs.includes("image") && <ImageSlot label={tool.id === "motion" ? "角色的图（让他照着视频里的动作动）" : "改好的那一帧（先在图片工具里把一帧改成想要的样子）"} value={image} onChange={setImage} />}
+          {tool.inputs.includes("prompt") && (
+            <div className="field">
+              <label htmlFor="ve-prompt">{tool.required.includes("prompt") ? "要什么（必填）" : "补充说明（可以不写）"}</label>
+              <textarea id="ve-prompt" className="input" rows={2} value={prompt} placeholder={tool.id === "erase" ? "要去掉的是什么，比如：路边的垃圾桶" : tool.id === "reshoot" ? "这一段想改成什么样" : ""} onChange={(e) => setPrompt(e.target.value)} />
+            </div>
+          )}
+          {tool.inputs.includes("range") && (
+            <div className="row">
+              <span className="pill" style={{ paddingRight: 4 }}>
+                <span id="ve-range">只动其中一段</span>
+                <Switch on={ranged} onChange={setRanged} labelledBy="ve-range" />
+              </span>
+              {ranged && (
+                <>
+                  <label className="pill">
+                    从第
+                    <input type="number" className="input sm" style={{ width: 64 }} min={0} step={0.1} value={from} onChange={(e) => setFrom(Number(e.target.value))} />秒
+                  </label>
+                  <label className="pill">
+                    到第
+                    <input type="number" className="input sm" style={{ width: 64 }} min={0} step={0.1} value={to} onChange={(e) => setTo(Number(e.target.value))} />秒
+                  </label>
+                </>
+              )}
+            </div>
+          )}
+          <div className="row between">
+            <div className="row">
+              <label className="pill">
+                模型
+                <select value={modelId} onChange={(e) => setModelId(e.target.value)}>
+                  <option value="auto">自动</option>
+                  {capable.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <span className="muted">
+                {model ? (
+                  <>
+                    会用 <b>{model.name}</b>，按 <Num>{seconds}</Num> 秒估，预计 <Money value={estimate?.amount ?? null} />
+                  </>
+                ) : (
+                  "选的模型不支持这个工具"
+                )}
+              </span>
+            </div>
+            <button type="button" className="btn primary" disabled={!!missing || !model || action.busy} onClick={() => void submit()}>
+              {tool.label}
+            </button>
+          </div>
+          {missing && <span className="meta">{missing}</span>}
+          <span className="meta">结果出现在右边的候选对比里，和生成的视频一样可以送去剪辑。</span>
+          <ErrorNote error={action.error} />
+        </>
+      )}
+    </section>
   );
 }

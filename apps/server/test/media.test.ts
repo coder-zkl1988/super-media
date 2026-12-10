@@ -56,6 +56,7 @@ before(async () => {
     if (path === "/v1/files/song.wav") return bytes(toneWav(0.2), "audio/wav");
     if (path === "/v1/upscale") return send({ data: [{ b64: Buffer.from(solidPng(2048, 2048, [9, 9, 9])).toString("base64") }] });
     if (path === "/v1/voices") return send({ voice_id: "voice_abc" });
+    if (path === "/v1/video/edit") return send({ result: { url: `${fakeUrl}/files/ark.mp4` } });
     send({ choices: [{ message: { content: "收到" } }] });
   });
   await new Promise<void>((resolve) => fake.listen(0, "127.0.0.1", resolve));
@@ -333,6 +334,57 @@ test("画布：图片连到视频节点是首帧，文本连到声音节点是�
     assert.deepEqual([speech.kind, speech.request.prompt, speech.request.speech!.voice], ["speech", "零下十二度", "nova"]);
     const doc = (await t.state()).canvases[0];
     assert.equal(doc.nodes.find((n: any) => n.id === "vid").taskId, video.id);
+  } finally {
+    t.close();
+  }
+});
+
+test("改已有的视频：没有支持的模型时说清楚怎么接；接上以后视频、图、范围、指令都带过去；重新生成不会把指令包两层", async () => {
+  const t = await boot();
+  try {
+    const clip = await t.upload(stubMp4(6));
+    const frame = await t.upload(solidPng(64, 64, [200, 40, 40]));
+    const edit = (body: Record<string, unknown>) => t.api("POST", "/api/generate/video", { projectId: t.projectId, seconds: 6, source: clip.url, ...body });
+    assert.match((await edit({ tool: "reshoot", prompt: "让他回头更慢" })).data.error, /没有通用的接口格式.*自己写格式/);
+    assert.match((await edit({ tool: "nope", prompt: "x" })).data.error, /没有这个视频工具/);
+
+    const custom = { create: { path: "/video/edit", body: { model: "{model}", task: "{tool}", instruction: "{prompt}", video: "{video}", image: "{image}", start: "{from}", end: "{to}" } }, result: "result.url" };
+    await t.api("PATCH", `/api/models/${t.id("any-video-model")}`, { modes: ["text-to-video", "video-edit", "motion-transfer"], protocol: "custom", custom, price: 0.5 });
+    assert.match((await edit({ tool: "reshoot" })).data.error, /需要写一句话/);
+    assert.match((await edit({ tool: "restyle" })).data.error, /还需要一张图/);
+    assert.match((await t.api("POST", "/api/generate/video", { projectId: t.projectId, tool: "desub", seconds: 6 })).data.error, /要先选一段视频/);
+    assert.match((await edit({ tool: "matte" })).data.error, /勾上“视频抠像”/, "标了改视频，没标抠像，抠像还是用不了");
+
+    calls.length = 0;
+    const done = await t.done((await edit({ tool: "reshoot", prompt: "让他回头更慢", range: { from: 2, to: 4.5 } })).data.id);
+    assert.equal(done.status, "succeeded", JSON.stringify(done.error));
+    const sent = calls.find((c) => c.path === "/v1/video/edit")!.json as Record<string, any>;
+    assert.deepEqual([sent.model, sent.task, sent.start, sent.end, "image" in sent], ["any-video-model", "reshoot", 2, 4.5, false]);
+    assert.match(sent.video, /^data:video\/mp4;base64,/);
+    assert.match(sent.instruction, /^Redo part of this video: 让他回头更慢\. Only change the part from 2s to 4\.5s/);
+    assert.deepEqual([done.outputs[0]!.kind, done.cost, done.request.video!.said], ["video", 4, "让他回头更慢"]);
+
+    // 动作迁移：视频和那张角色图都带上。
+    calls.length = 0;
+    const moved = await t.done((await edit({ tool: "motion", first: frame.url })).data.id);
+    const motion = calls.find((c) => c.path === "/v1/video/edit")!.json as Record<string, any>;
+    assert.equal(moved.status, "succeeded");
+    assert.deepEqual([motion.task, /^data:image\/png/.test(motion.image), /^data:video\/mp4/.test(motion.video)], ["motion", true, true]);
+
+    // 内置协议收到一段视频时直接说做不了，不会悄悄当成文生视频发出去。
+    await t.api("PATCH", `/api/models/${t.id("any-video-model")}`, { protocol: "videos" });
+    const refused = await t.done((await edit({ tool: "erase", prompt: "路边的垃圾桶" })).data.id);
+    assert.equal(refused.status, "failed");
+    assert.match(refused.error!.message, /不支持改已有的视频/);
+
+    // 换回能做的格式后再试一次：指令还是从用户那句原话拼，不会变成“Remove…: Remove…”。
+    await t.api("PATCH", `/api/models/${t.id("any-video-model")}`, { protocol: "custom", custom });
+    calls.length = 0;
+    const again = await t.done((await t.api("POST", `/api/tasks/${refused.id}/retry`)).data.id);
+    assert.equal(again.status, "succeeded");
+    const retried = (calls.find((c) => c.path === "/v1/video/edit")!.json as Record<string, any>).instruction as string;
+    assert.equal((retried.match(/Remove this from the video/g) ?? []).length, 1);
+    assert.match(retried, /: 路边的垃圾桶\./);
   } finally {
     t.close();
   }
