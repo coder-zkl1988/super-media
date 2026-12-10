@@ -27,19 +27,22 @@ import { Stage, type Playback } from "./Finish";
 
 /* ───────────────────────── 动效 ───────────────────────── */
 
-export function MotionPage() {
+export function MotionPage({ special = false }: { special?: boolean }) {
   return (
-    <Stage title="动效" lead="标题、人名条、数字、图表这些会动的图形，填几个字就能用。" below={(ctx) => <MotionOnTimeline timeline={ctx.timeline} />}>
-      {(ctx) => <MotionPanel {...ctx} />}
+    <Stage title={special ? "专项画面" : "动效"} lead={special ? "代码、函数图像、公式推导这类要“演示”的画面。" : "标题、人名条、数字、图表这些会动的图形，填几个字就能用。"} below={(ctx) => <MotionOnTimeline timeline={ctx.timeline} special={special} />}>
+      {(ctx) => <MotionPanel {...ctx} special={special} />}
     </Stage>
   );
 }
 
+const GROUPS = ["标题", "信息", "数据", "收尾"] as const;
+const inScope = (blockId: string, special: boolean) => (MOTION_BLOCKS.find((b) => b.id === blockId)?.group === "专项") === special;
+
 /** 现在要编辑的是哪个已经在时间线上的动效片段。页面里两个区域共用，所以放在模块里用事件传。 */
 const EDIT_EVENT = "super-media:edit-motion";
 
-function MotionOnTimeline({ timeline }: { timeline: Timeline }) {
-  const clips = timeline.clips.filter((c) => c.motion).sort((a, b) => a.start - b.start);
+function MotionOnTimeline({ timeline, special }: { timeline: Timeline; special: boolean }) {
+  const clips = timeline.clips.filter((c) => c.motion && inScope(c.motion.block, special)).sort((a, b) => a.start - b.start);
   if (!clips.length) return null;
   return (
     <section className="card" aria-label="时间线上的动效">
@@ -56,9 +59,9 @@ function MotionOnTimeline({ timeline }: { timeline: Timeline }) {
   );
 }
 
-function MotionPanel({ timeline, play }: { timeline: Timeline; state: AppState; play: Playback }) {
+function MotionPanel({ timeline, play, special }: { timeline: Timeline; state: AppState; play: Playback; special: boolean }) {
   const { project } = useApp();
-  const [blockId, setBlockId] = useState(MOTION_BLOCKS[0]!.id);
+  const [blockId, setBlockId] = useState(MOTION_BLOCKS.find((b) => (b.group === "专项") === special)!.id);
   const block = MOTION_BLOCKS.find((b) => b.id === blockId)!;
   const [params, setParams] = useState<MotionParams>(() => readMotionParams(blockId, {}));
   const [seconds, setSeconds] = useState(block.seconds);
@@ -161,7 +164,7 @@ function MotionPanel({ timeline, play }: { timeline: Timeline; state: AppState; 
   return (
     <div className="stack" style={{ gap: 12 }}>
       <div className="stack">
-        {(["标题", "信息", "数据", "收尾"] as const).map((group) => (
+        {(special ? (["专项"] as const) : GROUPS).map((group) => (
           <div key={group} className="row">
             <span className="meta" style={{ width: 28 }}>
               {group}
@@ -189,8 +192,8 @@ function MotionPanel({ timeline, play }: { timeline: Timeline; state: AppState; 
       {block.fields.map((f) => (
         <div key={f.key} className="field">
           <label htmlFor={`mo-${f.key}`}>{f.label}</label>
-          {f.type === "lines" ? (
-            <textarea id={`mo-${f.key}`} className="input" style={{ height: 78, padding: "8px 12px" }} value={String(params[f.key] ?? "")} onChange={(e) => setParams({ ...params, [f.key]: e.target.value })} onBlur={() => setParams(readMotionParams(blockId, params))} />
+          {f.type === "lines" || f.type === "code" ? (
+            <textarea id={`mo-${f.key}`} className="input" spellCheck={false} style={f.type === "code" ? { height: 170, padding: "8px 12px", fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12.5, whiteSpace: "pre", overflowX: "auto" } : { height: 78, padding: "8px 12px" }} value={String(params[f.key] ?? "")} onChange={(e) => setParams({ ...params, [f.key]: e.target.value })} onBlur={() => setParams(readMotionParams(blockId, params))} />
           ) : (
             <input id={`mo-${f.key}`} className="input" type={f.type === "number" ? "number" : "text"} value={String(params[f.key] ?? "")} onChange={(e) => setParams({ ...params, [f.key]: f.type === "number" ? Number(e.target.value) : e.target.value })} />
           )}

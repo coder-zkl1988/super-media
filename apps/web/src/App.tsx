@@ -20,6 +20,7 @@ import { Shots } from "./pages/Shots";
 import { Edit } from "./pages/Edit";
 import { ColorPage, MixerPage, TranscriptPage } from "./pages/Finish";
 import { DeliveryPage, MotionPage, VersionsPage } from "./pages/Deliver";
+import { DirectorPage, FootagePage, ReferencePage, SpecialPage } from "./pages/Director";
 import { Audio } from "./pages/Audio";
 import { Character } from "./pages/Character";
 
@@ -40,6 +41,10 @@ const BUILT: Record<string, ReactNode> = {
   "/edit/color": <ColorPage />,
   "/edit/mixer": <MixerPage />,
   "/edit/motion": <MotionPage />,
+  "/director": <DirectorPage />,
+  "/director/reference": <ReferencePage />,
+  "/director/footage": <FootagePage />,
+  "/director/special": <SpecialPage />,
   "/edit/versions": <VersionsPage />,
   "/edit/delivery": <DeliveryPage />,
   "/story/audio": <Audio />,

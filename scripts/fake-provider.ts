@@ -110,11 +110,17 @@ function storyAnswer(text: string, hasImage: boolean): string | null {
   if (text.includes("拆成镜头")) {
     const source = text.slice(text.lastIndexOf("原文：") + 3);
     const names = [...text.matchAll(/^- (\S+?)（/gm)].map((m) => m[1]!);
-    const sentences = source.split(/[。！？\n]/).map((s) => s.trim()).filter(Boolean).slice(0, 8);
+    const narration = new Map<string, string>();
+    const sentences: string[] = [];
+    for (const line of source.split("\n").map((s) => s.trim()).filter(Boolean)) {
+      if (/^旁白[:：]/.test(line) && sentences.length) narration.set(sentences.at(-1)!, line);
+      else sentences.push(...line.split(/[。！？]/).map((s) => s.trim()).filter(Boolean));
+    }
+    sentences.splice(8);
     const sizes = ["远景", "中景", "近景", "全景"];
     const cameras = ["static", "push", "handheld", "follow"];
     return JSON.stringify({
-      shots: sentences.map((s, i) => ({ excerpt: s, description: s, size: sizes[i % 4], camera: cameras[i % 4], objects: names.filter((n) => s.includes(n)), line: "", seconds: 4, acceptance: [`画面符合“${s.slice(0, 12)}”`, "没有多余的文字"] })),
+      shots: sentences.map((s, i) => ({ excerpt: s, description: s, size: sizes[i % 4], camera: cameras[i % 4], objects: names.filter((n) => s.includes(n)), line: narration.get(s) ?? "", seconds: 4, acceptance: [`画面符合“${s.slice(0, 12)}”`, "没有多余的文字"] })),
     });
   }
   if (hasImage && text.includes("验收要求")) {
@@ -199,6 +205,11 @@ createServer(async (req, res) => {
     if (last.includes("适合单独剪成短视频")) return send({ choices: [{ message: { content: JSON.stringify({ picks: [{ from: 2, to: 3, title: "冬天露营先保暖", why: "一句结论加一个具体做法，单独看也完整" }] }) } }] });
     // 翻译字幕：假装翻了，每行前面加个语言标记，行数和原文一样。
     if (last.includes("视频字幕翻译成")) return send({ choices: [{ message: { content: JSON.stringify({ lines: [...last.matchAll(/^(\d+) (.+)$/gm)].map((m) => ({ n: Number(m[1]), text: `(fake translation) line ${m[1]}` })) }) } }] });
+    // 导演模式的几步。
+    if (last.includes("先做前期研究")) return send({ choices: [{ message: { content: JSON.stringify({ audience: "第一次冬天露营的人（假接口）", questions: ["会不会半夜冻醒", "要带多少东西"], points: ["睡袋看舒适温标，不是极限温标", "防潮垫隔的是地面的冷", "睡前吃点热的", "湿衣服不要穿进睡袋"], angles: ["三件事清单", "踩过的坑", "一问一答"], unsure: ["防潮垫 R 值多少算够（假接口编不出数字）"] }) } }] });
+    if (last.includes("给出 3 个真的不一样的方案")) return send({ choices: [{ message: { content: JSON.stringify({ concepts: [{ title: "保暖三件事", hook: "零下十度，你带对了吗", outline: ["睡袋看温标", "垫子隔地冷", "睡前喝热的"], look: "暖色扁平插画", shots: 4, why: "好记，适合收藏" }, { title: "我冻醒过三次", hook: "凌晨三点，我在睡袋里发抖", outline: ["第一次：睡袋不够", "第二次：没有垫子", "第三次：穿了湿袜子", "现在怎么睡"], look: "手持纪实感，冷色", shots: 6, why: "有故事，代入感强" }, { title: "睡袋越厚越好吗", hook: "先问你一个问题", outline: ["问题", "常见的错", "对的做法"], look: "极简，大字", shots: 3, why: "短，直接" }] }) } }] });
+    if (last.includes("写成一篇可以直接拍的稿子")) return send({ choices: [{ message: { content: JSON.stringify({ title: "冬天露营保暖三件事（假接口写的）", text: "雪地里一顶亮着暖灯的帐篷，夜色很深。\n旁白：零下十度，你带对了吗。\n\n一只手把睡袋抖开，标签朝上。\n旁白：先看舒适温标，不是极限温标。\n\n一张防潮垫铺进帐篷。\n旁白：垫子隔的是地面的冷。\n\n保温杯冒着热气，放在睡袋旁边。\n旁白：睡前喝口热的，再钻进去。" }) } }] });
+    if (last.includes("参考这条片子")) return send({ choices: [{ message: { content: JSON.stringify({ summary: "（假接口）前面切得快，后面放慢，声音在后半段起来。", keep: ["开头一两秒就切到第二个画面", "声音最响的地方对着画面变化"], change: ["结尾的长镜头照搬会显得拖"], approaches: [{ title: "倒着讲", how: "先给结果，再用三个短镜头回放是怎么做到的，最后回到结果", shots: 5 }, { title: "一问一答", how: "每个镜头回答一个问题，问题用大字打在画面上", shots: 6 }, { title: "一镜到底", how: "只用一个慢慢推近的画面，靠旁白推进", shots: 2 }] }) } }] });
     if (last.includes("改写成")) return send({ choices: [{ message: { content: JSON.stringify({ prompt: "(fake rewrite) a detailed English prompt would be here", note: "假接口：没有真的改写" }) } }] });
     return send({ choices: [{ message: { content: "收到" } }] });
   }

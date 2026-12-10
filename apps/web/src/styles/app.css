@@ -347,3 +347,39 @@ textarea.input.raw-edit { height: 180px; padding: 8px 10px; font-family: ui-mono
 .checks .ok { color: var(--text-body); }
 .checks .bad { color: var(--ink); font-weight: 700; background: var(--flame-tint); border-radius: 4px; padding: 0 4px; }
 .credits { margin: 0; padding: 12px; border-radius: 10px; background: var(--surface); font-family: inherit; font-size: 12.5px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* 导演模式 */
+.stages { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 6px; }
+.stages li { display: flex; flex-direction: column; gap: 2px; padding: 9px 10px; border-radius: 10px; background: var(--surface); min-width: 0; }
+.stages .stage-name { font-size: 13.5px; font-weight: 700; color: var(--text-2); }
+.stages li.done .stage-name { color: var(--ink); }
+.stages li.done { background: var(--teal-tint); }
+.stages li.now { background: var(--ink); }
+.stages li.now .stage-name { color: var(--lime); }
+.stages li.now .meta { color: rgba(255, 255, 255, 0.72); }
+.stages li.now.waiting { background: var(--amber-tint); }
+.stages li.now.waiting .stage-name, .stages li.now.waiting .meta { color: var(--amber); }
+.stages li.now.failed { background: var(--flame-tint); }
+.stages li.now.failed .stage-name, .stages li.now.failed .meta { color: var(--ink); }
+@media (max-width: 900px) { .stages { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.card.decide { box-shadow: inset 0 0 0 2px var(--ink); }
+.concept { display: flex; flex-direction: column; gap: 6px; padding: 12px; border-radius: 10px; background: var(--surface); }
+.concept ol { margin: 0; padding-left: 20px; font-size: 13px; color: var(--text-body); }
+.concept .btn { align-self: flex-start; margin-top: 4px; }
+.shotlist { margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 6px; font-size: 13.5px; max-height: 300px; overflow-y: auto; }
+.shotlist li > span { display: block; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chips .tag { font-size: 12px; font-weight: 500; padding: 4px 8px; }
+.dir-log { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.dir-log li { display: flex; flex-direction: column; gap: 2px; padding: 8px 0 8px 10px; border-top: 1px solid var(--divider); border-left: 3px solid transparent; font-size: 13px; }
+.dir-log li.decision { border-left-color: var(--ink); }
+.dir-log li.cost { border-left-color: var(--amber); }
+.dir-log li.problem { border-left-color: var(--flame); }
+.cutbar { display: flex; gap: 2px; height: 22px; }
+.cutbar button { flex: 1 1 0; min-width: 2px; border: none; border-radius: 3px; background: var(--ink); padding: 0; }
+.cutbar button:nth-child(even) { background: #4a5052; }
+.cutbar button:hover { background: var(--lime); }
+.energy { display: flex; align-items: flex-end; gap: 1px; height: 46px; padding: 4px; border-radius: 8px; background: var(--surface); }
+.energy span { flex: 1 1 0; min-width: 1px; background: var(--ink); border-radius: 1px; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; overflow-wrap: anywhere; }
+.navlist button[aria-pressed="true"] .tag { background: var(--lime); color: var(--ink); }

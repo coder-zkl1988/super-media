@@ -5,6 +5,7 @@
  * 不读时钟、不用随机数，所以可以一帧一帧渲染成视频，也可以随便跳着预览。
  * 块都是内置的，用户改的是参数，不是代码。
  */
+import { parseExpr } from "./expr";
 
 /** 画图要用到的那一小部分画布接口。浏览器里的 2D 画布直接就能用。 */
 export interface Pen {
@@ -19,6 +20,8 @@ export interface Pen {
   restore(): void;
   beginPath(): void;
   rect(x: number, y: number, w: number, h: number): void;
+  moveTo(x: number, y: number): void;
+  lineTo(x: number, y: number): void;
   arc(x: number, y: number, r: number, a0: number, a1: number): void;
   clip(): void;
   fill(): void;
@@ -67,8 +70,8 @@ export function readBrand(input: unknown): Brand {
 export interface MotionField {
   key: string;
   label: string;
-  /** lines 是一行一条的多行文字。 */
-  type: "text" | "lines" | "number";
+  /** lines 是一行一条的多行文字；code 是代码，保留缩进。 */
+  type: "text" | "lines" | "number" | "code";
   default: string | number;
   hint?: string;
 }
@@ -76,7 +79,7 @@ export interface MotionField {
 export interface MotionBlock {
   id: string;
   label: string;
-  group: "标题" | "信息" | "数据" | "收尾";
+  group: "标题" | "信息" | "数据" | "收尾" | "专项";
   description: string;
   /** 默认多长（秒）。 */
   seconds: number;
@@ -94,6 +97,9 @@ export const MOTION_BLOCKS: MotionBlock[] = [
   { id: "counter", label: "数字滚动", group: "数据", description: "一个数字从小滚到大。", seconds: 4, fields: [{ key: "from", label: "从", type: "number", default: 0 }, { key: "to", label: "到", type: "number", default: 1280 }, { key: "unit", label: "单位", type: "text", default: "米" }, { key: "label", label: "说明", type: "text", default: "今晚营地的海拔" }] },
   { id: "bars", label: "柱状图", group: "数据", description: "几根柱子长出来，带数值。", seconds: 5, fields: [{ key: "title", label: "标题", type: "text", default: "睡袋舒适温标" }, { key: "items", label: "数据", type: "lines", default: "夏季款:10\n三季款:0\n冬季款:-12", hint: "一行一条，写成 名字:数值，最多 6 条" }] },
   { id: "end-card", label: "片尾", group: "收尾", description: "一句结束语和一个行动按钮。", seconds: 4, fields: [{ key: "headline", label: "结束语", type: "text", default: "下期见" }, { key: "action", label: "按钮上的字", type: "text", default: "关注" }, { key: "handle", label: "账号", type: "text", default: "@小满去露营" }] },
+  { id: "code", label: "代码", group: "专项", description: "一个编辑器窗口，代码一个字一个字敲出来，带简单的着色。", seconds: 6, fields: [{ key: "title", label: "文件名", type: "text", default: "pack.py" }, { key: "code", label: "代码", type: "code", default: 'def pack(night_temp):\n    bag = "三季款"\n    if night_temp < 0:\n        bag = "冬季款"  # 留 5 度余量\n    return [bag, "防潮垫", "热水"]', hint: "最多 14 行，每行 64 个字符" }] },
+  { id: "plot", label: "函数图像", group: "专项", description: "坐标轴先出来，曲线从左画到右。", seconds: 5, fields: [{ key: "expr", label: "y =", type: "text", default: "sin(x) * x / 2", hint: "能用 x、数字、+ - * / ^、括号、pi、e，和 sin cos tan exp ln log sqrt abs" }, { key: "from", label: "x 从", type: "number", default: -8 }, { key: "to", label: "x 到", type: "number", default: 8 }, { key: "label", label: "说明", type: "text", default: "振幅随距离变大" }] },
+  { id: "formula", label: "公式推导", group: "专项", description: "几行式子一行一行出来，最后一行划重点。", seconds: 6, fields: [{ key: "steps", label: "每一步", type: "lines", default: "热量 = 质量 × 比热 × 温差\n= 0.5 × 4.2 × 80\n= 168 千焦", hint: "一行一步，最多 6 行。上下标直接用 ² ₁ 这样的字符" }] },
 ];
 
 /** 把参数收拾干净：只留这个块认识的字段，长度和范围都有上限。 */
@@ -105,6 +111,7 @@ export function readMotionParams(blockId: string, input: unknown): MotionParams 
   for (const field of block.fields) {
     const v = o[field.key];
     if (field.type === "number") out[field.key] = typeof v === "number" && Number.isFinite(v) ? Math.max(-1e9, Math.min(1e9, v)) : (field.default as number);
+    else if (field.type === "code") out[field.key] = typeof v === "string" ? v.replace(/\r/g, "").replace(/\t/g, "    ").split("\n").map((l) => l.trimEnd().slice(0, 64)).slice(0, 14).join("\n").replace(/\n+$/, "") : (field.default as string);
     else if (field.type === "lines") out[field.key] = typeof v === "string" ? v.split("\n").map((l) => l.trim().slice(0, 40)).filter(Boolean).slice(0, 6).join("\n") : (field.default as string);
     else out[field.key] = typeof v === "string" ? v.replace(/\s+/g, " ").trim().slice(0, 60) : (field.default as string);
   }
@@ -298,11 +305,189 @@ export function drawMotion(pen: Pen, blockId: string, params: MotionParams, bran
     pen.font = font(40, 500);
     pen.textBaseline = "alphabetic";
     shadowed(str("handle"), cx, cy + 180 * u, brand.text);
+  } else if (blockId === "code") {
+    const rows = str("code").split("\n");
+    const mono = (px: number, weight = 500) => `${weight} ${Math.round(px * u)}px ${FONT_STACK.mono}`;
+    // 字号跟着代码走：尽量把窗口撑到画面的八成宽，行数多了再往回缩，别顶出画面。
+    const cols = Math.max(...rows.map((r) => r.length), 24);
+    const size = Math.max(22, Math.min(60, (width * 0.8) / u / (cols * 0.62 + 4), ((height * 0.84) / u - 150) / (rows.length * 1.5)));
+    const lineHeight = size * 1.5 * u;
+    pen.font = mono(size);
+    const charWidth = pen.measureText("m").width;
+    const w = Math.min(width * 0.86, Math.max(...rows.map((r) => r.length), 24) * charWidth + 150 * u);
+    const h = rows.length * lineHeight + 150 * u;
+    const x = (width - w) / 2;
+    const y = (height - h) / 2 + (1 - span(t, 0, 0.5)) * 40 * u;
+    pen.globalAlpha = leave * span(t, 0, 0.4);
+    pen.fillStyle = "#15191b";
+    pen.fillRect(x, y, w, h);
+    pen.fillStyle = "#23292c";
+    pen.fillRect(x, y, w, 64 * u);
+    ["#ff5f57", "#febc2e", "#28c840"].forEach((color, i) => {
+      pen.fillStyle = color;
+      pen.beginPath();
+      pen.arc(x + 34 * u + i * 30 * u, y + 32 * u, 9 * u, 0, Math.PI * 2);
+      pen.fill();
+    });
+    pen.font = mono(26);
+    pen.textAlign = "center";
+    pen.textBaseline = "middle";
+    pen.fillStyle = "#9aa3a0";
+    pen.fillText(str("title"), x + w / 2, y + 32 * u);
+    // 打字：从 0.5 秒开始，到结尾前 1.2 秒打完，中间匀速。
+    const total = rows.reduce((n, r) => n + r.length, 0);
+    let budget = Math.floor(total * clamp01((t - 0.5) / Math.max(0.5, duration - 1.7)));
+    pen.font = mono(size);
+    pen.textAlign = "left";
+    pen.textBaseline = "alphabetic";
+    let caret: [number, number] | null = [x + 96 * u, y + 64 * u + lineHeight];
+    rows.forEach((row, i) => {
+      const baseline = y + 64 * u + (i + 1) * lineHeight + 4 * u;
+      pen.fillStyle = "#59615e";
+      pen.textAlign = "right";
+      if (budget > 0 || i === 0) pen.fillText(String(i + 1), x + 70 * u, baseline);
+      pen.textAlign = "left";
+      let col = 0;
+      for (const token of tokenize(row)) {
+        if (budget <= 0) break;
+        const shown = token.text.slice(0, budget);
+        budget -= shown.length;
+        pen.fillStyle = { word: "#e6e9e7", key: brand.accent, text: "#f2a65a", note: "#6f7a76", num: "#7fc8f8" }[token.kind];
+        pen.fillText(shown, x + 96 * u + col * charWidth, baseline);
+        col += shown.length;
+      }
+      if (col > 0 || (i === 0 && budget === 0)) caret = [x + 96 * u + col * charWidth, baseline];
+    });
+    // 光标每半秒闪一下。闪不闪只看 t，不看时钟。
+    if (caret && Math.floor(t * 2) % 2 === 0) {
+      pen.fillStyle = brand.accent;
+      pen.fillRect(caret[0] + 2 * u, caret[1] - size * u * 0.85, 4 * u, size * u);
+    }
+  } else if (blockId === "plot") {
+    const x0 = width * 0.12;
+    const y0 = height * 0.2;
+    const w = width * 0.76;
+    const h = height * 0.56;
+    const from = Number(params.from);
+    const to = Number(params.to);
+    let fn: ((x: number) => number) | null = null;
+    let problem = "";
+    try {
+      fn = parseExpr(str("expr"));
+      if (!(to > from)) throw new Error("“x 到”要比“x 从”大。");
+    } catch (error) {
+      problem = (error as Error).message;
+    }
+    const N = 240;
+    const points = fn ? Array.from({ length: N + 1 }, (_, i) => fn!(from + ((to - from) * i) / N)) : [];
+    const finite = points.filter((v) => Number.isFinite(v));
+    const lo = Math.min(0, ...finite);
+    const hi = Math.max(0, ...finite);
+    const range = hi - lo || 1;
+    const px = (i: number) => x0 + (w * i) / N;
+    const py = (v: number) => y0 + h - ((Math.max(lo, Math.min(hi, v)) - lo) / range) * h;
+    const axes = span(t, 0, 0.6);
+    pen.strokeStyle = "rgba(255,255,255,0.75)";
+    pen.lineWidth = 3 * u;
+    pen.beginPath();
+    pen.moveTo(x0, py(0));
+    pen.lineTo(x0 + w * axes, py(0));
+    if (from < 0 && to > 0) {
+      const ax = x0 + (w * -from) / (to - from);
+      pen.moveTo(ax, y0 + h);
+      pen.lineTo(ax, y0 + h - h * axes);
+    }
+    pen.stroke();
+    pen.font = font(30, 500);
+    pen.textBaseline = "alphabetic";
+    pen.globalAlpha = leave * axes;
+    pen.textAlign = "left";
+    shadowed(String(from), x0, y0 + h + 44 * u, brand.text);
+    pen.textAlign = "right";
+    shadowed(String(to), x0 + w, y0 + h + 44 * u, brand.text);
+    pen.globalAlpha = leave;
+    if (problem) {
+      pen.font = font(40, 500);
+      pen.textAlign = "center";
+      shadowed(problem, width / 2, height / 2, brand.text);
+    } else {
+      const drawn = Math.floor(N * clamp01((t - 0.5) / Math.max(0.5, duration - 2)));
+      pen.strokeStyle = brand.accent;
+      pen.lineWidth = 7 * u;
+      pen.beginPath();
+      let down = false;
+      for (let i = 0; i <= drawn; i += 1) {
+        // 断开的地方（比如 tan 的渐近线、根号下是负数）不连线。
+        if (!Number.isFinite(points[i]!)) {
+          down = false;
+          continue;
+        }
+        if (down) pen.lineTo(px(i), py(points[i]!));
+        else pen.moveTo(px(i), py(points[i]!));
+        down = true;
+      }
+      pen.stroke();
+      if (drawn < N && Number.isFinite(points[drawn]!)) {
+        pen.fillStyle = brand.accent;
+        pen.beginPath();
+        pen.arc(px(drawn), py(points[drawn]!), 12 * u, 0, Math.PI * 2);
+        pen.fill();
+      }
+    }
+    pen.globalAlpha = leave * span(t, 0.2, 0.6);
+    pen.font = font(52);
+    pen.textAlign = "left";
+    shadowed(`y = ${str("expr")}`, x0, y0 - 40 * u, brand.text);
+    pen.globalAlpha = leave * span(t, duration - 1.6, 0.6);
+    pen.font = font(38, 500);
+    pen.textAlign = "right";
+    shadowed(str("label"), x0 + w, y0 - 44 * u, brand.text);
+  } else if (blockId === "formula") {
+    const rows = lines("steps").slice(0, 6);
+    const cx = width / 2;
+    const gap = 118 * u;
+    const top = height / 2 - ((rows.length - 1) * gap) / 2;
+    const each = Math.max(0.6, (duration - 1.6) / Math.max(1, rows.length));
+    rows.forEach((row, i) => {
+      const p = span(t, 0.2 + i * each, 0.6);
+      const last = i === rows.length - 1;
+      pen.globalAlpha = leave * p * (last || t < 0.2 + (i + 1) * each ? 1 : 0.55);
+      pen.font = `${last ? 700 : 500} ${Math.round((last ? 92 : 76) * u)}px ${FONT_STACK.serif}`;
+      pen.textAlign = "center";
+      pen.textBaseline = "middle";
+      shadowed(row, cx, top + i * gap + (1 - p) * 30 * u, last ? brand.accent : brand.text);
+      if (last) {
+        const mark = span(t, 0.2 + i * each + 0.5, 0.5);
+        const lineWidth = pen.measureText(row).width;
+        pen.fillStyle = brand.accent;
+        pen.fillRect(cx - lineWidth / 2, top + i * gap + 62 * u, lineWidth * mark, 6 * u);
+      }
+    });
   } else {
     pen.restore();
     throw new Error("没有这个动效块。");
   }
   pen.restore();
+}
+
+const KEYWORDS = new Set("def return if else elif for while in import from class const let var function async await try catch except finally new not and or true false none null fn pub use match type interface export".split(" "));
+
+/** 给一行代码粗粗分个类，好上色：关键字、字符串、注释、数字、其他。不追求像编辑器那么准。 */
+export function tokenize(line: string): Array<{ kind: "word" | "key" | "text" | "note" | "num"; text: string }> {
+  const out: Array<{ kind: "word" | "key" | "text" | "note" | "num"; text: string }> = [];
+  let rest = line;
+  while (rest) {
+    const note = /^(#|\/\/).*/.exec(rest);
+    const text = /^("([^"\\]|\\.)*"?|'([^'\\]|\\.)*'?)/.exec(rest);
+    const num = /^\d+(\.\d+)?/.exec(rest);
+    const word = /^[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*/.exec(rest);
+    const [kind, value] = note ? (["note", note[0]] as const) : text ? (["text", text[0]] as const) : num ? (["num", num[0]] as const) : word ? ([KEYWORDS.has(word[0].toLowerCase()) ? "key" : "word", word[0]] as const) : (["word", rest[0]!] as const);
+    const last = out[out.length - 1];
+    if (last && last.kind === kind && kind === "word") last.text += value;
+    else out.push({ kind, text: value });
+    rest = rest.slice(value.length);
+  }
+  return out;
 }
 
 /** 记在片段上的动效信息：是哪个块、填了什么。以后要改参数时靠它重新渲染。 */
