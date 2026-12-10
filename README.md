@@ -55,7 +55,7 @@ npm run typecheck   # 类型检查
 
 界面现在用的是“无界 Wujie”设计系统（黑白灰的界面，彩色的贴纸），说明见 [docs/design-system.md](docs/design-system.md)。
 
-最初的设计稿在 Claude 的 Design 画布里，共 31 个界面，画的时候用的是另一套（凌跃）取值，布局和功能没变，颜色、字体、图标已经不一样了：
+设计稿在 Claude 的 Design 画布里，共 31 个界面，也已经换成无界的取值和贴纸：
 <https://claude.ai/code/artifact/5371c19f-3a0c-46b9-a42a-9bfc80806c88>
 
 这个链接目前只有作者本人能打开。
