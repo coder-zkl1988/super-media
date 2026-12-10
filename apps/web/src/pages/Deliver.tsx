@@ -21,6 +21,7 @@ import {
 } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState, type ExportRecord } from "../api";
 import { ErrorNote, Num, Seg } from "../ui";
+import { renderMotion } from "../motionRender";
 import { voicesOf } from "./Audio";
 import { ExportRow, Versions, fmt, renderText } from "./Edit";
 import { Stage, type Playback } from "./Finish";
@@ -120,27 +121,7 @@ function MotionPanel({ timeline, play, special }: { timeline: Timeline; state: A
   }, [t, blockId, params, brand, seconds, timeline.width, timeline.height]);
 
   /** 一帧一帧画出来，交给本地服务存成带透明通道的视频。 */
-  const render = async () => {
-    await document.fonts.ready;
-    const work = document.createElement("canvas");
-    work.width = timeline.width;
-    work.height = timeline.height;
-    const ctx = work.getContext("2d")!;
-    const total = Math.round(seconds * timeline.fps);
-    const frames: Blob[] = [];
-    for (let i = 0; i < total; i += 1) {
-      ctx.clearRect(0, 0, work.width, work.height);
-      // 第几帧就是第几秒，不看时钟：同样的参数每次渲染出来的帧都一样。
-      drawMotion(ctx as unknown as Pen, blockId, params, brand, work.width, work.height, i / timeline.fps, seconds);
-      frames.push(await new Promise<Blob>((resolve, reject) => work.toBlob((b) => (b ? resolve(b) : reject(new Error("浏览器没能画出这一帧。"))), "image/png")));
-      if (i % 6 === 0) setProgress(`正在画第 ${i + 1} / ${total} 帧`);
-    }
-    setProgress("正在存成视频…");
-    const res = await fetch(`/api/motion/render?fps=${timeline.fps}`, { method: "POST", body: new Blob(frames) });
-    const data = (await res.json()) as { url?: string; seconds?: number; error?: string };
-    if (!res.ok || !data.url) throw new Error(data.error ?? "动效没能存成视频。");
-    return { url: data.url, seconds: data.seconds! };
-  };
+  const render = () => renderMotion({ block: blockId, params, brand, width: timeline.width, height: timeline.height, fps: timeline.fps, seconds, onProgress: setProgress });
 
   const add = () =>
     action.run(async () => {

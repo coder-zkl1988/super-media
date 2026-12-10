@@ -556,3 +556,34 @@ textarea.input.raw-edit { height: 180px; padding: 8px 10px; font-family: ui-mono
 .tag.status-waiting { background: var(--amber-tint); color: var(--amber); }
 .tag.status-shooting { background: var(--ink); color: var(--lime); }
 .tag.status-draft { background: var(--surface-2); }
+
+/* 第 31 阶段：剧本的改句子和代写、镜头表的表格和胶片条 */
+.suggestion { display: flex; flex-direction: column; gap: 4px; margin: 4px 0 8px; padding: 8px 10px; border-left: 3px solid var(--amber); border-radius: 8px; background: var(--amber-tint); }
+.suggestion del { color: var(--text-muted, #8c8c8c); text-decoration: line-through; }
+.suggestion ins { text-decoration: none; font-weight: 500; }
+.write-panel { padding: 10px 12px; gap: 8px; background: var(--surface); }
+.write-panel summary { cursor: pointer; }
+.shot-table-wrap { display: flex; flex-direction: column; gap: 6px; overflow-x: auto; }
+.shot-table { width: 100%; border-collapse: collapse; font-size: 13px; background: var(--card); border-radius: 12px; }
+.shot-table th { text-align: left; font-weight: 500; color: var(--text-body); padding: 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.shot-table td { padding: 8px; border-bottom: 1px solid var(--divider); vertical-align: top; }
+.shot-table tbody tr:not(.scene-row) { cursor: pointer; }
+.shot-table tbody tr:not(.scene-row):hover, .shot-table tr.open { background: var(--surface); }
+.shot-table .scene-row td { background: var(--surface-2); font-weight: 600; font-size: 12.5px; }
+.shot-table .frame-cell { width: 120px; }
+.shot-table .frame-cell .shot { width: 112px; aspect-ratio: 16 / 9; border-radius: 6px; object-fit: cover; font-size: 11px; }
+.link-button { border: none; background: none; padding: 0; font: inherit; color: inherit; text-decoration: underline; cursor: pointer; }
+.column-picker { position: relative; }
+.column-picker summary { list-style: none; }
+.column-picker summary::-webkit-details-marker { display: none; }
+.film-strip { display: flex; align-items: flex-start; gap: 4px; overflow-x: auto; padding: 6px; border-radius: 10px; background: var(--ink); }
+.film-frame { flex: none; display: flex; flex-direction: column; gap: 4px; padding: 4px; border: 2px solid transparent; border-radius: 6px; background: #1f1f1f; color: #fff; font: inherit; text-align: left; cursor: pointer; }
+.film-frame.on { border-color: var(--lime); }
+.film-frame .shot { width: 100%; aspect-ratio: 16 / 9; border-radius: 4px; object-fit: cover; background: #2a2a2a; color: #8c8c8c; font-size: 11px; }
+.film-frame .meta { color: #bfbfbf; }
+.new-objects { display: flex; flex-wrap: wrap; gap: 6px; }
+.new-objects.compact { margin-top: 4px; }
+.candidates { display: flex; gap: 4px; flex-wrap: wrap; }
+.candidates button { width: 44px; padding: 0; border: 2px solid transparent; border-radius: 6px; background: none; cursor: pointer; overflow: hidden; }
+.candidates button.on { border-color: var(--ink); }
+.candidates img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: cover; }

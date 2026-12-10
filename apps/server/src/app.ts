@@ -4,6 +4,7 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "
 import { basename, extname, join, resolve } from "node:path";
 import { BUNDLE_LIMIT, exportProject, importProject } from "./bundle";
 import { readJson } from "./web";
+import { mergeAssetFields } from "@super-media/core";
 import {
   MODES_BY_CATEGORY,
   PROJECT_STATUS,
@@ -152,6 +153,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     canvasRuns: canvases.runningGroups,
     /** 哪些画布现在可以撤销。 */
     canvasUndo: store.data.canvases.filter((c) => canvases.canUndo(c.id)).map((c) => c.id),
+    scriptUndo: story.undoable(),
     /** 助手会用哪个对话模型。没有能调工具的就是 null。 */
     assistantModelId: chats.pickModel()?.id ?? null,
   });
@@ -882,6 +884,41 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     saved();
     return a;
   });
+  /**
+   * 合并两个资产（同一类的）：留下 keep，drop 的图、标签、造型并进来，用到 drop 的地方都改成 keep
+   * （剧本里认出来的对象、镜头选的造型、生成任务引用的资产、角色绑的音色），然后把 drop 放进回收站。
+   */
+  on("POST", "/api/assets/merge", ({ body }) => {
+    const input = asObject(body);
+    const keep = asset(text(input.keep));
+    const drop = asset(text(input.drop));
+    if (keep.id === drop.id) throw new RequestError("选了同一个资产。");
+    if (keep.deletedAt || drop.deletedAt) throw new RequestError("回收站里的资产不能合并。");
+    if (keep.kind !== drop.kind) throw new RequestError("只能合并同一类的资产。");
+    Object.assign(keep, mergeAssetFields(keep, drop));
+    if (!keep.looks) delete keep.looks;
+    if (!keep.voiceRef) delete keep.voiceRef;
+    let moved = 0;
+    const swapLooks = (looks: Record<string, string> | undefined) => {
+      if (!looks || !(drop.id in looks)) return looks;
+      const { [drop.id]: look, ...rest } = looks;
+      return keep.id in rest ? rest : { ...rest, [keep.id]: look! };
+    };
+    for (const script of store.data.scripts) {
+      for (const o of script.objects) if (o.assetId === drop.id) (o.assetId = keep.id), (moved += 1);
+      for (const shot of script.shots) if (shot.looks && drop.id in shot.looks) (shot.looks = swapLooks(shot.looks)), (moved += 1);
+    }
+    for (const task of tasks.tasks) {
+      const r = task.request;
+      if (r.assetIds?.includes(drop.id)) (r.assetIds = [...new Set(r.assetIds.map((x) => (x === drop.id ? keep.id : x)))]), (moved += 1);
+      if (r.looks && drop.id in r.looks) r.looks = swapLooks(r.looks);
+    }
+    for (const other of store.data.assets) if (other.voiceRef === drop.id) (other.voiceRef = keep.id), (moved += 1);
+    drop.deletedAt = new Date().toISOString();
+    drop.tags = [...new Set([...drop.tags, `并进了 ${keep.code}`])];
+    saved();
+    return { keep, moved };
+  });
   on("DELETE", "/api/assets/:id", ({ params }) => {
     const a = asset(params.id!);
     if (!a.deletedAt) throw new RequestError("先放进回收站，再彻底删除。");
@@ -935,17 +972,33 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
 
   // ---- 剧本和分镜 ----
 
-  on("POST", "/api/scripts", ({ body }) => story.create(text(asObject(body).projectId), text(asObject(body).title), typeof asObject(body).text === "string" ? (asObject(body).text as string) : ""));
+  on("POST", "/api/scripts", ({ body }) => story.create(text(asObject(body).projectId), text(asObject(body).title), typeof asObject(body).text === "string" ? (asObject(body).text as string) : "", asObject(body).episode === true));
   on("PATCH", "/api/scripts/:id", ({ params, body }) => {
     const input = asObject(body);
-    return story.update(params.id!, { title: text(input.title) || undefined, text: typeof input.text === "string" ? input.text : undefined, ratio: text(input.ratio) || undefined });
+    return story.update(params.id!, { title: text(input.title) || undefined, text: typeof input.text === "string" ? input.text : undefined, ratio: text(input.ratio) || undefined, outline: typeof input.outline === "string" ? input.outline : undefined, episode: "episode" in input ? input.episode : undefined });
   });
+  on("POST", "/api/scripts/:id/undo", ({ params }) => story.undo(params.id!));
+  on("POST", "/api/scripts/:id/versions", ({ params, body }) => story.saveVersion(params.id!, text(asObject(body).name)));
+  on("POST", "/api/scripts/:id/versions/:version/restore", ({ params }) => story.restoreVersion(params.id!, params.version!));
+  on("DELETE", "/api/scripts/:id/versions/:version", ({ params }) => story.removeVersion(params.id!, params.version!));
+  on("POST", "/api/scripts/:id/write", ({ params, body }) => {
+    const input = asObject(body);
+    return story.write(params.id!, text(input.how), typeof input.brief === "string" ? input.brief : "", text(input.referenceId) || undefined);
+  });
+  on("POST", "/api/scripts/:id/suggest", ({ params, body }) => story.suggest(params.id!, text(asObject(body).ask)));
+  on("POST", "/api/scripts/:id/suggestions/:suggestion", ({ params, body }) => story.suggestion(params.id!, params.suggestion!, text(asObject(body).action)));
+  on("POST", "/api/scripts/:id/continuity", ({ params, body }) => story.continuity(params.id!, asObject(body).useModel !== false));
+  on("POST", "/api/scripts/:id/shots/:shot/transition", ({ params, body }) => story.addTransition(params.id!, params.shot!, text(asObject(body).note)));
   on("DELETE", "/api/scripts/:id", ({ params }) => (story.remove(params.id!), { ok: true }));
   on("POST", "/api/scripts/:id/divide", ({ params }) => story.divide(params.id!));
   on("POST", "/api/scripts/:id/extract", ({ params }) => story.extract(params.id!));
   on("POST", "/api/scripts/:id/scenes", ({ params, body }) => story.sceneOp(params.id!, asObject(body)));
   on("POST", "/api/scripts/:id/objects/:object", ({ params, body }) => story.objectAction(params.id!, params.object!, text(asObject(body).action), text(asObject(body).assetId) || undefined));
-  on("POST", "/api/scripts/:id/scenes/:scene/shots", ({ params, body }) => (asObject(body).blank === true ? story.addShot(params.id!, params.scene!) : story.planShots(params.id!, params.scene!)));
+  on("POST", "/api/scripts/:id/scenes/:scene/shots", ({ params, body }) => {
+    const input = asObject(body);
+    if (text(input.motion)) return story.addMotionShot(params.id!, params.scene!, text(input.motion));
+    return input.blank === true ? story.addShot(params.id!, params.scene!) : story.planShots(params.id!, params.scene!);
+  });
   on("PATCH", "/api/scripts/:id/shots/:shot", ({ params, body }) => story.patchShot(params.id!, params.shot!, asObject(body)));
   on("DELETE", "/api/scripts/:id/shots/:shot", ({ params }) => story.removeShot(params.id!, params.shot!));
   on("POST", "/api/scripts/:id/shots/:shot/keyframe", ({ params, body }) => story.keyframe(params.id!, params.shot!, typeof asObject(body).count === "number" ? (asObject(body).count as number) : 1));

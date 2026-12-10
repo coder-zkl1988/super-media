@@ -91,6 +91,38 @@ export interface Shot {
   /** 这个镜头里出场的角色各穿哪套造型：资产编号 → 造型编号。 */
   looks?: Record<string, string>;
   review?: ShotReview;
+  /** 特别的镜头：为了衔接加的过渡镜头，或者一个动效块（标题、字幕卡、片尾这类，不出关键帧，在浏览器里画）。 */
+  kind?: "transition" | "motion";
+  /** 动效块镜头的内容。url 是渲染好的带透明通道的视频，没渲染就没有。 */
+  motion?: { block: string; params: Record<string, string | number>; url?: string; seconds?: number };
+}
+
+/** 存下来的一版：原文、划场和镜头。认出来的对象和资产有关，不跟着版本走。 */
+export interface ScriptVersion {
+  id: string;
+  name: string;
+  at: string;
+  text: string;
+  scenes: Scene[];
+  shots: Shot[];
+}
+
+/** 智能体想改的一句：原文里一字不差的一句，改成什么，为什么。接受了才改原文。 */
+export interface Suggestion {
+  id: string;
+  from: string;
+  to: string;
+  reason: string;
+  at: string;
+}
+
+/** 连贯性检查的一条：第几个镜头到第几个镜头之间（从 1 数），哪里没交代。 */
+export interface ContinuityFinding {
+  from: number;
+  to: number;
+  problem: string;
+  /** rule：程序按规则查出来的；model：对话模型看了镜头表说的。 */
+  source: "rule" | "model";
 }
 
 export interface Script {
@@ -108,6 +140,16 @@ export interface Script {
   working?: string;
   /** 上一次让模型干活没成的原因。 */
   error?: { message: string; raw?: string };
+  /** 第几集。没有就是不分集的一份剧本。 */
+  episode?: number;
+  /** 这一集的大纲。 */
+  outline?: string;
+  /** 存下来的版本，旧的在前，最多 30 个。 */
+  versions?: ScriptVersion[];
+  /** 智能体想改的句子，等用户接受或撤回。 */
+  suggestions?: Suggestion[];
+  /** 最近一次连贯性检查。镜头改了以后不自动重查。 */
+  continuity?: { at: string; findings: ContinuityFinding[]; model?: string; note?: string };
   createdAt: string;
   updatedAt: string;
 }
@@ -384,7 +426,9 @@ export function readReview(reply: string, acceptance: string[]): Pick<ShotReview
 }
 
 /** 一个镜头现在到哪一步了，给界面和筛选用。 */
-export function shotState(shot: Shot, statusOf: (taskId: string) => string | undefined): "没出图" | "生成中" | "等你确认" | "没成功" | "没过" | "待审" | "已就绪" {
+export function shotState(shot: Shot, statusOf: (taskId: string) => string | undefined): "没出图" | "生成中" | "等你确认" | "没成功" | "没过" | "待审" | "已就绪" | "待渲染" {
+  // 动效块镜头不出关键帧，渲染好了就能用。
+  if (shot.kind === "motion") return shot.motion?.url ? "已就绪" : "待渲染";
   if (!shot.keyframeTaskId) return "没出图";
   const status = statusOf(shot.keyframeTaskId);
   if (status === "queued" || status === "running") return "生成中";

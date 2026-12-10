@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router";
-import { OBJECT_KIND_LABEL, paragraphs, type Scene, type Script, type StoryObject } from "@super-media/core";
+import { OBJECT_KIND_LABEL, WRITE_HOW, paragraphs, scriptLabel, suggestionScene, unsavedChanges, type Scene, type Script, type StoryObject, type Suggestion, type WriteHow } from "@super-media/core";
 import { call, useAction, useApp, type AppState } from "../api";
 import { Empty, ErrorNote, Icon, Num, Seg } from "../ui";
 
@@ -49,27 +49,35 @@ export function Scenes() {
   const { scripts, script, pick } = useScript();
   const action = useAction();
   if (!state || !project) return <main className="lab" aria-busy="true" />;
-  const create = () => action.run(async () => pick((await call<Script>("POST", "/api/scripts", { projectId: project.id, title: "", text: "" })).id));
+  const create = (episode = false) => action.run(async () => pick((await call<Script>("POST", "/api/scripts", { projectId: project.id, title: "", text: "", episode })).id));
+  const episodes = scripts.filter((s) => s.episode).sort((a, b) => a.episode! - b.episode!);
+  const loose = scripts.filter((s) => !s.episode);
 
   return (
     <main className="lab">
       <aside className="card sessions" aria-label="剧本列表">
-        <button type="button" className="btn" onClick={() => void create()} disabled={action.busy}>
-          <Icon name="plus" size={14} />
-          新剧本
-        </button>
+        <div className="row" style={{ gap: 6 }}>
+          <button type="button" className="btn" style={{ flex: 1 }} onClick={() => void create(true)} disabled={action.busy} title="新建一份剧本，当成这个项目的下一集">
+            <Icon name="plus" size={14} />
+            加一集
+          </button>
+          <button type="button" className="btn quiet" onClick={() => void create()} disabled={action.busy} title="不分集的一份剧本，比如一条广告">
+            单独一份
+          </button>
+        </div>
+        {episodes.length > 0 && <span className="meta">共 {episodes.length} 集</span>}
         <div className="navlist">
-          {scripts.map((s) => (
-            <button key={s.id} type="button" aria-pressed={s === script} onClick={() => pick(s.id)}>
-              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{s.title}</span>
-              <Num>{s.scenes.length}</Num>
+          {[...episodes, ...loose].map((s) => (
+            <button key={s.id} type="button" aria-pressed={s === script} onClick={() => pick(s.id)} title={s.outline ? `大纲：${s.outline}` : undefined}>
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{scriptLabel(s)}</span>
+              <span className="meta">{s.scenes.length ? `${s.scenes.length} 场` : ""}</span>
             </button>
           ))}
         </div>
         {scripts.length === 0 && <p className="meta">这个项目里还没有剧本。</p>}
         <ErrorNote error={action.error} />
         <p className="meta" style={{ marginTop: "auto" }}>
-          一份剧本可以是一集、一条广告或者一段文案。让智能体代写剧本、照参考片拉片放在第 9 阶段。
+          一集是一份剧本，有自己的大纲、划场和镜头表。不分集的（一条广告、一段文案）点“单独一份”。
         </p>
       </aside>
       {script ? (
@@ -78,9 +86,14 @@ export function Scenes() {
         <section className="card" style={{ flex: "999 1 480px", alignItems: "flex-start" }}>
           <h1 className="title-xl">从一段文字开始</h1>
           <p className="muted">把剧本、文案或者一段故事贴进来。程序会把它划成场、拆成镜头，认出里面要保持一致的角色和道具，每个镜头都对得上原文的出处。</p>
-          <button type="button" className="btn primary" onClick={() => void create()} disabled={action.busy}>
-            新建一份剧本
-          </button>
+          <div className="row">
+            <button type="button" className="btn primary" onClick={() => void create(true)} disabled={action.busy}>
+              从第 1 集开始
+            </button>
+            <button type="button" className="btn" onClick={() => void create()} disabled={action.busy}>
+              单独一份剧本
+            </button>
+          </div>
         </section>
       )}
     </main>
@@ -91,8 +104,14 @@ function Editor({ script, state }: { script: Script; state: AppState }) {
   const [view, setView] = useState<"text" | "scenes">(script.scenes.length ? "scenes" : "text");
   const [title, setTitle] = useState(script.title);
   const [text, setText] = useState(script.text);
+  const [outline, setOutline] = useState(script.outline ?? "");
   useEffect(() => setTitle(script.title), [script.title]);
   useEffect(() => setText(script.text), [script.text]);
+  useEffect(() => setOutline(script.outline ?? ""), [script.outline]);
+  const undo = state.scriptUndo.find((u) => u.id === script.id);
+  const suggestions = script.suggestions ?? [];
+  // 落不到哪一场的改动（还没划场，或者那一句不在任何一场里）放在最上面。
+  const floating = suggestions.filter((s) => !suggestionScene(script.text, script.scenes, s));
   const action = useAction();
   const post = (path: string, body?: unknown) => action.run(() => call("POST", `/api/scripts/${script.id}${path}`, body ?? {}));
   const save = () => action.run(() => call("PATCH", `/api/scripts/${script.id}`, { title, text }));
@@ -116,12 +135,21 @@ function Editor({ script, state }: { script: Script; state: AppState }) {
             ]}
           />
         </div>
+        <div className="field">
+          <label htmlFor={`outline-${script.id}`}>{script.episode ? "本集大纲" : "大纲"}（可不填，让智能体写剧本时会照着写）</label>
+          <textarea id={`outline-${script.id}`} className="input" style={{ height: 52, padding: "8px 12px" }} placeholder="比如：小满在雪山顶等了一夜，等来阿岳，一起看日出。" value={outline} onChange={(e) => setOutline(e.target.value)} onBlur={() => outline !== (script.outline ?? "") && void action.run(() => call("PATCH", `/api/scripts/${script.id}`, { outline }))} />
+        </div>
         <ScriptStatus script={script} />
         <ErrorNote error={action.error} />
-        {!hasChat && <div className="notice warn">划场、认角色、拆镜头都要一个对话模型。还没接的话，可以先把整篇当一场，手动加镜头。</div>}
+        {!hasChat && <div className="notice warn">划场、认角色、拆镜头、让智能体写和改都要一个对话模型。还没接的话，可以先把整篇当一场，手动加镜头。</div>}
+        <Suggest script={script} busy={busy} hasChat={hasChat} />
+        {floating.map((s) => (
+          <SuggestionRow key={s.id} script={script} suggestion={s} />
+        ))}
 
         {view === "text" ? (
           <>
+            <WritePanel script={script} state={state} busy={busy} hasChat={hasChat} />
             <textarea className="input" style={{ flex: 1, minHeight: 360, padding: "12px 14px", fontSize: 14, lineHeight: 1.8 }} aria-label="剧本原文" placeholder={"把剧本贴在这里。一段一行，或者用空行分开。\n\n清晨，雪山顶。云海在脚下翻涌。\n小满从雪坡后探出头，抖了抖耳朵上的雪。"} value={text} onChange={(e) => setText(e.target.value)} />
             <div className="row between">
               <span className="meta">
@@ -157,6 +185,13 @@ function Editor({ script, state }: { script: Script; state: AppState }) {
                 </span>
               </div>
             )}
+            {undo && (
+              <div className="row" style={{ justifyContent: "flex-end" }}>
+                <button type="button" className="btn sm" disabled={busy} onClick={() => void post("/undo")}>
+                  撤销上一步（{undo.label}）
+                </button>
+              </div>
+            )}
             {script.scenes.map((scene, i) => (
               <SceneCard key={scene.id} scene={scene} index={i} script={script} paras={paras} busy={busy} hasChat={hasChat} post={post} />
             ))}
@@ -178,7 +213,9 @@ function Editor({ script, state }: { script: Script; state: AppState }) {
         </button>
       </section>
 
-      <aside className="card side-panel" aria-label="从原文里认出来的">
+      <aside className="col side-panel" style={{ gap: 12 }}>
+      <Versions script={script} busy={busy} />
+      <section className="card" aria-label="从原文里认出来的">
         <div className="card-head">
           <h2>从原文里认出来的</h2>
           <button type="button" className="btn sm" disabled={busy || !hasChat || !script.text.trim()} onClick={() => void post("/extract")}>
@@ -195,6 +232,7 @@ function Editor({ script, state }: { script: Script; state: AppState }) {
             去给角色定长相
           </Link>
         )}
+      </section>
       </aside>
     </>
   );
@@ -236,6 +274,11 @@ function SceneCard({ scene, index, script, paras, busy, hasChat, post }: { scene
               </button>
             )}
             <p className="para">{p}</p>
+            {(script.suggestions ?? [])
+              .filter((s) => p.includes(s.from) && suggestionScene(script.text, script.scenes, s) === scene.id && paras.findIndex((x) => x.includes(s.from)) === scene.start + i)
+              .map((s) => (
+                <SuggestionRow key={s.id} script={script} suggestion={s} />
+              ))}
           </div>
         ))}
       </div>
@@ -311,5 +354,144 @@ function ObjectRow({ object, state, post }: { object: StoryObject; state: AppSta
       {object.look && <span className="muted">样子：{object.look}</span>}
       {object.status === "adopted" && asset && !asset.images[0] && object.kind === "character" && <span className="meta">还没有定妆照，生成时只能靠文字设定保持一致。</span>}
     </div>
+  );
+}
+
+/** 智能体想改的一句：原来的划掉，新的写在下面，接受或撤回。 */
+function SuggestionRow({ script, suggestion }: { script: Script; suggestion: Suggestion }) {
+  const action = useAction();
+  const act = (what: "accept" | "reject") => void action.run(() => call("POST", `/api/scripts/${script.id}/suggestions/${suggestion.id}`, { action: what }));
+  return (
+    <div className="suggestion" role="group" aria-label="智能体想改这一句">
+      <span className="meta">智能体想改这一句{suggestion.reason ? `：${suggestion.reason}` : ""}</span>
+      <del>{suggestion.from}</del>
+      <ins>{suggestion.to}</ins>
+      <div className="row" style={{ gap: 6 }}>
+        <button type="button" className="btn sm primary" disabled={action.busy || !!script.working} onClick={() => act("accept")}>
+          接受
+        </button>
+        <button type="button" className="btn sm" disabled={action.busy || !!script.working} onClick={() => act("reject")}>
+          撤回
+        </button>
+      </div>
+      <ErrorNote error={action.error} />
+    </div>
+  );
+}
+
+/** 让智能体按一句要求改几句话。改动不会直接写进原文，先一条一条标出来。 */
+function Suggest({ script, busy, hasChat }: { script: Script; busy: boolean; hasChat: boolean }) {
+  const [ask, setAsk] = useState("");
+  const action = useAction();
+  if (!script.text.trim()) return null;
+  return (
+    <form
+      className="row"
+      style={{ gap: 6 }}
+      onSubmit={(e) => {
+        e.preventDefault();
+        void action.run(async () => (await call("POST", `/api/scripts/${script.id}/suggest`, { ask }), setAsk("")));
+      }}
+    >
+      <label htmlFor={`ask-${script.id}`} className="sr">
+        想怎么改
+      </label>
+      <input id={`ask-${script.id}`} className="input" style={{ flex: 1, height: 34 }} placeholder="让智能体改几句，比如：动作写得更有画面感；台词更口语" value={ask} onChange={(e) => setAsk(e.target.value)} />
+      <button type="submit" className="btn sm" disabled={!ask.trim() || busy || !hasChat || action.busy}>
+        让智能体改
+      </button>
+      {(script.suggestions?.length ?? 0) > 0 && <span className="meta">{script.suggestions!.length} 处等你看</span>}
+      <ErrorNote error={action.error} />
+    </form>
+  );
+}
+
+/** 让智能体写一份剧本：原创、故事改编、照参考片拉片。原文不是空的会先存成一版。 */
+function WritePanel({ script, state, busy, hasChat }: { script: Script; state: AppState; busy: boolean; hasChat: boolean }) {
+  const [how, setHow] = useState<WriteHow>("original");
+  const [brief, setBrief] = useState("");
+  const [referenceId, setReferenceId] = useState("");
+  const action = useAction();
+  const references = state.references.filter((r) => r.projectId === script.projectId && r.status === "done");
+  const ready = how === "adapt" ? brief.trim().length >= 20 : how === "reference" ? !!referenceId : !!brief.trim() || !!script.outline?.trim();
+  return (
+    <details className="card write-panel" open={!script.text.trim()}>
+      <summary className="name">让智能体写</summary>
+      <Seg label="怎么写" value={how} onChange={setHow} options={WRITE_HOW.map((w) => ({ value: w.id, label: w.label, title: w.hint }))} />
+      {how === "reference" && (
+        <label className="pill" style={{ alignSelf: "flex-start" }}>
+          参考片
+          <select value={referenceId} onChange={(e) => setReferenceId(e.target.value)}>
+            <option value="">选一条拆好的</option>
+            {references.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.name}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {how === "reference" && references.length === 0 && (
+        <span className="meta">
+          这个项目里还没有拆好的参考片，先去 <Link to="/director/reference">导演 · 拆参考片</Link> 拆一条。
+        </span>
+      )}
+      <label htmlFor={`brief-${script.id}`} className="sr">
+        {how === "adapt" ? "故事原文" : "要求"}
+      </label>
+      <textarea
+        id={`brief-${script.id}`}
+        className="input"
+        style={{ height: how === "adapt" ? 140 : 64, padding: "8px 12px" }}
+        placeholder={how === "adapt" ? "把故事贴进来，会改成一段一个画面、对白单独一行的剧本" : how === "reference" ? "还想要什么（可不填）：主角是谁、在哪、多长" : "写什么（大纲写了就可以不填）：主角、地点、想让人看完有什么感觉、多长"}
+        value={brief}
+        onChange={(e) => setBrief(e.target.value)}
+      />
+      <div className="row between">
+        <span className="meta">{script.text.trim() ? "写好会换掉现在的原文和划场；现在的会先存成一版，在“版本”里能恢复。" : "写好会放进原文，之后照常划场、拆镜头。"}</span>
+        <button type="button" className="btn primary sm" disabled={!ready || busy || !hasChat || action.busy} onClick={() => void action.run(() => call("POST", `/api/scripts/${script.id}/write`, { how, brief, referenceId }))}>
+          写
+        </button>
+      </div>
+      <ErrorNote error={action.error} />
+    </details>
+  );
+}
+
+/** 版本：现在有几处改动没存，存成新版本，恢复到哪一版。 */
+function Versions({ script, busy }: { script: Script; busy: boolean }) {
+  const action = useAction();
+  const versions = [...(script.versions ?? [])].reverse();
+  const changes = unsavedChanges(script);
+  return (
+    <section className="card" aria-labelledby={`ver-${script.id}`}>
+      <div className="card-head">
+        <h2 id={`ver-${script.id}`}>版本</h2>
+        <button type="button" className="btn sm" disabled={busy || action.busy || (versions.length > 0 && changes === 0)} onClick={() => void action.run(() => call("POST", `/api/scripts/${script.id}/versions`, { name: "" }))}>
+          保存为新版本
+        </button>
+      </div>
+      <span className="meta">现在 · {versions.length === 0 ? "还没存过版本" : changes ? `有 ${changes} 处改动没保存` : "和最新一版一样"}</span>
+      {versions.slice(0, 8).map((v) => (
+        <div key={v.id} className="row between" style={{ gap: 6 }}>
+          <span className="stack" style={{ gap: 0, minWidth: 0 }}>
+            <span className="name">{v.name}</span>
+            <span className="meta">
+              {new Date(v.at).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })} · {v.scenes.length} 场 · {v.shots.length} 个镜头
+            </span>
+          </span>
+          <span className="row" style={{ gap: 4 }}>
+            <button type="button" className="btn quiet sm" disabled={busy || action.busy} onClick={() => window.confirm(`恢复到“${v.name}”？现在的样子会先自动存一版。`) && void action.run(() => call("POST", `/api/scripts/${script.id}/versions/${v.id}/restore`))}>
+              恢复
+            </button>
+            <button type="button" className="btn quiet sm" aria-label={`删掉版本 ${v.name}`} disabled={action.busy} onClick={() => window.confirm(`删掉版本“${v.name}”？`) && void action.run(() => call("DELETE", `/api/scripts/${script.id}/versions/${v.id}`))}>
+              删
+            </button>
+          </span>
+        </div>
+      ))}
+      {versions.length > 8 && <span className="meta">还有 {versions.length - 8} 个更早的版本。</span>}
+      <ErrorNote error={action.error} />
+    </section>
   );
 }
