@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { RAMP_PRESETS, maskCenterAt, speedAtSource, LOOKS, TimelineError, applyTimelineOps, cutOps, findFillers, findPauses, gradeFilters, readTranscription, subtitleLines, toSrt, trackFilters, wordsInClip, describeTimeline, describeTimelineOps, beatTimes, findBeats, toneCurve, adjustmentsAt, localAt, maskSizeAt, sourceAt, sourceUsed, speedAt, emptyTimeline, keyExpr, normalizeTimelineOps, renderPlan, renderSize, timelineDuration, valueAt, visibleAt, type Timeline } from "../src/index";
+import { NO_GRADE, RAMP_PRESETS, curveAt, gradeTables, isGraded, maskCenterAt, speedAtSource, LOOKS, TimelineError, applyTimelineOps, cutOps, findFillers, findPauses, gradeFilters, readTranscription, subtitleLines, toSrt, trackFilters, wordsInClip, describeTimeline, describeTimelineOps, beatTimes, findBeats, toneCurve, adjustmentsAt, localAt, maskSizeAt, sourceAt, sourceUsed, speedAt, emptyTimeline, keyExpr, normalizeTimelineOps, renderPlan, renderSize, timelineDuration, valueAt, visibleAt, type Timeline } from "../src/index";
 
 const NOW = "2026-01-01T00:00:00.000Z";
 let seq = 0;
@@ -441,4 +441,51 @@ test("蒙版能挪：中心存下来，做了关键帧就跟着动，都写进�
   // 剪掉开头一秒：关键帧跟着往前挪。
   t = run(t, [{ type: "trim_clip", id: "a", edge: "start", to: 1 }]);
   assert.deepEqual(t.clips[0]!.keys.maskX!.map((k) => k.t), [0, 3]);
+});
+
+test("色轮和曲线：按通道算的查找表；暗部轮只动暗的地方，亮部轮只动亮的地方；导出成三条曲线", () => {
+  const near = (a: number, b: number, eps = 0.002) => assert.ok(Math.abs(a - b) < eps, `${a} ≈ ${b}`);
+  // 暗部往蓝偏：黑的地方蓝通道抬起来，红绿压下去（到 0 为止）；白的地方不动。
+  const cold = gradeTables({ ...NO_GRADE, wheels: { shadows: { hue: 240, amount: 1 } } })!;
+  near(cold.b[0]!, 0.15);
+  assert.deepEqual([cold.r[0], cold.g[0]], [0, 0]);
+  assert.deepEqual([cold.r[16], cold.g[16], cold.b[16]], [1, 1, 1]);
+  // 亮部往橙偏：亮的地方红多蓝少；黑的地方不动。
+  const warm = gradeTables({ ...NO_GRADE, wheels: { highs: { hue: 30, amount: 1 } } })!;
+  near(warm.r[8]!, 0.5 * (1 + 0.25 * Math.cos(Math.PI / 6)));
+  near(warm.b[8]!, 0.5 * (1 + 0.25 * Math.cos((-210 * Math.PI) / 180)));
+  near(warm.g[8]!, 0.5);
+  assert.deepEqual([warm.r[0], warm.g[0], warm.b[0]], [0, 0, 0]);
+  // 中间调轮两头不动。
+  const mid = gradeTables({ ...NO_GRADE, wheels: { mids: { hue: 120, amount: 0.5 } } })!;
+  assert.deepEqual([mid.g[0], mid.g[16]], [0, 1]);
+  assert.ok(mid.g[8]! > 0.55 && mid.r[8]! < 0.5);
+
+  // 曲线：单调插值，不会在两个点之间鼓出去。
+  const pts = [{ x: 0, y: 0 }, { x: 0.5, y: 0.9 }, { x: 1, y: 1 }];
+  let last = -1;
+  for (let i = 0; i <= 100; i += 1) {
+    const v = curveAt(pts, i / 100);
+    assert.ok(v >= last - 1e-9 && v <= 1 + 1e-9, `第 ${i} 个点 ${v}`);
+    last = v;
+  }
+  near(curveAt(pts, 0.5), 0.9);
+
+  // 读的时候：排好序、补上两头、原样的直线不存、太多的点不要。
+  let t = run(blank(), [video("a")]);
+  t = run(t, [{ type: "update_clip", id: "a", color: { curves: { r: [{ x: 0.5, y: 0.65 }, { x: 0.25, y: 0.3 }], g: [{ x: 0, y: 0 }, { x: 1, y: 1 }] }, wheels: { highs: { hue: 390, amount: 2 }, mids: { hue: 10, amount: 0 } } } }]);
+  const color = t.clips[0]!.color!;
+  assert.deepEqual(color.curves, { r: [{ x: 0, y: 0 }, { x: 0.25, y: 0.3 }, { x: 0.5, y: 0.65 }, { x: 1, y: 1 }] });
+  assert.deepEqual(color.wheels, { highs: { hue: 30, amount: 1 } });
+  assert.ok(isGraded(color));
+  assert.throws(() => run(t, [{ type: "update_clip", id: "a", color: { curves: { all: Array.from({ length: 13 }, (_, i) => ({ x: i / 12, y: i / 12 })) } } }]), /最多 12 个点/);
+
+  const graph = (x: Timeline) => {
+    const plan = renderPlan(x, (s) => s, "out.mp4", { width: 1280, height: 720, fps: 24 });
+    return plan.args[plan.args.indexOf("-filter_complex") + 1]!;
+  };
+  assert.match(graph(t), /curves=r='0\/0 0\.063\/[\d.]+ [^']*1\/1':g='0\/0 [^']*':b='0\/0 [^']*'/);
+  // 只动了分区明暗：还是原来那条五个点的曲线。
+  t = run(t, [{ type: "update_clip", id: "a", color: { shadows: 0.5 } }]);
+  assert.match(graph(t), /curves=all='0\/0\.06 /);
 });

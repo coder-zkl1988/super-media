@@ -24,10 +24,33 @@ export interface Grade {
   shadows?: number;
   mids?: number;
   highs?: number;
+  /** 色轮：暗部、中间调、亮部分别往哪个颜色偏、偏多少。 */
+  wheels?: Wheels;
+  /** 自己拖点的曲线：一条管亮度（三个通道一起），另外三条分别管红绿蓝。 */
+  curves?: Curves;
 }
+
+/** 色轮上的一点：hue 是往哪个颜色偏（度，0 红、120 绿、240 蓝），amount 是偏多少（0 到 1）。 */
+export interface WheelShift {
+  hue: number;
+  amount: number;
+}
+export type Wheels = Partial<Record<"shadows" | "mids" | "highs", WheelShift>>;
+export const WHEEL_KEYS: Array<"shadows" | "mids" | "highs"> = ["shadows", "mids", "highs"];
+export const WHEEL_LABEL: Record<"shadows" | "mids" | "highs", string> = { shadows: "暗部", mids: "中间调", highs: "亮部" };
+
+/** 曲线上的一个点：输入 x 的亮度变成 y（都是 0 到 1）。 */
+export interface CurvePoint {
+  x: number;
+  y: number;
+}
+export type CurveChannel = "all" | "r" | "g" | "b";
+export type Curves = Partial<Record<CurveChannel, CurvePoint[]>>;
+export const CURVE_CHANNELS: CurveChannel[] = ["all", "r", "g", "b"];
+export const CURVE_LABEL: Record<CurveChannel, string> = { all: "亮度", r: "红", g: "绿", b: "蓝" };
 export const GRADE_KEYS: Array<"exposure" | "contrast" | "saturation" | "temperature" | "tint"> = ["exposure", "contrast", "saturation", "temperature", "tint"];
 export const TONE_KEYS: Array<"shadows" | "mids" | "highs"> = ["shadows", "mids", "highs"];
-export const GRADE_LABEL: Record<keyof Grade, string> = { exposure: "曝光", contrast: "对比", saturation: "饱和", temperature: "色温", tint: "色调", shadows: "暗部", mids: "中间调", highs: "亮部" };
+export const GRADE_LABEL: Record<(typeof GRADE_KEYS)[number] | (typeof TONE_KEYS)[number], string> = { exposure: "曝光", contrast: "对比", saturation: "饱和", temperature: "色温", tint: "色调", shadows: "暗部", mids: "中间调", highs: "亮部" };
 /**
  * 分区明暗对应的曲线：输入 0、0.25、0.5、0.75、1 这五个亮度各变成多少。没动就是 null。
  * 导出和预览用的是同一组点（导出是平滑曲线，预览是折线，中间会差一点点）。
@@ -39,6 +62,90 @@ export function toneCurve(grade: Grade | undefined): number[] | null {
   return [c(s * 0.12), c(0.25 + s * 0.12 + m * 0.05), c(0.5 + m * 0.15), c(0.75 + h * 0.12 + m * 0.05), c(1 + h * 0.12)];
 }
 export const NO_GRADE: Grade = { exposure: 0, contrast: 0, saturation: 0, temperature: 0, tint: 0 };
+
+/**
+ * 色轮的做法和常见调色软件的“提升、伽马、增益”一样，按通道算：
+ * 暗部轮 out = in + lift·(1−in)（只动暗的地方），中间调轮 out = in^e^(−gamma)（两头不动、中间动），
+ * 亮部轮 out = in·(1+gain)（越亮动得越多）。每个通道的 lift、gamma、gain 由色轮的方向决定：
+ * 往哪个颜色偏，那个通道加、对面的通道减，三个加起来是零，所以整体亮度大致不变。
+ */
+const WHEEL_STRENGTH = { shadows: 0.15, mids: 0.35, highs: 0.25 };
+function wheelShift(w: WheelShift | undefined, channel: 0 | 1 | 2, strength: number): number {
+  return w && w.amount > 0 ? w.amount * strength * Math.cos(((w.hue - 120 * channel) * Math.PI) / 180) : 0;
+}
+
+/** 曲线上任一点的值：单调的三次插值（不会在两个点之间鼓出去），点外面的按最近的端点。 */
+export function curveAt(points: CurvePoint[], x: number): number {
+  const p = points;
+  if (p.length === 0) return x;
+  if (x <= p[0]!.x) return p[0]!.y;
+  if (x >= p[p.length - 1]!.x) return p[p.length - 1]!.y;
+  const d = p.slice(1).map((q, i) => (q.y - p[i]!.y) / (q.x - p[i]!.x));
+  const m = p.map((_, i) => (i === 0 ? d[0]! : i === p.length - 1 ? d[i - 1]! : d[i - 1]! * d[i]! <= 0 ? 0 : (d[i - 1]! + d[i]!) / 2));
+  for (let i = 0; i < d.length; i += 1) {
+    if (d[i] === 0) {
+      m[i] = m[i + 1] = 0;
+      continue;
+    }
+    const a = m[i]! / d[i]!;
+    const b = m[i + 1]! / d[i]!;
+    const r = a * a + b * b;
+    if (r > 9) {
+      m[i] = (3 * a * d[i]!) / Math.sqrt(r);
+      m[i + 1] = (3 * b * d[i]!) / Math.sqrt(r);
+    }
+  }
+  let i = 0;
+  while (x > p[i + 1]!.x) i += 1;
+  const [a, b] = [p[i]!, p[i + 1]!];
+  const h = b.x - a.x;
+  const t = (x - a.x) / h;
+  return (2 * t ** 3 - 3 * t ** 2 + 1) * a.y + (t ** 3 - 2 * t ** 2 + t) * h * m[i]! + (-2 * t ** 3 + 3 * t ** 2) * b.y + (t ** 3 - t ** 2) * h * m[i + 1]!;
+}
+
+/** 一条曲线是不是原样（过 (0,0) 和 (1,1) 的直线）。 */
+function straight(points: CurvePoint[] | undefined): boolean {
+  return !points || points.every((q) => Math.abs(q.x - q.y) < 0.002);
+}
+
+/** 色轮、分区明暗、自己拖的曲线有没有动过任何一样。 */
+export function hasChannelWork(grade: Grade | undefined): boolean {
+  if (!grade) return false;
+  return WHEEL_KEYS.some((k) => (grade.wheels?.[k]?.amount ?? 0) > 0.001) || CURVE_CHANNELS.some((c) => !straight(grade.curves?.[c])) || toneCurve(grade) !== null;
+}
+
+/**
+ * 色轮、分区明暗和曲线合起来，红绿蓝各一张 17 个点的查找表（输入 0、1/16、…、1 各变成多少）。
+ * 导出时交给 ffmpeg 的 curves，预览里交给浏览器的查找表，用的是同一组数。没动过就是 null。
+ */
+export function gradeTables(grade: Grade | undefined): { r: number[]; g: number[]; b: number[] } | null {
+  if (!grade || !hasChannelWork(grade)) return null;
+  const tone = toneCurve(grade);
+  const lookup5 = (v: number) => {
+    if (!tone) return v;
+    const p = Math.min(0.99999, Math.max(0, v)) * 4;
+    const i = Math.floor(p);
+    return tone[i]! + (tone[i + 1]! - tone[i]!) * (p - i);
+  };
+  const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
+  const channel = (ch: 0 | 1 | 2): number[] =>
+    Array.from({ length: 17 }, (_, i) => {
+      let v = i / 16;
+      const lift = wheelShift(grade.wheels?.shadows, ch, WHEEL_STRENGTH.shadows);
+      const gamma = wheelShift(grade.wheels?.mids, ch, WHEEL_STRENGTH.mids);
+      const gain = wheelShift(grade.wheels?.highs, ch, WHEEL_STRENGTH.highs);
+      v = clamp01(v + lift * (1 - v));
+      v = v <= 0 ? 0 : Math.pow(v, Math.exp(-gamma));
+      v = clamp01(v * (1 + gain));
+      v = clamp01(lookup5(v));
+      const all = grade.curves?.all;
+      if (all && !straight(all)) v = clamp01(curveAt(all, v));
+      const own = grade.curves?.[(["r", "g", "b"] as const)[ch]];
+      if (own && !straight(own)) v = clamp01(curveAt(own, v));
+      return Math.round(v * 10000) / 10000;
+    });
+  return { r: channel(0), g: channel(1), b: channel(2) };
+}
 export const LOOKS: Array<{ id: string; label: string; grade: Grade }> = [
   { id: "film", label: "电影感", grade: { exposure: -0.05, contrast: 0.25, saturation: -0.1, temperature: 0.1, tint: 0 } },
   { id: "teal-orange", label: "青橙", grade: { exposure: 0, contrast: 0.2, saturation: 0.15, temperature: 0.3, tint: -0.1 } },
@@ -48,7 +155,7 @@ export const LOOKS: Array<{ id: string; label: string; grade: Grade }> = [
   { id: "midnight", label: "午夜", grade: { exposure: -0.2, contrast: 0.15, saturation: -0.15, temperature: -0.5, tint: 0 } },
 ];
 export function isGraded(grade: Grade | undefined): grade is Grade {
-  return !!grade && (GRADE_KEYS.some((k) => Math.abs(grade[k]) > 0.001) || toneCurve(grade) !== null);
+  return !!grade && (GRADE_KEYS.some((k) => Math.abs(grade[k]) > 0.001) || hasChannelWork(grade));
 }
 
 /** 一条轨的效果链，按这个顺序处理：切低频 → 降噪 → 压缩 → 音量。 */
@@ -349,7 +456,46 @@ function readGrade(v: unknown): Grade | undefined {
   const grade = { ...NO_GRADE };
   for (const key of GRADE_KEYS) if (finite(o[key])) grade[key] = clamp(o[key] as number, -1, 1);
   for (const key of TONE_KEYS) if (finite(o[key]) && o[key] !== 0) grade[key] = clamp(o[key] as number, -1, 1);
+  const wheels = readWheels(o.wheels);
+  if (wheels) grade.wheels = wheels;
+  const curves = readCurves(o.curves);
+  if (curves) grade.curves = curves;
   return grade;
+}
+
+/** 色轮：方向取 0 到 360 度，量取 0 到 1。没偏的轮子不存。 */
+function readWheels(v: unknown): Wheels | undefined {
+  if (typeof v !== "object" || v === null) return undefined;
+  const o = v as Record<string, unknown>;
+  const out: Wheels = {};
+  for (const key of WHEEL_KEYS) {
+    const w = (o[key] ?? {}) as Record<string, unknown>;
+    if (!finite(w.hue) || !finite(w.amount) || w.amount <= 0.001) continue;
+    out[key] = { hue: Math.round((((w.hue % 360) + 360) % 360) * 10) / 10, amount: Math.round(clamp(w.amount, 0, 1) * 1000) / 1000 };
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+/**
+ * 曲线：每条 2 到 12 个点，x、y 都在 0 到 1。按 x 排好，x 挨得太近（不到 0.02）的只留后一个；
+ * 两头没有点的补上 (0,0)、(1,1)。原样的直线不存。
+ */
+function readCurves(v: unknown): Curves | undefined {
+  if (typeof v !== "object" || v === null) return undefined;
+  const o = v as Record<string, unknown>;
+  const out: Curves = {};
+  for (const ch of CURVE_CHANNELS) {
+    const list = o[ch];
+    if (!Array.isArray(list)) continue;
+    if (list.length > 12) throw new TimelineError("一条曲线最多 12 个点。");
+    const pts = list.flatMap((p: { x?: unknown; y?: unknown }) => (finite(p?.x) && finite(p?.y) ? [{ x: Math.round(clamp(p.x, 0, 1) * 1000) / 1000, y: Math.round(clamp(p.y, 0, 1) * 1000) / 1000 }] : []));
+    pts.sort((a, b) => a.x - b.x);
+    const kept = pts.filter((p, i) => i === pts.length - 1 || pts[i + 1]!.x - p.x >= 0.02);
+    if (!kept.length || kept[0]!.x > 0.02) kept.unshift({ x: 0, y: 0 });
+    if (kept[kept.length - 1]!.x < 0.98) kept.push({ x: 1, y: 1 });
+    if (!straight(kept)) out[ch] = kept;
+  }
+  return Object.keys(out).length ? out : undefined;
 }
 
 function readEq(v: unknown): TrackFx["eq"] | undefined {

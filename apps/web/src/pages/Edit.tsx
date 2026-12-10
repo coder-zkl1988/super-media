@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react";
 import { Link } from "react-router";
-import { GRADE_KEYS, GRADE_LABEL, KEY_LABEL, KEY_PROPS, NO_GRADE, RAMP_PRESETS, TONE_KEYS, TRANSITION_LABEL, beatTimes, toneCurve, adjustmentsAt, isGraded, maskCenterAt, maskSizeAt, sourceAt, sourceUsed, speedAt, speedAtSource, speedOf, timelineDuration, valueAt, visibleAt, type ChatSession, type Grade, type Clip, type KeyProp, type Marker, type Timeline, type Track } from "@super-media/core";
+import { GRADE_KEYS, GRADE_LABEL, KEY_LABEL, KEY_PROPS, NO_GRADE, RAMP_PRESETS, TONE_KEYS, TRANSITION_LABEL, beatTimes, gradeTables, adjustmentsAt, isGraded, maskCenterAt, maskSizeAt, sourceAt, sourceUsed, speedAt, speedAtSource, speedOf, timelineDuration, valueAt, visibleAt, type ChatSession, type Grade, type Clip, type KeyProp, type Marker, type Timeline, type Track } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState, type ExportRecord } from "../api";
 import { ErrorNote, Icon, Num, Seg, Sticker } from "../ui";
 import { Thread } from "./Lab";
@@ -79,15 +79,15 @@ function chromaMatrix(chroma: NonNullable<Clip["chroma"]>): number[] | null {
   return null;
 }
 
-/** 分区明暗在预览里是一张五个点的查找表，三个通道用同一张。 */
+/** 分区明暗、色轮、曲线在预览里是三张查找表（红绿蓝各一张），和导出用的是同一组数。 */
 function Tone({ grade }: { grade: Grade }) {
-  const table = toneCurve(grade)?.join(" ");
-  if (!table) return null;
+  const tables = gradeTables(grade);
+  if (!tables) return null;
   return (
     <feComponentTransfer>
-      <feFuncR type="table" tableValues={table} />
-      <feFuncG type="table" tableValues={table} />
-      <feFuncB type="table" tableValues={table} />
+      <feFuncR type="table" tableValues={tables.r.join(" ")} />
+      <feFuncG type="table" tableValues={tables.g.join(" ")} />
+      <feFuncB type="table" tableValues={tables.b.join(" ")} />
     </feComponentTransfer>
   );
 }

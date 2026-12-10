@@ -426,6 +426,38 @@ test("蒙版跟踪、多点变速曲线、导出前自动更新嵌套：都真�
   }
 });
 
+test("色轮和曲线：导出的颜色真的偏了（亮部往橙、红曲线抬中间；暗部往蓝）", { skip: !hasFfmpeg && "这台机器没有 ffmpeg" }, async () => {
+  const t = await boot();
+  try {
+    const work = mkdtempSync(join(tmpdir(), "sm-src-"));
+    const make = (name: string, color: string) => {
+      execFileSync("ffmpeg", ["-loglevel", "error", "-y", "-f", "lavfi", "-i", `color=c=${color}:size=320x180:rate=24:duration=1`, "-pix_fmt", "yuv420p", join(work, name)]);
+      return readFileSync(join(work, name));
+    };
+    const gray = await t.upload(make("gray.mp4", "0x808080"));
+    const dark = await t.upload(make("dark.mp4", "0x303030"));
+    rmSync(work, { recursive: true, force: true });
+    const edited = await t.ops([
+      { type: "add_clip", kind: "video", id: "warm", src: gray.url, sourceDuration: 1, trackId: "v1", start: 0, color: { wheels: { highs: { hue: 30, amount: 1 } }, curves: { r: [{ x: 0, y: 0 }, { x: 0.5, y: 0.65 }, { x: 1, y: 1 }] } } },
+      { type: "add_clip", kind: "video", id: "cold", src: dark.url, sourceDuration: 1, trackId: "v1", start: 1, color: { wheels: { shadows: { hue: 240, amount: 1 } } } },
+    ]);
+    assert.equal(edited.status, 200, JSON.stringify(edited.data));
+    const started = await t.api("POST", `/api/timelines/${t.timeline.id}/export`, { short: 480 });
+    const done = await t.until(async () => ((await t.state()).exports as ExportRecord[]).find((e) => e.id === started.data.id && e.status !== "running"), 4000);
+    assert.equal(done.status, "succeeded", JSON.stringify(done.error));
+    const pixel = (at: number) => {
+      const raw = execFileSync("ffmpeg", ["-loglevel", "error", "-ss", String(at), "-i", join(t.dataDir, "media", done.url!.slice(7)), "-frames:v", "1", "-vf", "crop=16:16:400:230,scale=1:1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
+      return [raw[0]!, raw[1]!, raw[2]!] as [number, number, number];
+    };
+    const [r1, g1, b1] = pixel(0.5);
+    assert.ok(r1 > g1 + 30 && g1 > b1 + 10 && Math.abs(g1 - 128) < 12, `中灰往橙偏、红又抬了一点，应该红 > 绿 > 蓝，绿还在 128 附近：${[r1, g1, b1]}`);
+    const [r2, g2, b2] = pixel(1.5);
+    assert.ok(b2 > r2 + 25 && Math.abs(r2 - g2) < 8, `深灰的暗部往蓝偏：${[r2, g2, b2]}`);
+  } finally {
+    t.close();
+  }
+});
+
 test("镜头表送去剪辑：按镜头顺序排上主轨，没出图的镜头跳过", async () => {
   const t = await boot({ ffmpeg: "没有", ffprobe: "没有" });
   try {
