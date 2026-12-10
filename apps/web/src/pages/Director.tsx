@@ -4,7 +4,6 @@ import { PIPELINES, STAGES, STOCK_PROVIDERS, pipelineOf, stageIndex, type Slides
 import { call, upload, useAction, useApp, type AppState } from "../api";
 import { ErrorNote, Num, Seg } from "../ui";
 import { voicesOf } from "./Audio";
-import { MotionPage } from "./Deliver";
 
 const yuan = (n: number | null | undefined) => (n === null || n === undefined ? "算不出来" : `¥${n.toFixed(2)}`);
 const clock = (iso: string) => new Date(iso).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
@@ -731,8 +730,3 @@ export function FootagePage() {
   );
 }
 
-/* ───────────────────────── 专项画面 ───────────────────────── */
-
-export function SpecialPage() {
-  return <MotionPage special />;
-}

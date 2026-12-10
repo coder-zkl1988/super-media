@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Link } from "react-router";
+import { Link, useSearchParams } from "react-router";
 import {
   BRAND_FONT_LABEL,
   DEFAULT_BRAND,
@@ -27,22 +27,27 @@ import { Stage, type Playback } from "./Finish";
 
 /* ───────────────────────── 动效 ───────────────────────── */
 
-export function MotionPage({ special = false }: { special?: boolean }) {
+/**
+ * 动效：标题、人名条、数字、图表这些会动的图形；最后一排“专项”是代码、函数图像、公式推导这类要“演示”的画面
+ * （设计稿把专项画面放在动效里，原来在导演下面的那一页并进来了）。地址带 ?part=special 时先选中专项。
+ */
+export function MotionPage() {
+  const [params] = useSearchParams();
+  const special = params.get("part") === "special";
   return (
-    <Stage title={special ? "专项画面" : "动效"} lead={special ? "代码、函数图像、公式推导这类要“演示”的画面。" : "标题、人名条、数字、图表这些会动的图形，填几个字就能用。"} below={(ctx) => <MotionOnTimeline timeline={ctx.timeline} special={special} />}>
+    <Stage title="动效" lead="标题、人名条、数字、图表这些会动的图形，填几个字就能用；最后一排是专项画面：代码、函数图像、公式推导。" below={(ctx) => <MotionOnTimeline timeline={ctx.timeline} />}>
       {(ctx) => <MotionPanel {...ctx} special={special} />}
     </Stage>
   );
 }
 
-const GROUPS = ["标题", "信息", "数据", "收尾"] as const;
-const inScope = (blockId: string, special: boolean) => (MOTION_BLOCKS.find((b) => b.id === blockId)?.group === "专项") === special;
+const GROUPS = ["标题", "信息", "数据", "收尾", "专项"] as const;
 
 /** 现在要编辑的是哪个已经在时间线上的动效片段。页面里两个区域共用，所以放在模块里用事件传。 */
 const EDIT_EVENT = "super-media:edit-motion";
 
-function MotionOnTimeline({ timeline, special }: { timeline: Timeline; special: boolean }) {
-  const clips = timeline.clips.filter((c) => c.motion && inScope(c.motion.block, special)).sort((a, b) => a.start - b.start);
+function MotionOnTimeline({ timeline }: { timeline: Timeline }) {
+  const clips = timeline.clips.filter((c) => c.motion).sort((a, b) => a.start - b.start);
   if (!clips.length) return null;
   return (
     <section className="card" aria-label="时间线上的动效">
@@ -164,7 +169,7 @@ function MotionPanel({ timeline, play, special }: { timeline: Timeline; state: A
   return (
     <div className="stack" style={{ gap: 12 }}>
       <div className="stack">
-        {(special ? (["专项"] as const) : GROUPS).map((group) => (
+        {GROUPS.map((group) => (
           <div key={group} className="row">
             <span className="meta" style={{ width: 28 }}>
               {group}

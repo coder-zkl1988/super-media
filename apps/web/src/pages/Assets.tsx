@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
+import { useSearchParams } from "react-router";
 import { ASSET_KIND_LABEL, folderTree, inFolder, type Asset, type AssetKind } from "@super-media/core";
 import { call, useAction, useApp } from "../api";
 import { Empty, ErrorNote, Icon, Num, Switch } from "../ui";
+import { ImportImages } from "./Extend";
 
 const KINDS = Object.keys(ASSET_KIND_LABEL) as AssetKind[];
 type Filter = "all" | AssetKind | "trash" | "starred" | `folder:${string}`;
@@ -10,8 +12,19 @@ export function Assets() {
   const { state, project } = useApp();
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
-  const [picked, setPicked] = useState<string | null>(null);
+  // 地址里带 open=资产编号（从搜索框跳过来）就先选中它；带 import=1（老的“导入”页转过来）就先打开导入。
+  const [params, setParams] = useSearchParams();
+  const [picked, setPicked] = useState<string | null>(() => params.get("open"));
   const [creating, setCreating] = useState(false);
+  const [importing, setImporting] = useState(() => params.get("import") === "1");
+  useEffect(() => {
+    const open = params.get("open");
+    if (open) {
+      setPicked(open);
+      setFilter("all");
+      setParams((p) => (p.delete("open"), p), { replace: true });
+    }
+  }, [params, setParams]);
   if (!state || !project) return <main className="lab" aria-busy="true" />;
 
   const mine = state.assets.filter((a) => a.projectId === null || a.projectId === project.id);
@@ -71,11 +84,15 @@ export function Assets() {
             搜资产
           </label>
           <input id="aq" className="input" style={{ flex: "1 1 240px", background: "#fff" }} placeholder="搜名字、设定、标签或编号" value={query} onChange={(e) => setQuery(e.target.value)} />
+          <button type="button" className="btn" style={{ height: 38 }} aria-expanded={importing} onClick={() => setImporting((v) => !v)}>
+            导入图片
+          </button>
           <button type="button" className="btn primary" style={{ height: 38 }} onClick={() => setCreating(true)}>
             <Icon name="plus" size={14} />
             新建资产
           </button>
         </div>
+        {importing && <ImportImages onClose={() => setImporting(false)} />}
         {creating && <Create projectId={project.id} onDone={() => setCreating(false)} />}
         {shown.length === 0 ? (
           <div className="card">

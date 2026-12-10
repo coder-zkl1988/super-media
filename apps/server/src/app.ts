@@ -780,7 +780,9 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
   on("POST", "/api/chats/:id/messages", ({ params, body }) => {
     const input = asObject(body);
     const selected = Array.isArray(input.selected) ? input.selected.filter((id): id is string => typeof id === "string").slice(0, 50) : [];
-    return chats.send(params.id!, text(input.text), selected);
+    const refs = asObject(input.refs ?? {});
+    const ids = (value: unknown) => (Array.isArray(value) ? value.filter((id): id is string => typeof id === "string").slice(0, 6) : []);
+    return chats.send(params.id!, text(input.text), selected, { first: text(refs.first) || undefined, last: text(refs.last) || undefined, assetIds: ids(refs.assetIds) });
   });
   on("POST", "/api/chats/:id/proposals/:item", ({ params, body }) => chats.decide(params.id!, params.item!, asObject(body).accept === true));
 

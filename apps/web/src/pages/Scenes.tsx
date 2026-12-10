@@ -191,7 +191,7 @@ function Editor({ script, state }: { script: Script; state: AppState }) {
           <ObjectRow key={object.id} object={object} state={state} post={post} />
         ))}
         {script.objects.some((o) => o.status === "adopted") && (
-          <Link className="btn sm" to="/story/character" style={{ alignSelf: "flex-start" }}>
+          <Link className="btn sm" to="/assets/character" style={{ alignSelf: "flex-start" }}>
             去给角色定长相
           </Link>
         )}

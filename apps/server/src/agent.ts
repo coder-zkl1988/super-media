@@ -87,9 +87,30 @@ export class ChatManager {
     this.running.get(id)?.abort();
   }
 
-  send(id: string, text: string, selected: string[] = []): ChatSession {
+  /**
+   * 这一轮的参考（设计稿里输入框上面的“首帧、尾帧、主体”）：用户指定的就写进这句话后面，
+   * 助手调用生成时照着用（first_task_id、last_task_id、asset_ids）。只认这个项目里生成成功的图和没删的资产。
+   */
+  private refsLine(session: ChatSession, refs: { first?: string; last?: string; assetIds?: string[] }): string {
+    const { tasks, assets } = this.store.data;
+    const image = (id: string | undefined, label: string) => {
+      if (!id) return null;
+      const task = tasks.find((t) => t.id === id && t.kind === "image" && t.status === "succeeded" && t.projectId === session.projectId);
+      if (!task) throw new RequestError(`${label}选的那张图找不到了，或者还没生成成功。`);
+      return `${label}用任务 ${task.id} 的图（${task.request.prompt.slice(0, 30)}）`;
+    };
+    const subjects = (refs.assetIds ?? []).map((id) => {
+      const asset = assets.find((a) => a.id === id && !a.deletedAt && (a.projectId === null || a.projectId === session.projectId));
+      if (!asset) throw new RequestError("选的主体有一个找不到了。");
+      return `${asset.id}「${asset.name}」`;
+    });
+    const parts = [image(refs.first, "首帧"), image(refs.last, "尾帧"), subjects.length ? `主体是 ${subjects.join("、")}` : null].filter(Boolean);
+    return parts.length ? `\n（这一轮的参考：${parts.join("；")}。生成时照这个用。）` : "";
+  }
+
+  send(id: string, text: string, selected: string[] = [], refs: { first?: string; last?: string; assetIds?: string[] } = {}): ChatSession {
     const session = this.find(id);
-    const said = text.trim();
+    const said = text.trim() ? text.trim() + this.refsLine(this.find(id), refs) : "";
     if (!said) throw new RequestError("先说点什么。");
     if (session.running) throw new RequestError("助手还在干上一件事，等它做完或者先点停止。");
     const model = this.requireModel();

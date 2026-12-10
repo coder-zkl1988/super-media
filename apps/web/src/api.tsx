@@ -101,20 +101,51 @@ export class CallError extends Error {
   }
 }
 
+/**
+ * 顶栏上“已自动保存”用的：现在有几个改东西的请求在路上，最后一个改东西的请求成没成。
+ * 只看会改东西的请求（不是 GET 的），读数据不算。
+ */
+const saving = { pending: 0, failed: false, listeners: new Set<() => void>() };
+function savingChanged() {
+  for (const listener of saving.listeners) listener();
+}
+export function useSaving(): { pending: boolean; failed: boolean } {
+  const [, bump] = useState(0);
+  useEffect(() => {
+    const listener = () => bump((n) => n + 1);
+    saving.listeners.add(listener);
+    return () => void saving.listeners.delete(listener);
+  }, []);
+  return { pending: saving.pending > 0, failed: saving.failed };
+}
+
 export async function call<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
-  let response: Response;
+  const writes = method !== "GET";
+  if (writes) (saving.pending += 1), savingChanged();
+  let ok = false;
   try {
-    response = await fetch(path, {
-      method,
-      headers: body === undefined ? undefined : { "Content-Type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-  } catch {
-    throw new CallError("连不上本地服务。确认它还在运行。");
+    let response: Response;
+    try {
+      response = await fetch(path, {
+        method,
+        headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    } catch {
+      throw new CallError("连不上本地服务。确认它还在运行。");
+    }
+    const data = (await response.json().catch(() => null)) as { error?: string; raw?: string } | null;
+    // 服务端说“不行”（比如没填完、超上限）不算没存上：那是请求本身不成立，界面上会说原因。
+    ok = response.status < 500;
+    if (!response.ok) throw new CallError(data?.error ?? `请求失败（${response.status}）`, data?.raw);
+    return data as T;
+  } finally {
+    if (writes) {
+      saving.pending -= 1;
+      saving.failed = !ok;
+      savingChanged();
+    }
   }
-  const data = (await response.json().catch(() => null)) as { error?: string; raw?: string } | null;
-  if (!response.ok) throw new CallError(data?.error ?? `请求失败（${response.status}）`, data?.raw);
-  return data as T;
 }
 
 interface Ctx {

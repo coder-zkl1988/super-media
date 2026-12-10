@@ -4,6 +4,7 @@ import { AUTONOMY_LABEL, type CanvasProposal, type ChatItem, type ChatSession, t
 import { call, useAction, useApp, type AppState } from "../api";
 import { ErrorNote, Icon } from "../ui";
 import { ResultCard } from "./QuickGenerate";
+import { ModeSwitch } from "../pickers";
 
 const TOOL_LABEL: Record<string, string> = {
   canvas_get_state: "看了一下画布",
@@ -38,6 +39,7 @@ export function Lab() {
   return (
     <main className="lab">
       <aside className="card sessions" aria-label="对话列表">
+        <ModeSwitch now="chat" />
         <button type="button" className="btn" onClick={() => void create()} disabled={action.busy}>
           <Icon name="plus" size={14} />
           新对话
@@ -92,8 +94,67 @@ export function Lab() {
  * 一段对话：记录、输入框、停止。创作对话页和画布助手共用。
  * selected：发消息时一起带上的画布选中节点；compact：放在窄栏里时用的紧凑样式。
  */
+/** 这一轮的参考：首帧、尾帧（从这个项目生成过的图里挑）和主体（资产）。发消息时一起带上。 */
+interface Refs {
+  first: string;
+  last: string;
+  assetIds: string[];
+}
+
+function RoundRefs({ state, projectId, refs, onChange }: { state: AppState; projectId: string; refs: Refs; onChange: (next: Refs) => void }) {
+  const images = state.tasks.filter((t) => t.projectId === projectId && t.kind === "image" && t.status === "succeeded" && t.outputs[0]).slice(0, 20);
+  const subjects = state.assets.filter((a) => !a.deletedAt && (a.projectId === null || a.projectId === projectId) && ["character", "scene", "prop"].includes(a.kind));
+  const pickImage = (key: "first" | "last", label: string) => (
+    <label className="pill">
+      {label}
+      <select value={refs[key]} onChange={(e) => onChange({ ...refs, [key]: e.target.value })}>
+        <option value="">不指定</option>
+        {images.map((t) => (
+          <option key={t.id} value={t.id}>
+            {t.request.prompt.slice(0, 16) || "没写提示词"}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+  const shown = [refs.first, refs.last].map((id) => state.tasks.find((t) => t.id === id)?.outputs[0]?.url).filter((u): u is string => !!u);
+  return (
+    <details className="round-refs">
+      <summary>
+        这一轮的参考
+        {refs.first || refs.last || refs.assetIds.length ? `：${[refs.first && "首帧", refs.last && "尾帧", refs.assetIds.length && `${refs.assetIds.length} 个主体`].filter(Boolean).join("、")}` : "（可不选）"}
+      </summary>
+      <div className="row" style={{ gap: 6 }}>
+        {pickImage("first", "首帧")}
+        {pickImage("last", "尾帧")}
+        {shown.map((url) => (
+          <img key={url} src={url} alt="选中的参考图" style={{ height: 32, borderRadius: 4 }} />
+        ))}
+        <label className="pill">
+          主体
+          <select value="" onChange={(e) => e.target.value && onChange({ ...refs, assetIds: [...new Set([...refs.assetIds, e.target.value])].slice(0, 6) })}>
+            <option value="">加一个</option>
+            {subjects.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        {refs.assetIds.map((id) => (
+          <button key={id} type="button" className="pill on" title="点一下去掉" onClick={() => onChange({ ...refs, assetIds: refs.assetIds.filter((x) => x !== id) })}>
+            {state.assets.find((a) => a.id === id)?.name ?? "找不到了"} ×
+          </button>
+        ))}
+      </div>
+      <span className="meta">选了的会写在你这句话后面，助手生成时照着用：首帧、尾帧拿来做视频，主体的设定和图拿来保持一致。</span>
+    </details>
+  );
+}
+
 export function Thread({ session, state, selected, compact, hint }: { session: ChatSession; state: AppState; selected?: string[]; compact?: boolean; hint?: string }) {
   const [text, setText] = useState("");
+  const [refs, setRefs] = useState<Refs>({ first: "", last: "", assetIds: [] });
   const action = useAction();
   const end = useRef<HTMLDivElement>(null);
   const count = session.items.length;
@@ -109,7 +170,8 @@ export function Thread({ session, state, selected, compact, hint }: { session: C
       const said = text;
       setText("");
       try {
-        await call("POST", `/api/chats/${session.id}/messages`, { text: said, selected });
+        await call("POST", `/api/chats/${session.id}/messages`, { text: said, selected, refs: compact ? undefined : refs });
+        if (!compact) setRefs({ first: "", last: "", assetIds: [] });
       } catch (error) {
         setText(said); // 没发出去就把字还给用户
         throw error;
@@ -143,6 +205,7 @@ export function Thread({ session, state, selected, compact, hint }: { session: C
         <div ref={end} />
       </div>
       <ErrorNote error={action.error} />
+      {!compact && <RoundRefs state={state} projectId={session.projectId} refs={refs} onChange={setRefs} />}
       <form
         className="composer"
         onSubmit={(e) => {
