@@ -29,6 +29,8 @@ export interface ImageRequest {
   music?: { seconds: number; kind: "music" | "sfx" };
   /** 克隆声音：用哪段录音。 */
   clone?: { sample: string; name: string };
+  /** 设计音色：不给录音，写一句话描述想要的声音。 */
+  design?: { name: string; description: string };
 }
 
 export interface VideoSpec {

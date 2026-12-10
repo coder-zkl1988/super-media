@@ -112,6 +112,7 @@ export const MODE_LABEL: Record<Mode, string> = {
   "motion-transfer": "动作迁移",
   tts: "文字转语音",
   "voice-clone": "克隆声音",
+  "voice-design": "设计音色",
   transcribe: "语音识别",
   music: "生成音乐",
   sfx: "生成音效",
@@ -126,7 +127,7 @@ export const MODES_BY_CATEGORY: Record<Category, Mode[]> = {
   chat: ["text", "vision", "tools"],
   image: ["text-to-image", "image-to-image", "image-edit", "upscale", "cutout", "layers", "vectorize", "panorama"],
   video: ["text-to-video", "first-frame", "first-last-frame", "subject-reference", "keyframes", "lip-sync", "multi-shot", "long-video", "video-edit", "video-extend", "video-cutout", "motion-transfer"],
-  speech: ["tts", "voice-clone", "transcribe"],
+  speech: ["tts", "voice-clone", "voice-design", "transcribe"],
   music: ["music", "sfx"],
   other: [],
 };

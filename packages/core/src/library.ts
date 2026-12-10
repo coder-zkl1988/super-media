@@ -51,10 +51,64 @@ export interface Asset {
   voiceRef?: string;
   /** 角色的多视角设定图。生成时和主图一起当参考。 */
   sheet?: string;
+  /** 角色的几项属性，用来筛选。都是可选的。 */
+  traits?: CharacterTraits;
+  /** 角色的几套造型（服装）。每套有名字、一张图和一句说明。主图还是 images 里的第一张。 */
+  looks?: CharacterLook[];
   createdAt: string;
   /** 进了回收站的时间。 */
   deletedAt?: string;
 }
+
+export interface CharacterTraits {
+  gender?: "男" | "女" | "其他";
+  age?: "儿童" | "少年" | "青年" | "中年" | "老年";
+  style?: "写实" | "动画" | "国风" | "像素" | "其他";
+}
+export const TRAIT_OPTIONS: { [K in keyof CharacterTraits]-?: { label: string; values: Array<NonNullable<CharacterTraits[K]>> } } = {
+  gender: { label: "性别", values: ["男", "女", "其他"] },
+  age: { label: "年龄段", values: ["儿童", "少年", "青年", "中年", "老年"] },
+  style: { label: "画风", values: ["写实", "动画", "国风", "像素", "其他"] },
+};
+
+export interface CharacterLook {
+  id: string;
+  name: string;
+  /** 本机媒体文件的地址。 */
+  image: string;
+  /** 这套造型穿的是什么。引用这套造型时附给模型。 */
+  note: string;
+}
+
+/** 读一份属性：只留认识的项和认识的值。 */
+export function readTraits(value: unknown): CharacterTraits {
+  const input = (typeof value === "object" && value !== null ? value : {}) as Record<string, unknown>;
+  const out: CharacterTraits = {};
+  for (const key of Object.keys(TRAIT_OPTIONS) as Array<keyof CharacterTraits>) {
+    if ((TRAIT_OPTIONS[key].values as string[]).includes(input[key] as string)) (out as Record<string, string>)[key] = input[key] as string;
+  }
+  return out;
+}
+
+/** 按属性筛角色。没选的项不管；选了的项，角色没填就不算符合。 */
+export function matchTraits(asset: Pick<Asset, "traits">, want: CharacterTraits): boolean {
+  return (Object.keys(want) as Array<keyof CharacterTraits>).every((key) => !want[key] || asset.traits?.[key] === want[key]);
+}
+
+/**
+ * 现成的角色设定，当起点用：选一个，改改名字和细节，就是自己的角色。
+ * 只有文字，没有图：图要用你自己接的模型生成，长相才和你项目的画风一致。
+ */
+export const CHARACTER_PRESETS: Array<{ name: string; description: string; traits: CharacterTraits }> = [
+  { name: "登山向导", description: "三十出头的男性，健硕，短发，皮肤晒得偏黑，左眉有一道浅疤，深灰冲锋衣，红色围巾，背一个旧的橙色登山包", traits: { gender: "男", age: "青年", style: "写实" } },
+  { name: "咖啡店主", description: "二十七八岁的女性，齐肩黑发扎成低马尾，圆框眼镜，米色亚麻围裙套在白衬衫外面，袖子挽到小臂，手腕上一根红绳", traits: { gender: "女", age: "青年", style: "写实" } },
+  { name: "退休教师", description: "六十多岁的男性，花白短发，清瘦，戴一副老花镜，藏青色开衫毛衣，浅灰衬衫，胸前口袋插着一支钢笔", traits: { gender: "男", age: "老年", style: "写实" } },
+  { name: "小学生", description: "八九岁的女孩，齐刘海，两条短辫子，黄色雨衣，红色雨靴，背着一个蓝色的方形书包", traits: { gender: "女", age: "儿童", style: "动画" } },
+  { name: "产品讲解员", description: "三十岁上下的女性，利落的短发，深蓝色西装外套，白色高领打底，没有首饰，站姿挺拔，表情亲切", traits: { gender: "女", age: "青年", style: "写实" } },
+  { name: "侠客", description: "二十多岁的男性，长发束成高马尾，眉眼锋利，月白色交领长袍，墨色腰带，背后斜挎一把长剑，剑鞘是深青色", traits: { gender: "男", age: "青年", style: "国风" } },
+  { name: "机修工", description: "四十多岁的男性，络腮胡，壮实，油渍斑斑的深蓝色连体工装，袖口卷起，左胸口袋别着一把扳手，戴一顶褪色的棒球帽", traits: { gender: "男", age: "中年", style: "写实" } },
+  { name: "少年画家", description: "十五六岁的男孩，乱糟糟的卷发，脸上有几点雀斑，宽大的白色 T 恤上沾着颜料，牛仔背带裤，一只手里总拿着画笔", traits: { gender: "男", age: "少年", style: "动画" } },
+];
 
 /** 把引用的资产拼成一段附在提示词后面的设定。没有可用的就返回空串。 */
 export function assetBrief(assets: Asset[]): string {

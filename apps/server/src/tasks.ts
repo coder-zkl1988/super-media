@@ -188,6 +188,19 @@ export class TaskManager extends EventEmitter {
     return this.enqueue("voice", { ...input, prompt: input.clone.name.trim(), count: 1, ratio: "1:1", rewrite: false }, decision, 1, options);
   }
 
+  /** 设计音色：写一句描述，让模型造一个音色出来。没有通用接口，要模型标了“设计音色”并且自己写了调用格式。 */
+  createDesign(input: ImageRequest, options: TaskOptions = {}): Task {
+    const name = input.design?.name.trim();
+    const description = input.design?.description.trim();
+    if (!name) throw new RequestError("给这个声音起个名字。");
+    if (!description) throw new RequestError("写一句话描述想要的声音，比如：四十岁男性，低沉，语速慢，带一点沙哑。");
+    if (!this.store.data.models.some((m) => m.category === "speech" && m.enabled && m.modes.includes("voice-design"))) {
+      throw new RequestError("“设计音色”没有通用的接口格式。要用的话：在“设置 · 模型与接口”里找一个支持它的配音模型，勾上“设计音色”，接口格式选“自己写格式”，描述用 {prompt} 带上，返回里的音色编号写在 result。");
+    }
+    const decision = this.decide(input.modelId, "speech", "voice-design");
+    return this.enqueue("voice", { ...input, prompt: description, design: { name, description }, count: 1, ratio: "1:1", rewrite: false }, decision, 1, options);
+  }
+
   private checkCount(count: number, max = 8, unit = "张"): void {
     if (!Number.isInteger(count) || count < 1 || count > max) throw new RequestError(`一次出 1 到 ${max} ${unit}。`);
   }
@@ -266,7 +279,7 @@ export class TaskManager extends EventEmitter {
     if (task.kind === "video") return this.createVideo(task.request, options);
     if (task.kind === "speech") return this.createSpeech(task.request, options);
     if (task.kind === "music") return this.createMusic(task.request, options);
-    if (task.kind === "voice") return this.createClone(task.request, options);
+    if (task.kind === "voice") return task.request.design ? this.createDesign(task.request, options) : this.createClone(task.request, options);
     return this.createImage(task.request, options);
   }
 
@@ -504,7 +517,10 @@ export class TaskManager extends EventEmitter {
       task.finalPrompt = request.prompt;
       units = request.music!.seconds;
     } else {
-      input.audio = this.media(request.clone!.sample);
+      if (request.design) {
+        input.mode = "voice-design";
+        input.voice = request.design.name;
+      } else input.audio = this.media(request.clone!.sample);
       want = "text";
     }
 

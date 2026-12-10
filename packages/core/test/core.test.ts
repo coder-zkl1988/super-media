@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   VIDEO_TOOLS,
+  CHARACTER_PRESETS,
+  matchTraits,
+  readTraits,
   videoTool,
   videoToolBlocked,
   videoToolPrompt,
@@ -207,4 +210,18 @@ test("视频工具：每个都有说明和要的东西；缺模型时说清楚�
   assert.match(videoToolPrompt(reshoot, { prompt: "让他回头更慢", range: { from: 2, to: 4.5 } }), /让他回头更慢.*from 2s to 4\.5s; keep everything before and after/);
   assert.match(videoToolPrompt(videoTool("desub")!, {}), /Remove the burned-in subtitles/);
   assert.match(videoToolPrompt(videoTool("extend")!, { prompt: "镜头慢慢拉远" }), /Continue this video from its last frame.* 镜头慢慢拉远$/);
+});
+
+test("角色属性：只留认识的值；按属性筛的时候，没填的不算符合；现成角色都能直接用", () => {
+  assert.deepEqual(readTraits({ gender: "女", age: "一百岁", style: "国风", extra: 1 }), { gender: "女", style: "国风" });
+  assert.deepEqual(readTraits("x"), {});
+  assert.equal(matchTraits({ traits: { gender: "女", age: "青年" } }, { gender: "女" }), true);
+  assert.equal(matchTraits({ traits: { gender: "女" } }, { gender: "女", age: "青年" }), false);
+  assert.equal(matchTraits({}, { style: "写实" }), false);
+  assert.equal(matchTraits({}, {}), true);
+  assert.equal(new Set(CHARACTER_PRESETS.map((p) => p.name)).size, CHARACTER_PRESETS.length);
+  for (const p of CHARACTER_PRESETS) {
+    assert.ok(p.description.length >= 20, p.name);
+    assert.deepEqual(readTraits(p.traits), p.traits, p.name);
+  }
 });

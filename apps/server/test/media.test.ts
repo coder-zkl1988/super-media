@@ -389,3 +389,37 @@ test("改已有的视频：没有支持的模型时说清楚怎么接；接上�
     t.close();
   }
 });
+
+test("角色的属性和造型；设计音色：没有支持的模型时说清楚，接上后存成音色资产并能绑到角色上", async () => {
+  const t = await boot();
+  try {
+    const made = (await t.api("POST", "/api/assets", { projectId: t.projectId, kind: "character", name: "阿岳", description: "登山向导", traits: { gender: "男", age: "青年", style: "赛博" } })).data as Asset;
+    assert.deepEqual(made.traits, { gender: "男", age: "青年" }, "不认识的值不留");
+    const patch = (body: Record<string, unknown>) => t.api("PATCH", `/api/assets/${made.id}`, body);
+    assert.deepEqual((await patch({ traits: { style: "写实" } })).data.traits, { style: "写实" });
+
+    const winter = await t.upload(solidPng(64, 64, [30, 60, 200]));
+    assert.match((await patch({ look: { image: winter.url } })).data.error, /起个名字/);
+    assert.match((await patch({ look: { name: "冬装" } })).data.error, /要带一张图/);
+    const withLook = (await patch({ look: { name: "冬装", image: winter.url, note: "深灰冲锋衣，红围巾" } })).data as Asset;
+    assert.deepEqual(withLook.looks!.map((l) => [l.name, l.image, l.note]), [["冬装", winter.url, "深灰冲锋衣，红围巾"]]);
+    const lookId = withLook.looks![0]!.id;
+    assert.equal((await patch({ look: { id: lookId, name: "雪地装" } })).data.looks[0].name, "雪地装");
+    assert.deepEqual((await patch({ look: { remove: lookId } })).data.looks, []);
+
+    // 设计音色
+    const design = (body: Record<string, unknown>) => t.api("POST", "/api/generate/voice-design", { projectId: t.projectId, ...body });
+    assert.match((await design({ name: "向导的声音", description: "四十岁男性，低沉，语速慢" })).data.error, /没有通用的接口格式.*勾上“设计音色”/);
+    await t.api("PATCH", `/api/models/${t.id("upscaler")}`, { category: "speech", modes: ["voice-design"], protocol: "custom", custom: { create: { path: "/voices", body: { name: "{voice}", description: "{prompt}" } }, result: "voice_id", resultType: "text" } });
+    assert.match((await design({ name: "向导的声音", description: " " })).data.error, /写一句话描述/);
+    calls.length = 0;
+    const done = await t.done((await design({ name: "向导的声音", description: "四十岁男性，低沉，语速慢" })).data.id);
+    assert.equal(done.status, "succeeded", JSON.stringify(done.error));
+    assert.deepEqual(calls.find((c) => c.path === "/v1/voices")!.json, { name: "向导的声音", description: "四十岁男性，低沉，语速慢" });
+    const voice = (await t.api("POST", "/api/assets", { projectId: t.projectId, kind: "voice", taskId: done.id })).data as Asset;
+    assert.deepEqual([voice.name, voice.description, voice.voice!.voiceId], ["向导的声音", "四十岁男性，低沉，语速慢", "voice_abc"]);
+    assert.equal((await patch({ voiceRef: voice.id })).data.voiceRef, voice.id);
+  } finally {
+    t.close();
+  }
+});

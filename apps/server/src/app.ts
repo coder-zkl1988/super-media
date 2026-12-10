@@ -17,6 +17,7 @@ import {
   readImageInfo,
   parseSkill,
   ASSET_KIND_LABEL,
+  readTraits,
   type Asset,
   type AssetKind,
   type Category,
@@ -315,6 +316,10 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     if (input.consent !== true) throw new RequestError("克隆声音前要先确认：这是你本人的声音，或者你已经拿到了授权。");
     return tasks.createClone({ ...common(input), clone: { sample: text(input.sample), name: text(input.name) } }, where(input));
   });
+  on("POST", "/api/generate/voice-design", ({ body }) => {
+    const input = asObject(body);
+    return tasks.createDesign({ ...common(input), design: { name: text(input.name), description: text(input.description) } }, where(input));
+  });
   on("POST", "/api/tasks/:id/pick", ({ params, body }) => tasks.pick(params.id!, num(asObject(body).index, 0)));
 
   // ---- 项目 ----
@@ -365,8 +370,8 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
         code: store.nextAssetCode(),
         projectId: input.shared === false ? project(projectId).id : null,
         kind,
-        name: text(input.name) || from.request.prompt,
-        description: text(input.description),
+        name: text(input.name) || from.request.design?.name || from.request.prompt,
+        description: text(input.description) || from.request.design?.description || "",
         tags: [],
         images: [],
         rating: 0,
@@ -396,6 +401,7 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
       tags: [],
       images: picture ? [picture] : [],
       rating: 0,
+      ...(kind === "character" && Object.keys(readTraits(input.traits)).length ? { traits: readTraits(input.traits) } : {}),
       createdAt: new Date().toISOString(),
     };
     store.data.assets.unshift(created);
@@ -415,6 +421,24 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     if (typeof input.image === "string") a.images = input.image ? [`/media/${basename(tasks.mediaFile(input.image))}`, ...a.images.filter((u) => u !== input.image)].slice(0, 12) : a.images;
     if (typeof input.sheet === "string") a.sheet = input.sheet ? `/media/${basename(tasks.mediaFile(input.sheet))}` : undefined;
     if (typeof input.voiceRef === "string") a.voiceRef = input.voiceRef || undefined;
+    if (input.traits !== undefined) a.traits = readTraits(input.traits);
+    // 造型：加一套（名字加一张已经在本机的图），改一套的名字和说明，或者删一套。
+    const look = input.look === undefined ? null : asObject(input.look);
+    if (look) {
+      if (a.kind !== "character") throw new RequestError("只有角色有造型。");
+      const looks = a.looks ?? [];
+      if (typeof look.remove === "string") a.looks = looks.filter((l) => l.id !== look.remove);
+      else if (typeof look.id === "string") {
+        if (!looks.some((l) => l.id === look.id)) throw new RequestError("没有这套造型。");
+        a.looks = looks.map((l) => (l.id === look.id ? { ...l, ...(text(look.name) ? { name: text(look.name).slice(0, 30) } : {}), ...(typeof look.note === "string" ? { note: look.note.trim().slice(0, 200) } : {}) } : l));
+      } else {
+        const image = text(look.image);
+        if (!text(look.name)) throw new RequestError("给这套造型起个名字，比如“冬装”“礼服”。");
+        if (!image || !readImageInfo(readFileSync(tasks.mediaFile(image)))) throw new RequestError("造型要带一张图。");
+        if (looks.length >= 12) throw new RequestError("一个角色最多 12 套造型。");
+        a.looks = [...looks, { id: randomUUID().slice(0, 6), name: text(look.name).slice(0, 30), image: `/media/${basename(tasks.mediaFile(image))}`, note: text(look.note).slice(0, 200) }];
+      }
+    }
     // 删除先进回收站，可以恢复。
     if (input.deleted === true) a.deletedAt = new Date().toISOString();
     if (input.deleted === false) delete a.deletedAt;
