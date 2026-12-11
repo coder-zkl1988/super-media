@@ -524,8 +524,11 @@ textarea.input.raw-edit { height: 180px; padding: 8px 10px; font-family: ui-mono
 /* 第 29 阶段：顶栏的“已自动保存”和“找功能或素材”、剪辑页签右边的“导出成片”、对话里的“这一轮的参考”。 */
 .save-state { font-size: 12px; color: var(--text-2); white-space: nowrap; }
 .save-state.bad { color: var(--bad, #b42318); }
-.search-open { gap: 8px; color: var(--text-2); min-width: 0; }
-.search-open kbd { font: inherit; font-size: 11px; padding: 1px 5px; border: 1px solid var(--border); border-radius: 4px; color: var(--text-2); }
+.search-open { gap: 6px; padding: 0 10px; border: none; background: var(--surface); color: var(--text-body); min-width: 0; }
+.search-open kbd { font: inherit; font-variant-numeric: tabular-nums; font-size: 12px; font-weight: 500; padding: 0; border: none; color: var(--text-body); }
+/* 顶栏“任务”后面的数：黑底白字的小胶囊。 */
+.btn .count { min-width: 18px; padding: 0 5px; border-radius: 999px; background: var(--ink); color: var(--lime); font-size: 13px; font-weight: 500; line-height: 18px; text-align: center; }
+.btn.primary .count { background: var(--lime); color: var(--ink); }
 .search-scrim { position: fixed; inset: 0; z-index: 50; background: rgba(0, 0, 0, 0.18); display: flex; justify-content: center; align-items: flex-start; padding-top: 12vh; }
 .search-panel { width: min(640px, calc(100vw - 32px)); gap: 6px; box-shadow: var(--shadow-md, 0 6px 20px rgba(0,0,0,0.12)); }
 .search-list { margin: 0; padding: 0; list-style: none; max-height: 52vh; overflow: auto; }
@@ -537,9 +540,7 @@ textarea.input.raw-edit { height: 180px; padding: 8px 10px; font-family: ui-mono
 .round-refs summary { cursor: pointer; color: var(--text-2); padding: 2px 0; }
 .round-refs[open] { display: flex; flex-direction: column; gap: 6px; }
 @media (max-width: 760px) {
-  .search-open { font-size: 0; gap: 0; }
-  .search-open::before { content: "找"; font-size: 13px; }
-  .search-open kbd { display: none; }
+  .search-open kbd, .search-open .search-label { display: none; }
   .save-state { display: none; }
 }
 
@@ -757,3 +758,52 @@ input.kelvin { accent-color: #e7a64a; }
 /* 发布包里一版一版的标题简介：点一下复制。 */
 .pick-line { text-align: left; padding: 8px 10px; border-radius: 10px; background: var(--surface); border: 1px solid transparent; font: inherit; color: inherit; cursor: pointer; }
 .pick-line:hover { border-color: var(--line); }
+
+/* ---- 快速生成：照设计稿 Main ---- */
+.quick { gap: 10px; }
+.quick textarea.composer-text { height: 76px; resize: vertical; }
+.btn.sm.on { border-color: var(--ink); background: var(--ink); color: var(--lime); font-weight: 500; }
+.btn.quiet.on { background: var(--surface); color: var(--ink); }
+/* 选项胶囊：显示“名字 值”，真的下拉透明地盖在上面。 */
+.chip { position: relative; height: 32px; padding: 0 12px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); color: var(--text-body); font: inherit; font-size: 13px; font-weight: 400; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; cursor: pointer; }
+.chip b { font-variant-numeric: tabular-nums; font-size: 14.5px; font-weight: 500; color: var(--ink); }
+.chip select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; font-size: 16px; }
+.chip:focus-within { outline: 2px solid var(--ink); outline-offset: 2px; }
+.chip.on { border-color: var(--ink); background: var(--ink); color: var(--lime); font-weight: 500; }
+.chip:disabled { color: var(--text-2); cursor: default; }
+.composer-go { flex: 1 1 auto; display: flex; align-items: center; justify-content: flex-end; gap: 14px; }
+.composer-go .meta { font-size: 13px; }
+.composer-go .price { font-size: 15.5px; font-weight: 500; color: var(--price); }
+
+/* 从手上的东西开始：虚线框、左边一张贴纸。 */
+.hand-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 8px; }
+.hand-card { box-sizing: border-box; border: 1.5px dashed color-mix(in srgb, var(--foreground) 32%, transparent); border-radius: 10px; padding: 10px 12px; display: flex; align-items: center; gap: 10px; background: transparent; color: var(--ink); text-align: left; text-decoration: none; font: inherit; cursor: pointer; }
+.hand-card:hover:not(:disabled) { border-color: var(--ink); }
+.hand-card.over { border-color: var(--ink); background: var(--surface); }
+.hand-card:disabled { cursor: default; opacity: 0.6; }
+.hand-card .name { font-size: 13.5px; font-weight: 500; }
+.hand-card .meta { font-size: 11.5px; }
+
+/* 从模板开始：左边灰底方块里一张贴纸，名字右边标在哪做。 */
+.tpl-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 8px; }
+.tpl-card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; display: flex; gap: 12px; color: var(--ink); text-decoration: none; }
+.tpl-card:hover { border-color: var(--ink); }
+.tpl-icon { flex: none; width: 38px; height: 38px; border-radius: 8px; background: var(--surface); display: flex; align-items: center; justify-content: center; }
+.tpl-card .name { font-size: 14.5px; font-weight: 600; }
+.tpl-card .meta { font-size: 12.5px; }
+
+/* 刚生成的：一排小缩略图，点一张在下面展开。 */
+.recent-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
+@media (max-width: 900px) { .recent-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.recent-item { display: flex; flex-direction: column; gap: 4px; padding: 0; border: none; background: none; text-align: left; font: inherit; color: var(--text-body); cursor: pointer; min-width: 0; }
+.recent-thumb { aspect-ratio: 4 / 3; border-radius: 8px; background: var(--muted-strong); display: flex; align-items: center; justify-content: center; overflow: hidden; outline: 2px solid transparent; outline-offset: 2px; }
+.recent-item:nth-child(even) .recent-thumb { background: var(--surface); }
+.recent-item[aria-expanded="true"] .recent-thumb { outline-color: var(--ink); }
+.recent-thumb img, .recent-thumb video { width: 100%; height: 100%; object-fit: cover; display: block; }
+.recent-item span { font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 右边的任务：进行中的带百分比和进度条。 */
+.side-task { display: flex; flex-direction: column; gap: 4px; }
+.side-task .name { font-size: 13.5px; font-weight: 500; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dot.idle { background: var(--text-2); }
+.recent-open { max-width: 560px; }

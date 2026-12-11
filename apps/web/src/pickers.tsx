@@ -127,9 +127,10 @@ export function AudioSlot({ label, value, onChange }: { label: string; value: Up
  * 小助手：在写提示词的地方帮着改这一段字。选一种改法（自带的几种、自己存的“对文字用”的动作，或者现写一句），
  * 对话模型改好以后先给你看，点“换成这个”才替换；不满意就丢掉。
  */
-export function Helper({ text, purpose, onUse }: { text: string; purpose: AssistPurpose; onUse: (next: string) => void }) {
+/** startOpen、onClose：外面自己放了一个开关按钮时用（比如快速生成顶上的“小助手”），收起时告诉外面。 */
+export function Helper({ text, purpose, onUse, startOpen, onClose }: { text: string; purpose: AssistPurpose; onUse: (next: string) => void; startOpen?: boolean; onClose?: () => void }) {
   const { state } = useApp();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(startOpen ?? false);
   const [ask, setAsk] = useState("");
   const [draft, setDraft] = useState<{ text: string; model: string } | null>(null);
   const action = useAction();
@@ -173,7 +174,7 @@ export function Helper({ text, purpose, onUse }: { text: string; purpose: Assist
         <button type="button" className="btn sm" disabled={off || !ask.trim()} onClick={() => void run({ ask })}>
           {action.busy ? "在改…" : "改"}
         </button>
-        <button type="button" className="btn quiet sm" onClick={() => (setOpen(false), setDraft(null))}>
+        <button type="button" className="btn quiet sm" onClick={() => (setOpen(false), setDraft(null), onClose?.())}>
           收起
         </button>
       </div>

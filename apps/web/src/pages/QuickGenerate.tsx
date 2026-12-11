@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
-import { ASSET_KIND_LABEL, AUTONOMY_LABEL, WRITING_KINDS, estimateCost, gate, queueAhead, selectModel, type AssetKind, type ModelRecord, type Task, type Timeline } from "@super-media/core";
+import { ASSET_KIND_LABEL, AUTONOMY_LABEL, TASK_KIND_LABEL, WRITING_KINDS, estimateCost, gate, queueAhead, selectModel, type AssetKind, type ModelRecord, type Task, type Timeline } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState } from "../api";
 import { PromptLibrary } from "../prompts";
 import { Helper as Assist, LookPicks, ModeSwitch } from "../pickers";
-import { Empty, ErrorNote, Media, Money, Num, Seg, StatusTag, Switch, taskAmount } from "../ui";
+import { Empty, ErrorNote, Media, Money, Num, Seg, StatusTag, Sticker, Switch, taskAmount } from "../ui";
+import type { StickerName } from "../stickers";
 
 const RATIOS = ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"];
 export const STYLES = ["", "胶片写实", "干净商业", "电影感", "手绘插画", "水墨"];
@@ -12,13 +13,13 @@ export const STYLES = ["", "胶片写实", "干净商业", "电影感", "手绘�
 type Kind = "image" | "video" | "speech" | "music" | "text";
 
 /** 设计稿“从模板开始”的几张卡：去哪个页面、做什么。 */
-const STARTERS: Array<{ title: string; where: string; does: string; to: string; needs?: string }> = [
-  { title: "文字生图", where: "画布", does: "一句话出 4 张图，挑一张继续改", to: "/canvas?start=text-image" },
-  { title: "故事转分镜", where: "分镜", does: "贴进剧本，自动拆成镜头和角色", to: "/story/scenes" },
-  { title: "一句话成片", where: "导演", does: "研究、写稿、出素材、剪好", to: "/director" },
-  { title: "口播出镜", where: "视频生成", does: "写好稿子，选个形象和声音", to: "/story/video?mode=lip-sync", needs: "要一个能按声音对口型的视频模型" },
-  { title: "长视频切短片", where: "剪辑", does: "自动找高光，加字幕，出竖版", to: "/edit/transcript" },
-  { title: "商品图换背景", where: "图片工具", does: "抠图、换景、延展多个尺寸", to: "/canvas/image-tools?tool=cutout" },
+const STARTERS: Array<{ title: string; where: string; does: string; to: string; sticker: StickerName; needs?: string }> = [
+  { title: "文字生图", where: "画布", does: "一句话出 4 张图，挑一张继续改", to: "/canvas?start=text-image", sticker: "image" },
+  { title: "故事转分镜", where: "分镜", does: "贴进剧本，自动拆成镜头和角色", to: "/story/scenes", sticker: "frames" },
+  { title: "一句话成片", where: "导演", does: "研究、写稿、出素材、剪好", to: "/director", sticker: "film" },
+  { title: "口播出镜", where: "分镜", does: "写好稿子，选个形象和声音", to: "/story/video?mode=lip-sync", sticker: "mic", needs: "要一个能按声音对口型的视频模型" },
+  { title: "长视频切短片", where: "剪辑", does: "自动找高光，加字幕，出竖版", to: "/edit/transcript", sticker: "scissors" },
+  { title: "商品图换背景", where: "画布", does: "抠图、换景、延展多个尺寸", to: "/canvas/image-tools?tool=cutout", sticker: "wand" },
 ];
 
 export function QuickGenerate() {
@@ -39,7 +40,7 @@ export function QuickGenerate() {
         <Recent tasks={tasks} />
       </div>
       <aside className="col side">
-        <ActiveTasks tasks={tasks} queue={state.tasks} />
+        <ActiveTasks tasks={tasks} queue={state.tasks} state={state} />
         <Spend state={state} />
         <Helper state={state} />
       </aside>
@@ -60,6 +61,8 @@ function Composer({ state }: { state: AppState }) {
   const [looks, setLooks] = useState<Record<string, string>>({});
   const [quality, setQuality] = useState<"standard" | "high">("standard");
   const [library, setLibrary] = useState(false);
+  const [assist, setAssist] = useState(false);
+  const [reference, setReference] = useState("");
   const action = useAction();
   const navigate = useNavigate();
   const { project } = useApp();
@@ -78,22 +81,31 @@ function Composer({ state }: { state: AppState }) {
   const plan = useMemo(() => {
     const model: ModelRecord | undefined =
       modelId === "auto"
-        ? selectModel(state.models, { category: "image", mode: "text-to-image", preference: state.settings.preference.image }).chosen?.model
+        ? selectModel(state.models, { category: "image", mode: reference ? "image-edit" : "text-to-image", preference: state.settings.preference.image, prefer: state.settings.defaultModels?.image }).chosen?.model
         : imageModels.find((m) => m.id === modelId);
     if (!model) return null;
     const estimate = estimateCost(model, count);
     return { model, estimate, verdict: gate(estimate, state.settings, state.spent) };
-  }, [state, modelId, count, imageModels]);
+  }, [state, modelId, count, imageModels, reference]);
 
   const submit = () =>
     action.run(async () => {
-      await call("POST", "/api/generate/image", { prompt, ratio, count, modelId, style, skillId, rewrite, projectId: project?.id, assetIds, looks, quality });
+      await call("POST", "/api/generate/image", { prompt, ratio, count, modelId, style, skillId, rewrite, projectId: project?.id, assetIds, looks, quality, ...(reference ? { reference } : {}) });
       setPrompt("");
     });
 
+  const pickReference = (file: File) =>
+    action.run(async () => {
+      const saved = await upload(file);
+      if (saved.kind !== "image") throw new Error("参考图要一张图片。");
+      setReference(saved.url);
+    });
+  const referenceInput = useRef<HTMLInputElement>(null);
+  const chosen = assets.filter((a) => assetIds.includes(a.id));
+
   return (
-    <section className="card" aria-label="快速生成">
-      <div className="row between">
+    <section className="card quick" aria-label="快速生成">
+      <div className="row" style={{ gap: 8 }}>
         <Seg
           label="生成类型"
           value={kind}
@@ -106,103 +118,145 @@ function Composer({ state }: { state: AppState }) {
             { value: "text", label: "文字" },
           ]}
         />
-        <span className="meta">视频、配音、音乐的选项多，点了会带你去它们各自的页面</span>
+        {kind === "image" && (
+          <span className="row" style={{ marginLeft: "auto", gap: 6 }}>
+            <button
+              type="button"
+              className={`btn sm${rewrite && hasChat ? " on" : ""}`}
+              aria-pressed={rewrite && hasChat}
+              disabled={!hasChat}
+              title={hasChat ? "开着时，先让对话模型把你的话改写成图片模型吃的写法" : "没有接可用的对话模型，会按你的原话直接生成"}
+              onClick={() => setRewrite(!rewrite)}
+            >
+              帮我把提示词写细
+            </button>
+            <button type="button" className={`btn quiet sm${assist ? " on" : ""}`} aria-expanded={assist} onClick={() => setAssist((v) => !v)}>
+              小助手
+            </button>
+            <button type="button" className={`btn quiet sm${library ? " on" : ""}`} aria-expanded={library} onClick={() => setLibrary((v) => !v)}>
+              提示词库
+            </button>
+          </span>
+        )}
       </div>
       {kind === "text" ? (
         <Writing state={state} projectId={project?.id} />
       ) : (
         <>
-      <div className="row" style={{ gap: 6 }}>
-        <button type="button" className={`pill${library ? " on" : ""}`} aria-expanded={library} onClick={() => setLibrary((v) => !v)}>
-          提示词库
-        </button>
-      </div>
-      {library && (
-        <div className="card" style={{ padding: 10 }}>
-          <PromptLibrary mode="pick" onUse={(text) => (setPrompt(text), setLibrary(false))} />
-        </div>
-      )}
-
-      <label htmlFor="prompt" className="sr">
-        描述你想要的画面
-      </label>
-      <textarea
-        id="prompt"
-        className="input"
-        placeholder="比如：雪山顶的柴犬，清晨逆光，电影感"
-        value={prompt}
-        onChange={(e) => setPrompt(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && prompt.trim() && plan && !action.busy) void submit();
-        }}
-      />
-      <Assist text={prompt} purpose="image" onUse={setPrompt} />
-
-      <div className="row">
-        <Pick label="比例" value={ratio} onChange={setRatio} options={RATIOS.map((r) => [r, r])} />
-        <Pick label="数量" value={String(count)} onChange={(v) => setCount(Number(v))} options={[1, 2, 3, 4, 6, 8].map((n) => [String(n), `${n} 张`])} />
-        <Pick label="模型" value={modelId} onChange={setModelId} options={[["auto", "自动"], ...imageModels.map((m): [string, string] => [m.id, m.name])]} />
-        <Pick label="风格" value={style} onChange={setStyle} options={(STYLES.includes(style) ? STYLES : [...STYLES, style]).map((s) => [s, s || "不指定"])} />
-        <Pick label="画质" value={quality} onChange={(v) => setQuality(v as "standard" | "high")} options={[["standard", "标准"], ["high", "高"]]} />
-        <Pick label="做法" value={skillId} onChange={setSkillId} options={[["", "自由发挥"], ...state.skills.map((s): [string, string] => [s.id, s.name])]} />
-        {assets.length > 0 && (
-          <details className="pick-assets">
-            <summary className={`pill${assetIds.length ? " on" : ""}`}>@ 引用资产{assetIds.length ? ` ${assetIds.length}` : ""}</summary>
-            <div className="pick-list">
-              {assets.map((a) => (
-                <label key={a.id}>
-                  <input type="checkbox" checked={assetIds.includes(a.id)} onChange={(e) => setAssetIds(e.target.checked ? [...assetIds, a.id] : assetIds.filter((id) => id !== a.id))} />
-                  <span>
-                    <b>{a.name}</b> <span className="meta">{ASSET_KIND_LABEL[a.kind]} · {a.code}</span>
-                  </span>
-                </label>
-              ))}
-              <LookPicks assets={assets} chosen={assetIds} looks={looks} onChange={setLooks} />
-              <p className="meta">勾上的资产，它的设定会原样附在提示词后面，用来保持一致。角色有几套造型的，可以选这次穿哪套：发给模型的是那套造型的图，并说明穿的是什么。</p>
+          {library && (
+            <div className="card" style={{ padding: 10 }}>
+              <PromptLibrary mode="pick" onUse={(text) => (setPrompt(text), setLibrary(false))} />
             </div>
-          </details>
-        )}
-        <span className="pill" style={{ paddingRight: 4 }}>
-          <span id="rewrite-label">帮我把提示词写细</span>
-          <Switch on={rewrite && hasChat} onChange={setRewrite} labelledBy="rewrite-label" />
-        </span>
-      </div>
+          )}
 
-      {rewrite && !hasChat && <p className="meta">没有接可用的对话模型，会按你的原话直接生成。接一个对话模型后，提示词会先改写成图片模型吃的写法。</p>}
-      {quality === "high" && plan && !/gpt-image|dall-e-3/i.test(plan.model.name) && <p className="meta">{plan.model.name} 不一定认“画质”这个参数，为了不被拒，这次不发，按它自己的默认画质出。现在只有 gpt-image 系列和 dall-e-3 会真的收到“高画质”。</p>}
-      {skillId && (!rewrite || !hasChat) && <p className="meta">选了做法但没开改写：做法是通过改写提示词起作用的，这次不会生效。</p>}
+          <label htmlFor="prompt" className="sr">
+            描述你想要的画面
+          </label>
+          <textarea
+            id="prompt"
+            className="input composer-text"
+            placeholder="比如：雪山顶的柴犬，清晨逆光，电影感"
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && prompt.trim() && plan && !action.busy) void submit();
+            }}
+          />
+          {assist && <Assist key="open" text={prompt} purpose="image" onUse={setPrompt} startOpen onClose={() => setAssist(false)} />}
 
-      {imageModels.length === 0 ? (
-        <div className="notice warn row between">
-          <span>还没有接入图片模型，现在生成不了。</span>
-          <Link to="/settings/models" className="btn primary sm">
-            去接模型
-          </Link>
-        </div>
-      ) : (
-        <div className="row between">
-          <div className="stack" style={{ gap: 2 }}>
-            {plan ? (
-              <>
-                <span className="muted">
-                  会用 <b>{plan.model.name}</b>
-                  {plan.estimate.amount === null ? "，花费未知（这个模型没填单价）" : <>，预计 <Num className="price">¥{plan.estimate.amount.toFixed(2)}</Num></>}
-                </span>
-                {plan.verdict.action === "ask" && <span className="meta" style={{ color: "var(--amber)" }}>{plan.verdict.reason}，提交后会先等你确认</span>}
-              </>
+          <div className="row" style={{ gap: 6 }}>
+            <Chip label="比例" value={ratio} onChange={setRatio} options={RATIOS.map((r) => [r, r])} show={<b>{ratio}</b>} />
+            <Chip label="数量" value={String(count)} onChange={(v) => setCount(Number(v))} options={[1, 2, 3, 4, 6, 8].map((n) => [String(n), `${n} 张`])} show={<><b>{count}</b> 张</>} />
+            <Chip label="画质" value={quality} onChange={(v) => setQuality(v as "standard" | "high")} options={[["standard", "标准"], ["high", "高"]]} />
+            <Chip label="模型" value={modelId} onChange={setModelId} options={[["auto", "自动"], ...imageModels.map((m): [string, string] => [m.id, m.name])]} />
+            <Chip label="风格" value={style} onChange={setStyle} options={(STYLES.includes(style) ? STYLES : [...STYLES, style]).map((s) => [s, s || "不指定"])} />
+            <Chip label="做法" value={skillId} onChange={setSkillId} options={[["", "自由发挥"], ...state.skills.map((s): [string, string] => [s.id, s.name])]} />
+            {reference ? (
+              <button type="button" className="chip on" title="去掉这张参考图" onClick={() => setReference("")}>
+                <Sticker name="image" size={19} />
+                参考图 ×
+              </button>
             ) : (
-              <span className="muted">图片模型都用不了，去设置里看看原因。</span>
+              <button type="button" className="chip" disabled={action.busy} title="带一张图，按它来出（要能改图的模型）" onClick={() => referenceInput.current?.click()}>
+                <Sticker name="image" size={19} />
+                参考图
+              </button>
+            )}
+            <input
+              ref={referenceInput}
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              hidden
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (file) void pickReference(file);
+              }}
+            />
+            {assets.length > 0 && (
+              <details className="pick-assets">
+                <summary className={`chip${assetIds.length ? " on" : ""}`}>
+                  @ 主体{chosen.length ? `：${chosen[0]!.name}${chosen.length > 1 ? ` 等 ${chosen.length} 个` : ""}` : ""}
+                </summary>
+                <div className="pick-list">
+                  {assets.map((a) => (
+                    <label key={a.id}>
+                      <input type="checkbox" checked={assetIds.includes(a.id)} onChange={(e) => setAssetIds(e.target.checked ? [...assetIds, a.id] : assetIds.filter((id) => id !== a.id))} />
+                      <span>
+                        <b>{a.name}</b> <span className="meta">{ASSET_KIND_LABEL[a.kind]} · {a.code}</span>
+                      </span>
+                    </label>
+                  ))}
+                  <LookPicks assets={assets} chosen={assetIds} looks={looks} onChange={setLooks} />
+                  <p className="meta">勾上的资产，它的设定会原样附在提示词后面，用来保持一致。角色有几套造型的，可以选这次穿哪套：发给模型的是那套造型的图，并说明穿的是什么。</p>
+                </div>
+              </details>
+            )}
+            {imageModels.length > 0 && (
+              <div className="composer-go">
+                <span className="meta" title={plan ? `会用 ${plan.model.name}${plan.estimate.amount === null ? "，这个模型没填单价" : ""}` : undefined}>
+                  {plan ? plan.estimate.amount === null ? "花费未知" : <>预计 <Num className="price">¥{plan.estimate.amount.toFixed(2)}</Num></> : "没有能用的模型"}
+                </span>
+                <button type="button" className="btn primary lg" disabled={!prompt.trim() || !plan || action.busy} onClick={() => void submit()}>
+                  {action.busy ? "提交中" : "立即生成"}
+                </button>
+              </div>
             )}
           </div>
-          <button type="button" className="btn primary lg" disabled={!prompt.trim() || !plan || action.busy} onClick={() => void submit()}>
-            {action.busy ? "提交中" : "立即生成"}
-          </button>
-        </div>
-      )}
+
+          {imageModels.length === 0 && (
+            <div className="notice warn row between">
+              <span>还没有接入图片模型，现在生成不了。</span>
+              <Link to="/settings/models" className="btn primary sm">
+                去接模型
+              </Link>
+            </div>
+          )}
+          {imageModels.length > 0 && !plan && <span className="meta">图片模型都用不了{reference ? "（带参考图要能改图的模型）" : ""}，去设置里看看原因。</span>}
+          {plan?.verdict.action === "ask" && <span className="meta" style={{ color: "var(--amber)" }}>{plan.verdict.reason}，提交后会先等你确认</span>}
+          {quality === "high" && plan && !/gpt-image|dall-e-3/i.test(plan.model.name) && <span className="meta">{plan.model.name} 不一定认“画质”这个参数，为了不被拒，这次不发，按它自己的默认画质出。现在只有 gpt-image 系列和 dall-e-3 会真的收到“高画质”。</span>}
+          {skillId && (!rewrite || !hasChat) && <span className="meta">选了做法但没开“帮我把提示词写细”：做法是通过改写提示词起作用的，这次不会生效。</span>}
         </>
       )}
       <ErrorNote error={action.error} />
     </section>
+  );
+}
+
+/** 设计稿的选项小胶囊：显示“名字 值”，点了弹出下拉（下拉盖在胶囊上，看不见）。 */
+function Chip({ label, value, onChange, options, show }: { label: string; value: string; onChange: (v: string) => void; options: Array<[string, string]>; show?: React.ReactNode }) {
+  const text = options.find(([v]) => v === value)?.[1] ?? value;
+  return (
+    <label className="chip">
+      {label} {show ?? text}
+      <select aria-label={label} value={value} onChange={(e) => onChange(e.target.value)}>
+        {options.map(([v, t]) => (
+          <option key={v} value={v}>
+            {t}
+          </option>
+        ))}
+      </select>
+    </label>
   );
 }
 
@@ -301,14 +355,16 @@ function FromHand() {
   return (
     <section className="stack" aria-label="从手上的东西开始">
       <h2 className="sec-title">从手上的东西开始</h2>
-      <div className="starter-grid">
-        <Drop title="拖进一段视频" does="按文字剪、切成短片" accept="video/*,audio/*" busy={action.busy} onFile={(f) => void take("talk", f)} />
-        <Drop title="拖进一张图" does="重绘、扩图、换光" accept="image/png,image/jpeg,image/webp" busy={action.busy} onFile={(f) => void take("image", f)} />
-        <Drop title="拖进一段参考片" does="拆开它的节奏照着做" accept="video/*" busy={action.busy || !state.ffmpeg.available} onFile={(f) => void take("reference", f)} hint={state.ffmpeg.available ? "视频链接读不了，先把参考片存到电脑上" : "要先装 ffmpeg"} />
-        <Link className="starter-card" to="/edit/motion?part=page">
-          <span className="name">贴网址或设计稿</span>
-          <span className="meta">做成产品介绍</span>
-          <span className="meta">只读网页上的文字，不跑它的代码；设计稿先发布成网页</span>
+      <div className="hand-grid">
+        <Drop sticker="film" title="拖进一段视频" does="按文字剪、切成短片" accept="video/*,audio/*" busy={action.busy} onFile={(f) => void take("talk", f)} />
+        <Drop sticker="image" title="拖进一张图" does="重绘、扩图、换光" accept="image/png,image/jpeg,image/webp" busy={action.busy} onFile={(f) => void take("image", f)} />
+        <Drop sticker="eye" title="拖进一段参考片" does={state.ffmpeg.available ? "拆开它的节奏照着做" : "要先装 ffmpeg"} accept="video/*" busy={action.busy || !state.ffmpeg.available} onFile={(f) => void take("reference", f)} hint="视频链接读不了，先把参考片存到电脑上再拖进来" />
+        <Link className="hand-card" to="/edit/motion?part=page" title="只读网页上的文字，不跑它的代码；设计稿先发布成网页">
+          <Sticker name="wand" size={27} />
+          <span className="stack" style={{ gap: 0 }}>
+            <span className="name">贴网址或设计稿</span>
+            <span className="meta">做成产品介绍</span>
+          </span>
         </Link>
       </div>
       {step && <span className="meta">{step}</span>}
@@ -317,14 +373,15 @@ function FromHand() {
   );
 }
 
-function Drop({ title, does, accept, busy, onFile, hint }: { title: string; does: string; accept: string; busy: boolean; onFile: (file: File) => void; hint?: string }) {
+function Drop({ sticker, title, does, accept, busy, onFile, hint }: { sticker: StickerName; title: string; does: string; accept: string; busy: boolean; onFile: (file: File) => void; hint?: string }) {
   const input = useRef<HTMLInputElement>(null);
   const [over, setOver] = useState(false);
   return (
     <button
       type="button"
-      className={`starter-card${over ? " over" : ""}`}
+      className={`hand-card${over ? " over" : ""}`}
       disabled={busy}
+      title={hint}
       onClick={() => input.current?.click()}
       onDragOver={(e) => (e.preventDefault(), setOver(true))}
       onDragLeave={() => setOver(false)}
@@ -335,9 +392,11 @@ function Drop({ title, does, accept, busy, onFile, hint }: { title: string; does
         if (file) onFile(file);
       }}
     >
-      <span className="name">{title}</span>
-      <span className="meta">{does}</span>
-      {hint && <span className="meta">{hint}</span>}
+      <Sticker name={sticker} size={27} />
+      <span className="stack" style={{ gap: 0 }}>
+        <span className="name">{title}</span>
+        <span className="meta">{does}</span>
+      </span>
       <input
         ref={input}
         type="file"
@@ -359,17 +418,23 @@ function Starters() {
     <section className="stack" aria-label="从模板开始">
       <div className="row between">
         <h2 className="sec-title">从模板开始</h2>
-        <Link to="/settings/agents">全部模板和技能</Link>
+        <Link to="/settings/agents" style={{ fontSize: 13 }}>
+          全部模板和技能
+        </Link>
       </div>
-      <div className="starter-grid">
+      <div className="tpl-grid">
         {STARTERS.map((s) => (
-          <Link key={s.title} to={s.to} className="starter-card">
-            <span className="row between">
-              <span className="name">{s.title}</span>
-              <span className="tag">{s.where}</span>
+          <Link key={s.title} to={s.to} className="tpl-card" title={s.needs}>
+            <span className="tpl-icon" aria-hidden="true">
+              <Sticker name={s.sticker} size={27} />
             </span>
-            <span className="meta">{s.does}</span>
-            {s.needs && <span className="meta">{s.needs}</span>}
+            <span className="stack" style={{ gap: 1, flex: 1, minWidth: 0 }}>
+              <span className="row between" style={{ gap: 8, flexWrap: "nowrap" }}>
+                <span className="name">{s.title}</span>
+                <span className="tag">{s.where}</span>
+              </span>
+              <span className="meta">{s.does}</span>
+            </span>
           </Link>
         ))}
       </div>
@@ -392,31 +457,66 @@ function Pick({ label, value, onChange, options }: { label: string; value: strin
   );
 }
 
+/** 设计稿的“刚生成的”：一排小缩略图。点一张在下面展开，批准、存成资产、做视频这些都在展开的卡片里。 */
 function Recent({ tasks }: { tasks: Task[] }) {
-  const shown = tasks.slice(0, 12);
+  const [open, setOpen] = useState<string | null>(null);
+  const shown = tasks.slice(0, 6);
+  const picked = shown.find((t) => t.id === open);
   return (
     <section className="stack" style={{ gap: 8 }}>
       <div className="row between">
         <h2 className="sec-title">刚生成的</h2>
-        {tasks.length > 0 && (
-          <Link to="/tasks" style={{ fontSize: 13, fontWeight: 500 }}>
-            全部任务
-          </Link>
-        )}
+        <Link to="/assets/projects" style={{ fontSize: 13 }}>
+          全部项目
+        </Link>
       </div>
       {shown.length === 0 ? (
         <div className="card">
           <Empty sticker="spark">还没有生成过。写一句话试试，结果会出现在这里。</Empty>
         </div>
       ) : (
-        <div className="grid results">
+        <div className="recent-grid">
           {shown.map((task) => (
-            <ResultCard key={task.id} task={task} />
+            <button key={task.id} type="button" className="recent-item" aria-expanded={open === task.id} onClick={() => setOpen(open === task.id ? null : task.id)}>
+              <Thumb task={task} />
+              <span>{recentLine(task)}</span>
+            </button>
           ))}
+        </div>
+      )}
+      {picked && (
+        <div className="recent-open">
+          <ResultCard task={picked} />
         </div>
       )}
     </section>
   );
+}
+
+/** 缩略图：有结果就放第一张（选定了的那张），没有就放这一类的贴纸。 */
+function Thumb({ task }: { task: Task }) {
+  const out = task.outputs[(task.pick ?? 1) - 1] ?? task.outputs[0];
+  const kind = out?.kind ?? (task.kind === "video" ? "video" : task.kind === "image" ? "image" : "audio");
+  return (
+    <div className="recent-thumb" aria-hidden="true">
+      {out && kind === "image" ? (
+        <img src={out.url} alt="" loading="lazy" />
+      ) : out && kind === "video" ? (
+        <video src={out.url} muted preload="metadata" />
+      ) : (
+        <Sticker name={task.kind === "video" ? "film" : task.kind === "image" ? "image" : "note"} size={27} />
+      )}
+    </div>
+  );
+}
+
+/** 缩略图下面那一行：写的什么，加上数量或状态。 */
+function recentLine(task: Task): string {
+  const what = task.request.prompt.trim().replace(/[，,。.\n][\s\S]*$/, "").slice(0, 8).trim() || TASK_KIND_LABEL[task.kind];
+  const seconds = task.request.video?.seconds ?? task.request.music?.seconds ?? task.outputs[0]?.seconds;
+  const how =
+    task.status === "succeeded" ? (task.kind === "image" ? `${task.outputs.length} 张` : seconds ? `${Math.round(seconds)} 秒` : TASK_KIND_LABEL[task.kind]) : task.status === "running" ? "生成中" : task.status === "queued" ? "排队中" : task.status === "awaiting_approval" ? "等你确认" : task.status === "failed" ? "没成功" : "取消了";
+  return `${what} · ${how}`;
 }
 
 export function ResultCard({ task }: { task: Task }) {
@@ -695,37 +795,54 @@ function SaveAsset({ task }: { task: Task }) {
   );
 }
 
-/** queue：所有项目的任务。排队是全程序一起排的，前面有几个要按全部的算。 */
-function ActiveTasks({ tasks, queue }: { tasks: Task[]; queue: Task[] }) {
+/** 设计稿右边的“任务”：在跑的带百分比和进度条，排队的写前面还有几个，等确认的写为什么。queue 是所有项目的任务（排队是一起排的）。 */
+function ActiveTasks({ tasks, queue, state }: { tasks: Task[]; queue: Task[]; state: AppState }) {
   const active = tasks.filter((t) => t.status === "running" || t.status === "queued" || t.status === "awaiting_approval");
+  const projectOf = (task: Task) => state.projects.find((p) => p.id === task.projectId)?.name;
   return (
     <section className="card">
       <div className="card-head">
         <h2>任务</h2>
-        <Link to="/tasks" style={{ fontSize: 12.5, fontWeight: 500 }}>
+        <Link to="/tasks" style={{ fontSize: 12.5 }}>
           <Num>{active.length}</Num> 个进行中
         </Link>
       </div>
       {active.length === 0 ? (
         <p className="meta">现在没有在跑的任务。</p>
       ) : (
-        active.slice(0, 4).map((task, i) => (
-          <div key={task.id} className="stack" style={{ gap: 4 }}>
-            {i > 0 && <div className="hr" />}
-            <div className="row between">
-              <span className="name" style={{ flex: 1 }}>{task.request.prompt.slice(0, 18)}</span>
-              <StatusTag task={task} />
+        active.slice(0, 4).map((task, i) => {
+          const ahead = task.status === "queued" ? queueAhead(queue, task) : null;
+          const why = task.status === "awaiting_approval" ? (task.gateReason ?? "等你确认后开始") : task.status === "queued" ? (ahead ? `前面还有 ${ahead} 个` : "排在最前面，有空位就开始") : (task.step ?? "正在做");
+          return (
+            <div key={task.id} className="side-task">
+              {i > 0 && <div className="hr" />}
+              <div className="row between" style={{ flexWrap: "nowrap", gap: 8 }}>
+                <span className="name">
+                  {task.request.prompt.trim().slice(0, 12) || "没写提示词"} · {TASK_KIND_LABEL[task.kind]}
+                </span>
+                {task.status === "running" ? task.progress !== undefined ? <Num>{Math.round(task.progress)}%</Num> : null : <span className="tag warn">{task.status === "queued" ? "排队中" : "等你确认"}</span>}
+              </div>
+              {task.status === "running" && (
+                <div className={`bar${task.progress === undefined ? " busy" : ""}`} aria-hidden="true">
+                  <div style={task.progress === undefined ? undefined : { width: `${task.progress}%` }} />
+                </div>
+              )}
+              <span className="meta">{[projectOf(task), why].filter(Boolean).join(" · ")}</span>
             </div>
-            <span className="meta">{task.gateReason ?? task.step ?? (task.status === "queued" ? (queueAhead(queue, task) ? `前面还有 ${queueAhead(queue, task)} 个` : "排在最前面，有空位就开始") : "正在做")}</span>
-          </div>
-        ))
+          );
+        })
       )}
     </section>
   );
 }
 
+/** 设计稿的“本月花费”：花了多少、预算的进度，加一个“单次超过多少先问我”的开关（金额在“模型与接口”里改）。 */
 function Spend({ state }: { state: AppState }) {
   const { monthlyBudget, singleLimit } = state.settings;
+  const action = useAction();
+  // 关掉以后再打开，回到关之前的金额；这次打开页面之前就关着的，用 ¥5。
+  const last = useRef(singleLimit ?? 5);
+  if (singleLimit !== null) last.current = singleLimit;
   const pct = monthlyBudget ? Math.min(100, (state.spent / monthlyBudget) * 100) : 0;
   return (
     <section className="card">
@@ -739,24 +856,27 @@ function Spend({ state }: { state: AppState }) {
           <div style={{ width: `${pct}%` }} />
         </div>
       )}
-      <p className="meta">
-        {singleLimit === null ? "单次不设上限。" : `单次超过 ¥${singleLimit} 会先问你。`}只统计填了单价的模型。
-        <Link to="/settings/models" style={{ marginLeft: 4 }}>
-          改上限
-        </Link>
-      </p>
+      <div className="row between" style={{ flexWrap: "nowrap", gap: 10 }}>
+        <span id="ask-label" style={{ fontSize: 13, color: "var(--text-body)" }} title="只统计填了单价的模型；金额在“设置 · 模型与接口”里改">
+          单次超过 <Num>¥{singleLimit ?? last.current}</Num> 先问我
+        </span>
+        <Switch on={singleLimit !== null} labelledBy="ask-label" onChange={(on) => void action.run(() => call("PUT", "/api/settings", { singleLimit: on ? last.current : null }))} />
+      </div>
+      <ErrorNote error={action.error} />
     </section>
   );
 }
 
-/** 设计稿的“谁在帮你”：助手和放手程度，加上每一类现在接了几个模型。 */
+/** 设计稿的“谁在帮你”：助手和放手程度，“换”去智能体设置；下面每一类现在接了几个模型。 */
 function Helper({ state }: { state: AppState }) {
   const by = (category: string) => state.models.filter((m) => m.category === category && m.enabled);
   const assistant = state.models.find((m) => m.id === state.assistantModelId);
   const line = (ok: boolean, text: string) => (
-    <div className="row" style={{ gap: 8 }}>
-      <span className={`dot${ok ? "" : " warn"}`} aria-hidden="true" />
-      <span className="muted">{text}</span>
+    <div className="row" style={{ gap: 8, flexWrap: "nowrap", fontSize: 13, color: "var(--text-body)" }}>
+      <span aria-hidden="true" style={{ width: 14, display: "flex", justifyContent: "center" }}>
+        <span className={`dot${ok ? "" : " idle"}`} />
+      </span>
+      <span>{text}</span>
     </div>
   );
   const kinds: Array<[string, string, string]> = [
@@ -768,16 +888,13 @@ function Helper({ state }: { state: AppState }) {
   return (
     <section className="card">
       <div className="card-head">
-        <h2>谁在帮你</h2>
-        <Link to="/settings/models" className="btn sm">
-          管理
-        </Link>
-      </div>
-      <div className="row between">
-        <span className="muted">
-          {assistant ? `助手 ${assistant.name}` : "还没有能用的助手"} · {AUTONOMY_LABEL[state.settings.autonomy]}
-        </span>
-        <Link to="/settings/agents" className="meta">
+        <div className="stack" style={{ gap: 0, minWidth: 0 }}>
+          <h2>谁在帮你</h2>
+          <span className="meta">
+            {assistant ? assistant.name : "还没有能用的助手"} · {AUTONOMY_LABEL[state.settings.autonomy]}
+          </span>
+        </div>
+        <Link to="/settings/agents" className="btn sm">
           换
         </Link>
       </div>
@@ -786,6 +903,9 @@ function Helper({ state }: { state: AppState }) {
         return <span key={category}>{line(n > 0, n ? `${label}模型 ${n} 个` : `没接${label}模型，${does}用不了`)}</span>;
       })}
       {line(by("chat").length > 0, by("chat").length ? `对话模型 ${by("chat").length} 个，负责把提示词写细` : "没有对话模型，提示词不会改写")}
+      <Link to="/settings/models" className="meta">
+        管理模型
+      </Link>
     </section>
   );
 }
