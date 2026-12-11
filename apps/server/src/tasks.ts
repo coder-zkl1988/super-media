@@ -355,7 +355,7 @@ export class TaskManager extends EventEmitter {
       return { modelId, reasons: ["你指定的"], alternatives: [], rejected: [] };
     }
     const preference = category === "chat" || category === "other" ? "balanced" : settings.preference[category];
-    const selection = selectModel(models, { category, mode, preference });
+    const selection = selectModel(models, { category, mode, preference, ...(category !== "other" && settings.defaultModels?.[category] ? { prefer: settings.defaultModels[category] } : {}) });
     if (!selection.chosen) {
       const why = selection.rejected.length
         ? `接了 ${selection.rejected.length} 个${kind}模型，但都用不了：${selection.rejected.map((r) => `${r.model.name}（${r.reason}）`).join("，")}。`
@@ -368,6 +368,7 @@ export class TaskManager extends EventEmitter {
       reasons: selection.chosen.reasons,
       alternatives: selection.alternatives.map((c) => ({ modelId: c.model.id, score: c.score })),
       rejected: selection.rejected.map((r) => ({ modelId: r.model.id, reason: r.reason })),
+      preference,
     };
   }
 
@@ -643,7 +644,7 @@ export class TaskManager extends EventEmitter {
     const original = task.request.prompt;
     const { models, settings } = this.store.data;
     if (!task.request.rewrite || !settings.rewritePrompts) return { prompt: original, note: "按原话生成，没有改写" };
-    const chatModel = selectModel(models, { category: "chat", mode: "text", preference: settings.preference.chat }).chosen?.model;
+    const chatModel = selectModel(models, { category: "chat", mode: "text", preference: settings.preference.chat, prefer: settings.defaultModels?.chat }).chosen?.model;
     if (!chatModel) return { prompt: original, note: "没有接对话模型，按原话生成" };
 
     task.step = "正在把提示词写细";

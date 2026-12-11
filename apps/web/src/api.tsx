@@ -7,7 +7,7 @@ export interface AppState {
   settings: Settings;
   tasks: Task[];
   spent: number;
-  skills: Array<{ id: string; name: string; description: string; when: string }>;
+  skills: Array<{ id: string; name: string; description: string; when: string; category: string; mine: boolean }>;
   projects: Project[];
   assets: Asset[];
   chats: ChatSession[];
@@ -39,7 +39,7 @@ export interface AppState {
   /** 轻量副本：原片的地址对应一份小的。 */
   proxies: Array<{ src: string; status: "running" | "ready" | "failed"; url?: string; error?: string }>;
   /** 这台电脑上有没有 ffmpeg。没有就不能导出。 */
-  ffmpeg: { available: boolean; version?: string };
+  ffmpeg: { available: boolean; version?: string; h265?: boolean };
   /** 正在整组执行的分镜组，形如 "画布编号:分组编号"。 */
   canvasRuns: string[];
   /** 现在可以撤销的画布。 */

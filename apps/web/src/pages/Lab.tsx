@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Link } from "react-router";
+import { Link, useSearchParams } from "react-router";
 import { AUTONOMY_LABEL, type CanvasProposal, type ChatItem, type ChatSession, type PlanStep } from "@super-media/core";
 import { call, useAction, useApp, type AppState } from "../api";
 import { ErrorNote, Icon } from "../ui";
@@ -23,6 +23,21 @@ export function Lab() {
   const { state, project } = useApp();
   const [picked, setPicked] = useState<string | null>(null);
   const action = useAction();
+  // 从技能库点“用它”过来：开一段新对话，替你起个头。地址里的 skill 用完就去掉，刷新不会再开一段。
+  const [params, setParams] = useSearchParams();
+  const [opener, setOpener] = useState<{ sessionId: string; text: string } | null>(null);
+  const started = useRef(false);
+  const skill = state?.skills.find((k) => k.id === params.get("skill"));
+  useEffect(() => {
+    if (!skill || !project || started.current) return;
+    started.current = true;
+    void action.run(async () => {
+      const created = await call<ChatSession>("POST", "/api/chats", { projectId: project.id });
+      setOpener({ sessionId: created.id, text: `按“${skill.name}”这个技能来做：` });
+      setPicked(created.id);
+      setParams({}, { replace: true });
+    });
+  }, [skill, project]); // eslint-disable-line react-hooks/exhaustive-deps
   if (!state || !project) return <main className="lab" aria-busy="true" />;
 
   // 画布助手的对话在画布页里看，这里只列普通的创作对话。
@@ -68,7 +83,7 @@ export function Lab() {
       </aside>
 
       {session ? (
-        <Thread key={session.id} session={session} state={state} />
+        <Thread key={session.id} session={session} state={state} opener={opener?.sessionId === session.id ? opener.text : undefined} />
       ) : (
         <section className="card thread" style={{ alignItems: "flex-start", justifyContent: "center" }}>
           <h1 className="title-xl">说一句话，让助手去做</h1>
@@ -152,8 +167,9 @@ function RoundRefs({ state, projectId, refs, onChange }: { state: AppState; proj
   );
 }
 
-export function Thread({ session, state, selected, compact, hint }: { session: ChatSession; state: AppState; selected?: string[]; compact?: boolean; hint?: string }) {
-  const [text, setText] = useState("");
+export function Thread({ session, state, selected, compact, hint, opener }: { session: ChatSession; state: AppState; selected?: string[]; compact?: boolean; hint?: string; opener?: string }) {
+  // opener：从技能库点“用它”过来时替你起的头，后面接着写要做什么。
+  const [text, setText] = useState(opener ?? "");
   const [refs, setRefs] = useState<Refs>({ first: "", last: "", assetIds: [] });
   const action = useAction();
   const end = useRef<HTMLDivElement>(null);

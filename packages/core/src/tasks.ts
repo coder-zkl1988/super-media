@@ -1,3 +1,4 @@
+import type { Preference } from "./types";
 import type { Direction } from "./types";
 import type { VideoModeId } from "./video";
 
@@ -90,6 +91,14 @@ export interface TaskDecision {
   reasons: string[];
   alternatives: Array<{ modelId: string; score: number }>;
   rejected: Array<{ modelId: string; reason: string }>;
+  /** 自动挑的时候按哪种偏好挑的。用户指定模型时没有。 */
+  preference?: Preference;
+}
+
+/** 排着队的任务前面还有几个在排（先来的先跑）。不在排队的返回 null。 */
+export function queueAhead(tasks: Array<Pick<Task, "id" | "status" | "createdAt">>, task: Pick<Task, "id" | "status" | "createdAt">): number | null {
+  if (task.status !== "queued") return null;
+  return tasks.filter((t) => t.id !== task.id && t.status === "queued" && t.createdAt <= task.createdAt).length;
 }
 
 export interface Task {

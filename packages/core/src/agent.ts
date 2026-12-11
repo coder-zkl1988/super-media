@@ -137,6 +137,27 @@ export function chatTaskText(projectName: string, autonomy: Autonomy, canSee: bo
   ].join("\n");
 }
 
+/** 把做顺手的流程存成技能。只在用户明确要求时用。 */
+export const SAVE_SKILL_TOOL: ToolSpec = {
+  type: "function",
+  function: {
+    name: "save_skill",
+    description:
+      "只有用户明确说“把刚才的做法存成技能”“记成一个技能”这类话时才用，不要自己主动存。把这次做顺手的流程写成一份技能，存进用户自己的技能库，下次他或者你都能直接用。" +
+      "body 写成照着就能做的步骤：先弄清楚什么、按什么顺序做、每一步用什么、做完怎么检查。只写这次真的做过、做成了的，不要写没试过的。",
+    parameters: obj(
+      {
+        name: { type: "string", description: "短名字，比如“悬疑短片”" },
+        description: { type: "string", description: "一句话说它做什么" },
+        when: { type: "string", description: "什么时候用它" },
+        category: { type: "string", enum: ["专业影视", "商业广告", "短剧漫剧", "动漫游戏", "音乐 MV", "通用"] },
+        body: { type: "string" },
+      },
+      ["name", "description", "body"],
+    ),
+  },
+};
+
 /** 画布助手多出来的工具。 */
 export const CANVAS_TOOLS: ToolSpec[] = [
   {

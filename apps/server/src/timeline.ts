@@ -3,6 +3,7 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { writeZip } from "./zip";
 import { join } from "node:path";
 import {
   DEFAULT_BRAND,
@@ -15,6 +16,7 @@ import {
   pitchFilter,
   TimelineError,
   applyTimelineOps,
+  diffItems,
   emptyTimeline,
   findBeats,
   localAt,
@@ -27,7 +29,8 @@ import {
   normalizeTimelineOps,
   readImageInfo,
   readMediaInfo,
-  DELIVERY_PRESETS,
+  presetList,
+  type AnyPreset,
   deliveryFrame,
   deliveryName,
   reframeFilters,
@@ -100,6 +103,9 @@ export interface Probe {
 }
 
 /** 一次要跑的导出。 */
+/** 发布包的上限，和项目包一样。 */
+const PACK_LIMIT = 1024 * 1024 * 1024;
+
 interface Job {
   record: ExportRecord;
   timeline: Timeline;
@@ -118,7 +124,7 @@ interface Job {
 export class TimelineManager {
   private history = new Map<string, Array<Pick<Timeline, "tracks" | "clips"> & Partial<Pick<Timeline, "range" | "markers" | "buses">>>>();
   private jobs = new Map<string, ChildProcess>();
-  ffmpeg: { available: boolean; version?: string } = { available: false };
+  ffmpeg: { available: boolean; version?: string; h265?: boolean } = { available: false };
 
   constructor(
     private store: Store,
@@ -140,8 +146,16 @@ export class TimelineManager {
     return new Promise((resolve) => {
       execFile(this.bin.ffmpeg, ["-version"], { timeout: 10_000 }, (error, stdout) => {
         this.ffmpeg = error ? { available: false } : { available: true, version: /ffmpeg version (\S+)/.exec(stdout)?.[1] };
-        this.tasks.emit("change");
-        resolve();
+        if (error) {
+          this.tasks.emit("change");
+          return resolve();
+        }
+        // 有的 ffmpeg 没带 H.265 编码器，自定预设选了 H.265 时要先说。
+        execFile(this.bin.ffmpeg, ["-hide_banner", "-encoders"], { timeout: 10_000 }, (_, list) => {
+          this.ffmpeg.h265 = /\blibx265\b/.test(String(list ?? ""));
+          this.tasks.emit("change");
+          resolve();
+        });
       });
     });
   }
@@ -263,6 +277,17 @@ export class TimelineManager {
     this.history.set(timelineId, past.slice(-UNDO_DEPTH));
     this.restore(timeline, version);
     return timeline;
+  }
+
+  /** 只把一处差异撤回成那一版的样子，别的改动不动。撤回本身可以用“撤销”退回来。 */
+  revertItem(timelineId: string, versionId: string, key: string): Timeline {
+    const timeline = this.find(timelineId);
+    const version = timeline.versions.find((v) => v.id === versionId);
+    if (!version) throw new RequestError("找不到这个版本。");
+    const item = diffItems(version, timeline).find((d) => d.key === key);
+    if (!item) throw new RequestError("这一处现在已经和那一版一样了，或者时间线刚又改过。刷新一下再看。");
+    if (item.revert.length === 0) throw new RequestError("这一处没法单独撤回。");
+    return this.apply(timelineId, item.revert);
   }
 
   removeVersion(timelineId: string, versionId: string): Timeline {
@@ -452,18 +477,31 @@ export class TimelineManager {
    */
   deliver(timelineId: string, input: { presets: string[]; reframe: Reframe; platformLoudness: boolean }): ExportRecord[] {
     const timeline = this.ready(timelineId);
-    const presets = [...new Set(input.presets)].map((presetId) => DELIVERY_PRESETS.find((p) => p.id === presetId) ?? null);
+    const all = presetList(this.store.data.settings.deliveryPresets);
+    const presets = [...new Set(input.presets)].map((presetId) => all.find((p) => p.id === presetId) ?? null);
     if (presets.length === 0 || presets.includes(null)) throw new RequestError("至少选一个规格，而且只能选列出来的那些。");
+    const h265 = (presets as AnyPreset[]).filter((p) => p.codec === "h265");
+    if (h265.length && this.ffmpeg.h265 === false) throw new RequestError(`这台电脑上的 ffmpeg 没带 H.265 编码器（libx265），导不了“${h265.map((p) => p.label).join("”“")}”。换成 H.264，或者装一个带 libx265 的 ffmpeg。`);
     const snapshot = structuredClone(timeline);
     const batch = id();
-    const jobs = (presets as DeliveryPreset[]).map((preset): Job => {
+    const jobs = (presets as AnyPreset[]).map((preset): Job => {
       const frame = deliveryFrame(timeline, preset, input.reframe);
       const record = this.record(timeline, frame.out, "queued");
       record.batch = batch;
       record.preset = preset.label;
       record.filename = deliveryName(timeline.title, preset, frame.out);
       if (frame.note) record.notes.push(frame.note);
-      return { record, timeline: snapshot, render: { ...frame.canvas, fps: timeline.fps, finish: reframeFilters(frame, input.reframe), crf: preset.crf, audioKbps: preset.audioKbps }, out: frame.out, loudness: input.platformLoudness ? preset.loudness : (timeline.loudness ?? null) };
+      if (preset.custom) record.notes.push(`自定预设：${preset.note}`);
+      const fps = preset.fps ?? timeline.fps;
+      if (fps !== timeline.fps) record.fps = fps;
+      return {
+        record,
+        timeline: snapshot,
+        render: { ...frame.canvas, fps, finish: reframeFilters(frame, input.reframe), crf: preset.crf, audioKbps: preset.audioKbps, ...(preset.codec ? { codec: preset.codec } : {}), ...(preset.videoKbps ? { videoKbps: preset.videoKbps } : {}) },
+        out: frame.out,
+        // 自己存的预设里写了响度，就按它来；内置的要勾“按平台响度”才用。
+        loudness: input.platformLoudness || preset.custom ? preset.loudness : (timeline.loudness ?? null),
+      };
     });
     this.check(timeline, jobs[0]!.render);
     // 新的排在最上面，同一批里保持选的顺序。
@@ -487,6 +525,45 @@ export class TimelineManager {
   }
 
   private queue: Promise<void> = Promise.resolve();
+
+  /** 发布包用哪一批：给了批次就用那一批，没给就用这条时间线最近一批导成功的。 */
+  packBatch(timelineId: string, batch?: string): ExportRecord[] {
+    const done = this.store.data.exports.filter((e) => e.timelineId === timelineId && e.status === "succeeded" && e.url && e.batch);
+    const pick = batch || done[0]?.batch;
+    const records = done.filter((e) => e.batch === pick);
+    if (!records.length) throw new RequestError(batch ? "这一批里没有导成功的文件。" : "先在上面按平台导出一批，导成功了才能打发布包。");
+    return records;
+  }
+
+  /**
+   * 发布包：这一批的成片、每个成片按它自己的尺寸截一张封面、几版标题简介和署名，打成一个 zip。
+   * 封面取片子三分之一处那一帧，不是挑出来的“最好看的一帧”，作者觉得不合适要自己换。
+   */
+  async pack(records: ExportRecord[], text: string): Promise<{ url: string; name: string; files: string[]; size: number }> {
+    if (!this.ffmpeg.available) throw new RequestError("这台电脑上没有 ffmpeg，截不了封面。装好后重启本程序。");
+    const entries: Array<{ name: string; data: Uint8Array }> = [];
+    const files: string[] = [];
+    let total = 0;
+    for (const record of records) {
+      const file = join(this.store.mediaDir, record.url!.slice("/media/".length));
+      if (!existsSync(file)) throw new RequestError(`“${record.filename ?? record.preset}”这个文件找不到了，重新导一次再打包。`);
+      total += statSync(file).size;
+      if (total > PACK_LIMIT) throw new RequestError("这一批成片加起来超过 1GB，打不成一个包。分开下载，或者少选几个平台。");
+      const base = (record.filename ?? `${record.title}_${record.width}x${record.height}.mp4`).replace(/\.mp4$/i, "");
+      entries.push({ name: `成片/${base}.mp4`, data: readFileSync(file) });
+      const cover = await new Promise<Buffer>((resolve, reject) =>
+        execFile(this.bin.ffmpeg, ["-v", "error", "-ss", String(Math.max(0, record.duration / 3)), "-i", file, "-frames:v", "1", "-q:v", "3", "-f", "image2", "-c:v", "mjpeg", "-"], { encoding: "buffer", maxBuffer: 64 << 20, timeout: 60_000 }, (error, stdout) => (error || !stdout.length ? reject(new RequestError(`“${base}”截不出封面。`)) : resolve(stdout))),
+      );
+      entries.push({ name: `封面/${base}_${record.width}x${record.height}.jpg`, data: cover });
+      files.push(`${base}.mp4`, `${base}_${record.width}x${record.height}.jpg`);
+    }
+    entries.push({ name: "标题简介和署名.txt", data: new TextEncoder().encode(text) });
+    const name = `pack-${id()}.zip`;
+    const bytes = writeZip(entries);
+    writeFileSync(join(this.store.mediaDir, name), bytes);
+    const title = records[0]!.title.replace(/[^\p{L}\p{N} _-]+/gu, "").trim().slice(0, 40) || "成片";
+    return { url: `/media/${name}`, name: `${title}_发布包.zip`, files, size: bytes.length };
+  }
 
   private ready(timelineId: string): Timeline {
     const timeline = this.find(timelineId);
@@ -564,7 +641,7 @@ export class TimelineManager {
             record.progress = 100;
             if (probe) {
               const silent = !timeline.clips.some((c) => (c.kind === "audio" || (c.kind === "video" && c.hasAudio)) && c.volume > 0);
-              const { checks } = verifyDelivery({ ...job.out, fps: timeline.fps, seconds: planned.duration, loudness: target, silent }, { width: probe.width, height: probe.height, seconds: probe.seconds, fps: probe.fps ?? null, videoCodec: probe.videoCodec ?? null, audioCodec: probe.audioCodec ?? null, loudness: measured?.loudness ?? null, peak: measured?.peak ?? null });
+              const { checks } = verifyDelivery({ ...job.out, fps: job.render.fps, seconds: planned.duration, loudness: target, silent, ...(job.render.codec ? { codec: job.render.codec } : {}) }, { width: probe.width, height: probe.height, seconds: probe.seconds, fps: probe.fps ?? null, videoCodec: probe.videoCodec ?? null, audioCodec: probe.audioCodec ?? null, loudness: measured?.loudness ?? null, peak: measured?.peak ?? null });
               record.check = { seconds: probe.seconds ?? 0, width: probe.width ?? 0, height: probe.height ?? 0, hasAudio: probe.hasAudio, problems: checks.filter((c) => !c.ok).map((c) => c.text), checks, ...(measured ?? {}) };
             }
             finish("succeeded");

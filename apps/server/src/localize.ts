@@ -57,7 +57,7 @@ export class LocalizeManager {
     if (!lang) throw new RequestError("要说翻译成什么语言。");
     const lines = this.lines(this.timelines.find(timelineId), trackId);
     const { models, settings, providers } = this.store.data;
-    const model = selectModel(models, { category: "chat", mode: "text", preference: settings.preference.chat }).chosen?.model;
+    const model = selectModel(models, { category: "chat", mode: "text", preference: settings.preference.chat, prefer: settings.defaultModels?.chat }).chosen?.model;
     const provider = model && providers.find((p) => p.id === model.providerId);
     const apiKey = model && this.store.key(model.providerId);
     if (!model || !provider || !apiKey) throw new RequestError("翻译需要一个对话模型。去“设置 · 模型与接口”接一个。");

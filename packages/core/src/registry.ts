@@ -8,6 +8,8 @@ export interface SelectRequest {
   preference: Preference;
   /** 这次要出几张（或几秒），用来比较花费。 */
   units?: number;
+  /** 用户在“每种活儿默认用谁”里定的模型编号。能用就用它，用不了就照常自动挑。 */
+  prefer?: string;
 }
 
 export interface Candidate {
@@ -72,6 +74,16 @@ export function selectModel(models: ModelRecord[], req: SelectRequest): Selectio
     })
     .sort((a, b) => b.score - a.score || a.model.name.localeCompare(b.model.name));
 
+  if (req.prefer) {
+    const at = candidates.findIndex((c) => c.model.id === req.prefer);
+    if (at >= 0) {
+      const [picked] = candidates.splice(at, 1);
+      candidates.unshift({ ...picked!, reasons: ["你在“每种活儿默认用谁”里定了它", ...picked!.reasons] });
+    } else if (candidates[0]) {
+      const why = rejected.find((r) => r.model.id === req.prefer)?.reason ?? (models.some((m) => m.id === req.prefer) ? "不是这一类的模型" : "已经删掉了");
+      candidates[0] = { ...candidates[0], reasons: [`默认的那个这次用不了（${why}），按偏好自动挑了这个`, ...candidates[0].reasons] };
+    }
+  }
   const [chosen, ...alternatives] = candidates;
   return { chosen: chosen ?? null, alternatives, rejected };
 }

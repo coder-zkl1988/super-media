@@ -143,6 +143,7 @@ button:disabled { cursor: not-allowed; }
 .btn.sm { height: 28px; padding: 0 10px; font-size: 12px; border-radius: 8px; }
 .btn.lg { height: 40px; padding: 0 22px; font-size: 14.5px; }
 .btn:disabled:not(.primary) { color: var(--text-2); background: var(--surface); }
+.btn[aria-disabled="true"] { pointer-events: none; color: var(--text-2); background: var(--surface); }
 
 .tag { padding: 2px 6px; border-radius: 5px; background: var(--surface); color: var(--text-body); font-size: 10.5px; font-weight: 500; line-height: 1.4; white-space: nowrap; display: inline-flex; align-items: center; gap: 5px; }
 .tag.ok { background: var(--teal-tint); color: var(--ink); }
@@ -393,6 +394,7 @@ textarea.input.raw-edit { height: 180px; padding: 8px 10px; font-family: ui-mono
 .measure > div { display: flex; flex-direction: column; gap: 2px; padding: 12px; border-radius: 10px; background: var(--ink); }
 .measure .big { font-size: 30px; font-weight: 500; color: var(--lime); line-height: 1; }
 .measure .meta { color: rgba(255, 255, 255, 0.6); }
+:root[data-theme="dark"] .measure > div { background: var(--muted); border: 1px solid var(--border); }
 
 /* 动效、版本与审片、交付 */
 .motion-stage { width: 100%; border-radius: 10px; overflow: hidden; background-color: #6f7472; background-image: linear-gradient(45deg, #666b69 25%, transparent 25%, transparent 75%, #666b69 75%), linear-gradient(45deg, #666b69 25%, transparent 25%, transparent 75%, #666b69 75%); background-size: 20px 20px; background-position: 0 0, 10px 10px; }
@@ -403,6 +405,8 @@ textarea.input.raw-edit { height: 180px; padding: 8px 10px; font-family: ui-mono
 .review-row.done .review-text { color: var(--text-2); text-decoration: line-through; }
 .review-row input[type="checkbox"], .preset input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--ink); flex: none; }
 .diff { margin: 0; padding: 10px 12px 10px 28px; border-radius: 10px; background: var(--surface); font-size: 13px; line-height: 1.7; }
+.diff .diff-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.diff .diff-row .btn { flex: none; }
 .preset { display: flex; align-items: flex-start; gap: 10px; padding: 9px 11px; border-radius: 10px; background: var(--surface); }
 .preset.on { box-shadow: inset 0 0 0 1.5px var(--ink); }
 .preset input { margin-top: 3px; }
@@ -739,3 +743,17 @@ input.kelvin { accent-color: #e7a64a; }
 .basket { display: flex; flex-direction: column; gap: 8px; padding: 10px; border-radius: 10px; background: var(--surface); }
 .lib-item { padding: 8px 0; border-top: 1px solid var(--divider); }
 .lib-item.on .name { color: var(--ink); }
+
+/* 每种活儿默认用谁：名字、模型、偏好一行。窄了就换行。 */
+.job-row { display: grid; grid-template-columns: 6.5em minmax(0, 1fr); gap: 6px 8px; align-items: center; padding: 4px 0; }
+.job-row select { min-width: 0; width: 100%; }
+.job-row > :last-child { grid-column: 2; justify-self: start; }
+
+/* 任务中心：这一档的分数条。 */
+.tier-bars { display: grid; gap: 6px; }
+.tier-bar { display: grid; grid-template-columns: 3em minmax(0, 1fr) 2em; gap: 8px; align-items: center; font-size: 13px; }
+.tier-bar .num { text-align: right; }
+
+/* 发布包里一版一版的标题简介：点一下复制。 */
+.pick-line { text-align: left; padding: 8px 10px; border-radius: 10px; background: var(--surface); border: 1px solid transparent; font: inherit; color: inherit; cursor: pointer; }
+.pick-line:hover { border-color: var(--line); }

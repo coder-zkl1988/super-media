@@ -252,7 +252,7 @@ export class DirectorManager {
   private chatModel(vision = false): { model: ModelRecord; endpoint: { baseUrl: string; apiKey: string } } | null {
     const { models, settings, providers } = this.store.data;
     const pool = vision ? models.filter((m) => m.modes.includes("vision")) : models;
-    const model = selectModel(pool, { category: "chat", mode: vision ? "vision" : "text", preference: settings.preference.chat }).chosen?.model;
+    const model = selectModel(pool, { category: "chat", mode: vision ? "vision" : "text", preference: settings.preference.chat, prefer: settings.defaultModels?.chat }).chosen?.model;
     const provider = model && providers.find((x) => x.id === model.providerId);
     const apiKey = model && this.store.key(model.providerId);
     return model && provider && apiKey ? { model, endpoint: { baseUrl: provider.baseUrl, apiKey } } : null;
@@ -310,8 +310,8 @@ export class DirectorManager {
   /** 按镜头数估一下要花多少：每个镜头一张图，加上旁白的字数；要动态镜头就再加视频的秒数，要配乐就再加配乐的秒数。用的是用户在模型上填的单价。 */
   estimate(shots: number, narrationChars: number, voice: string, extra: { videoSeconds?: number; musicSeconds?: number } = {}): { amount: number | null; lines: string[] } {
     const { models, settings } = this.store.data;
-    const image = selectModel(models, { category: "image", mode: "text-to-image", preference: settings.preference.image }).chosen?.model;
-    const speech = voice ? selectModel(models, { category: "speech", mode: "tts", preference: settings.preference.speech }).chosen?.model : undefined;
+    const image = selectModel(models, { category: "image", mode: "text-to-image", preference: settings.preference.image, prefer: settings.defaultModels?.image }).chosen?.model;
+    const speech = voice ? selectModel(models, { category: "speech", mode: "tts", preference: settings.preference.speech, prefer: settings.defaultModels?.speech }).chosen?.model : undefined;
     const lines: string[] = [];
     let amount: number | null = 0;
     if (!image) {
@@ -331,7 +331,7 @@ export class DirectorManager {
       }
     }
     if (extra.videoSeconds) {
-      const video = selectModel(models, { category: "video", mode: "first-frame", preference: settings.preference.video }).chosen?.model;
+      const video = selectModel(models, { category: "video", mode: "first-frame", preference: settings.preference.video, prefer: settings.defaultModels?.video }).chosen?.model;
       if (!video) lines.push("没有能“图生视频”的模型，镜头会退回成静态图加推拉。");
       else {
         const cost = estimateCost(video, extra.videoSeconds);
@@ -340,7 +340,7 @@ export class DirectorManager {
       }
     }
     if (extra.musicSeconds) {
-      const music = selectModel(models, { category: "music", mode: "music", preference: settings.preference.music }).chosen?.model;
+      const music = selectModel(models, { category: "music", mode: "music", preference: settings.preference.music, prefer: settings.defaultModels?.music }).chosen?.model;
       if (!music) lines.push("没有能生成音乐的模型，这条片子不会有配乐。");
       else {
         const cost = estimateCost(music, extra.musicSeconds);

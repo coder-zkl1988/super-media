@@ -1,8 +1,17 @@
 import { useState } from "react";
 import { Link } from "react-router";
-import { AUTONOMY_LABEL, imageTool, RECIPE_TOOLS, type Autonomy, type CustomAction, type Recipe, type RecipeStep, type Skill } from "@super-media/core";
+import { AUTONOMY_LABEL, DEFAULT_AGENT, PROMPT_STEPS, SKILL_CATEGORIES, type PromptStepId, imageTool, RECIPE_TOOLS, type AgentPermissions, type Autonomy, type CustomAction, type Recipe, type RecipeStep, type Skill } from "@super-media/core";
 import { call, useAction, useApp, type AppState } from "../api";
-import { ErrorNote, Seg } from "../ui";
+import { ErrorNote, Seg, Switch } from "../ui";
+
+type SkillInfo = AppState["skills"][number];
+
+const PERMISSIONS: Array<{ key: keyof AgentPermissions; label: string; note: string }> = [
+  { key: "canvas", label: "可以改画布和分镜", note: "关掉后，助手和外面连进来的智能体只能读画布、出主意，不能提交改动。" },
+  { key: "timeline", label: "可以改时间线", note: "关掉后，剪辑助手只能读时间线、出主意；“按审片意见改”也用不了。" },
+  { key: "askBeforeSpend", label: "花钱之前先问我", note: "助手发起的每一次生成都先停在“等你确认”，不管花多少。" },
+  { key: "notify", label: "做完响一声提醒我", note: "助手做完一轮时响一声；浏览器允许的话再弹个通知。只在这个页面开着时有效。" },
+];
 
 const AUTONOMY_NOTE: Record<Autonomy, string> = {
   ask: "每一次生成都先停下来等你批准。",
@@ -48,31 +57,139 @@ export function Agents() {
               </Link>
             </div>
           )}
-          <p className="meta">助手自动用已验证能调工具的对话模型，能看图的优先。让外面的智能体（通过 MCP）连进来放在第 10 阶段做。</p>
+          <p className="meta">
+            助手自动用已验证能调工具的对话模型，能看图的优先；在“模型与接口”的“每种活儿默认用谁”里可以定死一个。Claude Code、Cursor 这类外面的智能体通过 MCP 连进来，在<Link to="/settings/plugins">扩展与存储</Link>里打开。
+          </p>
         </section>
 
         <section className="card">
           <h2>放手程度</h2>
           <Seg label="放手程度" value={autonomy} onChange={(value) => void action.run(() => call("PUT", "/api/settings", { autonomy: value }))} options={(Object.keys(AUTONOMY_LABEL) as Autonomy[]).map((value) => ({ value, label: AUTONOMY_LABEL[value] }))} />
           <p className="muted">{AUTONOMY_NOTE[autonomy]}</p>
+          <div className="hr" />
+          {PERMISSIONS.map(({ key, label, note }) => {
+            const on = (state.settings.agent ?? DEFAULT_AGENT)[key];
+            return (
+              <div key={key} className="row between" style={{ alignItems: "flex-start" }}>
+                <div className="stack" style={{ gap: 0, flex: "1 1 240px" }}>
+                  <span id={`perm-${key}`} style={{ fontWeight: 500 }}>
+                    {label}
+                  </span>
+                  <span className="meta">{note}</span>
+                </div>
+                <Switch
+                  on={on}
+                  labelledBy={`perm-${key}`}
+                  onChange={(value) =>
+                    void action.run(async () => {
+                      // 打开提醒时顺便问浏览器要通知权限；不给也照样响。
+                      if (key === "notify" && value && typeof Notification !== "undefined" && Notification.permission === "default") await Notification.requestPermission().catch(() => undefined);
+                      await call("PUT", "/api/settings", { agent: { [key]: value } });
+                    })
+                  }
+                />
+              </div>
+            );
+          })}
           <ErrorNote error={action.error} />
         </section>
 
-        <section className="card">
-          <div className="card-head">
-            <h2>技能库</h2>
-            <span className="meta">一份写好的做法，助手照着做</span>
-          </div>
-          {state.skills.length === 0 && <p className="muted">还没有技能。在程序目录的 skills 文件夹里放 Markdown 文件就能加。</p>}
-          {state.skills.map((skill) => (
-            <SkillRow key={skill.id} skill={skill} />
-          ))}
-          <p className="meta">技能目录每次都会告诉助手；全文只有在它决定用某一份时才去读。在快速生成里选“做法”也是用的这些。现在只能通过往 skills 文件夹放文件来加，界面里新建放在后面做。</p>
-        </section>
+        <SkillLibrary skills={state.skills} />
         <Actions state={state} />
+        <StepPrompts state={state} />
         <Recipes state={state} />
       </div>
     </main>
+  );
+}
+
+/**
+ * 流程里的小助手：剧本流程里每一步交给模型的那段说明。改一次存一版，可以换回任何一版或默认的。
+ * 改不了的是程序靠它检查结果的那几句，界面上写明了是哪几句。
+ */
+function StepPrompts({ state }: { state: AppState }) {
+  const [open, setOpen] = useState<PromptStepId | null>(null);
+  return (
+    <section className="card">
+      <div className="card-head">
+        <h2>流程里的小助手</h2>
+        <span className="meta">各管一件事，可以单独改提示词</span>
+      </div>
+      {PROMPT_STEPS.map((step) => {
+        const own = state.settings.prompts?.[step.id];
+        const use = own?.use ?? -1;
+        return (
+          <div key={step.id} className="stack" style={{ gap: 6, padding: "8px 0", borderTop: "1px solid var(--divider)" }}>
+            <div className="row between">
+              <div className="stack" style={{ gap: 0, flex: "1 1 220px" }}>
+                <span className="row" style={{ gap: 6 }}>
+                  <span className="name">{step.label}</span>
+                  <span className="tag">{use < 0 ? "默认" : `v${use + 1}`}</span>
+                </span>
+                <span className="meta">{step.what}</span>
+              </div>
+              <button type="button" className="btn sm" aria-expanded={open === step.id} onClick={() => setOpen(open === step.id ? null : step.id)}>
+                {open === step.id ? "收起" : "改提示词"}
+              </button>
+            </div>
+            {open === step.id && <StepEditor step={step} own={own} />}
+          </div>
+        );
+      })}
+      <p className="meta">原来设计里“认角色、认场景、认道具”是三步；程序里是一次一起认（一次调用，名字不会对不上），所以这里是“认对象”一步。</p>
+    </section>
+  );
+}
+
+function StepEditor({ step, own }: { step: (typeof PROMPT_STEPS)[number]; own?: { versions: Array<{ text: string; at: string }>; use: number } }) {
+  const use = own?.use ?? -1;
+  const current = use >= 0 ? (own?.versions[use]?.text ?? step.rules) : step.rules;
+  const [draft, setDraft] = useState(current);
+  const [sample, setSample] = useState("");
+  const [tried, setTried] = useState<{ reply: string; result: string; ok: boolean } | null>(null);
+  const action = useAction();
+  const trying = useAction();
+  const versions = own?.versions ?? [];
+  return (
+    <div className="stack" style={{ gap: 8, paddingLeft: 10, borderLeft: "2px solid var(--divider)" }}>
+      <div className="row" style={{ gap: 4 }} role="group" aria-label={`${step.label}用哪一版`}>
+        <button type="button" className={`pill${use < 0 ? " on" : ""}`} aria-pressed={use < 0} onClick={() => (setDraft(step.rules), void action.run(() => call("POST", `/api/prompt-steps/${step.id}/use`, { use: -1 })))}>
+          默认
+        </button>
+        {versions.map((v, i) => (
+          <button key={v.at} type="button" className={`pill${use === i ? " on" : ""}`} aria-pressed={use === i} title={`存于 ${new Date(v.at).toLocaleString("zh-CN", { hour12: false })}`} onClick={() => (setDraft(v.text), void action.run(() => call("POST", `/api/prompt-steps/${step.id}/use`, { use: i })))}>
+            v{i + 1}
+          </button>
+        ))}
+      </div>
+      <textarea className="input" rows={8} aria-label={`${step.label}的说明`} value={draft} onChange={(e) => setDraft(e.target.value)} />
+      <span className="meta">改不了的部分：{step.fixed}。这些程序会自动接在后面，用来检查模型回的结果。</span>
+      <div className="row">
+        <button type="button" className="btn primary sm" disabled={action.busy || draft.trim() === current.trim() || draft.trim().length < 10} onClick={() => void action.run(() => call("POST", `/api/prompt-steps/${step.id}/versions`, { text: draft }))}>
+          存成新的一版并用它
+        </button>
+        <button type="button" className="btn quiet sm" disabled={draft === step.rules} onClick={() => setDraft(step.rules)}>
+          填回默认的
+        </button>
+      </div>
+      <ErrorNote error={action.error} />
+      <span className="name">拿一段剧本试试</span>
+      <textarea className="input" rows={4} aria-label="试用的剧本" placeholder="贴一小段剧本，用上面框里的说明跑一次（会花一次对话模型的钱，不改任何剧本）" value={sample} onChange={(e) => setSample(e.target.value)} />
+      <button type="button" className="btn sm" style={{ alignSelf: "flex-start" }} disabled={trying.busy || sample.trim().length < 10} onClick={() => void trying.run(async () => setTried(await call("POST", `/api/prompt-steps/${step.id}/try`, { text: draft, sample })))}>
+        {trying.busy ? "正在试…" : "试一下"}
+      </button>
+      <ErrorNote error={trying.error} />
+      {tried && (
+        <div className="stack" style={{ gap: 4 }}>
+          <span className={tried.ok ? "meta" : "meta warn-text"}>{tried.ok ? "程序检查通过，结果是：" : tried.result}</span>
+          {tried.ok && <pre className="raw">{tried.result}</pre>}
+          <details>
+            <summary className="meta">模型的原话</summary>
+            <pre className="raw">{tried.reply}</pre>
+          </details>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -270,28 +387,126 @@ function RecipeRow({ recipe, projectId, state }: { recipe: Recipe; projectId?: s
   );
 }
 
-function SkillRow({ skill }: { skill: { id: string; name: string; description: string; when: string } }) {
-  const [body, setBody] = useState<string | null>(null);
+/** 技能库：按分类筛，自带的只能看，自己写的能改能删。“用它”是带着这个技能去创作对话里开个头。 */
+function SkillLibrary({ skills }: { skills: SkillInfo[] }) {
+  const [filter, setFilter] = useState<string>("全部");
+  const [writing, setWriting] = useState(false);
+  const shown = skills.filter((k) => filter === "全部" || (filter === "我的" ? k.mine : k.category === filter));
+  const filters = ["全部", ...SKILL_CATEGORIES.filter((c) => skills.some((k) => k.category === c)), ...(skills.some((k) => k.mine) ? ["我的"] : [])];
+  return (
+    <section className="card">
+      <div className="card-head">
+        <h2>技能库</h2>
+        <span className="meta">一份写好的做法，智能体照着做</span>
+      </div>
+      <div className="row" style={{ gap: 6 }} role="group" aria-label="按分类看">
+        {filters.map((f) => (
+          <button key={f} type="button" className={`pill${filter === f ? " on" : ""}`} aria-pressed={filter === f} onClick={() => setFilter(f)}>
+            {f}
+          </button>
+        ))}
+        <button type="button" className="btn sm" style={{ marginLeft: "auto" }} aria-expanded={writing} onClick={() => setWriting(!writing)}>
+          写一个技能
+        </button>
+      </div>
+      {writing && <SkillForm onDone={() => setWriting(false)} />}
+      {skills.length === 0 && <p className="muted">还没有技能。</p>}
+      {skills.length > 0 && shown.length === 0 && <p className="muted">这个分类下没有技能。</p>}
+      {shown.map((skill) => (
+        <SkillRow key={skill.id} skill={skill} />
+      ))}
+      <p className="meta">技能目录每次都会告诉助手，全文只有在它决定用某一份时才去读；在快速生成里选“做法”也是用的这些。你做顺手的流程也可以在对话里让智能体总结成技能（直接说“把刚才的做法存成技能”），下次直接用。自己写的存在数据目录的 skills 文件夹里，升级程序不会冲掉。</p>
+    </section>
+  );
+}
+
+/** 写一个技能，或者改自己写的那一个。 */
+function SkillForm({ skill, onDone }: { skill?: Skill; onDone: () => void }) {
+  const [name, setName] = useState(skill?.name ?? "");
+  const [description, setDescription] = useState(skill?.description ?? "");
+  const [when, setWhen] = useState(skill?.when ?? "");
+  const [category, setCategory] = useState(skill?.category ?? "通用");
+  const [body, setBody] = useState(skill?.body ?? "");
   const action = useAction();
-  const toggle = () => {
-    if (body !== null) return setBody(null);
-    void action.run(async () => setBody((await call<Skill>("GET", `/api/skills/${skill.id}`)).body));
-  };
+  return (
+    <form
+      className="stack"
+      style={{ gap: 8, padding: "10px 0", borderTop: "1px solid var(--divider)" }}
+      aria-label={skill ? `改技能“${skill.name}”` : "写一个技能"}
+      onSubmit={(e) => {
+        e.preventDefault();
+        void action.run(async () => {
+          await call("POST", "/api/skills", { ...(skill ? { id: skill.id } : {}), name, description, when, category, body });
+          onDone();
+        });
+      }}
+    >
+      <div className="row">
+        <input className="input" style={{ flex: "1 1 140px" }} aria-label="技能的名字" placeholder="名字，比如：悬疑短片" value={name} onChange={(e) => setName(e.target.value)} />
+        <select className="input" aria-label="分类" value={category} onChange={(e) => setCategory(e.target.value)}>
+          {SKILL_CATEGORIES.map((c) => (
+            <option key={c} value={c}>
+              {c}
+            </option>
+          ))}
+        </select>
+      </div>
+      <input className="input" aria-label="一句话说它做什么" placeholder="一句话说它做什么，比如：黑色电影风格，3 场戏，反转结尾" value={description} onChange={(e) => setDescription(e.target.value)} />
+      <input className="input" aria-label="什么时候用" placeholder="什么时候用（可不写），比如：要拍一条 1 分钟以内的悬疑短片时" value={when} onChange={(e) => setWhen(e.target.value)} />
+      <textarea className="input" rows={8} aria-label="具体怎么做" placeholder={"具体怎么做，写成照着就能做的步骤：\n1. 先弄清楚……\n2. ……\n做完检查：……"} value={body} onChange={(e) => setBody(e.target.value)} />
+      <ErrorNote error={action.error} />
+      <div className="row">
+        <button type="submit" className="btn primary sm" disabled={action.busy || !name.trim() || !description.trim() || body.trim().length < 20}>
+          {skill ? "存好" : "存进技能库"}
+        </button>
+        <button type="button" className="btn quiet sm" onClick={onDone}>
+          不写了
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function SkillRow({ skill }: { skill: SkillInfo }) {
+  const [full, setFull] = useState<Skill | null>(null);
+  const [editing, setEditing] = useState(false);
+  const action = useAction();
+  const load = () => action.run(async () => setFull(await call<Skill>("GET", `/api/skills/${skill.id}`)));
   return (
     <div className="stack" style={{ padding: "8px 0", borderTop: "1px solid var(--divider)" }}>
       <div className="row between">
-        <div className="stack" style={{ gap: 0 }}>
-          <span className="name">{skill.name}</span>
+        <div className="stack" style={{ gap: 0, flex: "1 1 220px" }}>
+          <span className="row" style={{ gap: 6 }}>
+            <span className="name">{skill.name}</span>
+            <span className="tag">{skill.category}</span>
+            {skill.mine && <span className="tag ok">我的</span>}
+          </span>
           <span className="meta">
             {skill.description}
             {skill.when ? `。适合：${skill.when}` : ""}
           </span>
         </div>
-        <button type="button" className="btn sm" aria-expanded={body !== null} onClick={toggle}>
-          {body !== null ? "收起" : "看全文"}
-        </button>
+        <div className="row" style={{ gap: 4 }}>
+          <Link className="btn primary sm" to={`/lab?skill=${encodeURIComponent(skill.id)}`}>
+            用它
+          </Link>
+          <button type="button" className="btn sm" aria-expanded={full !== null && !editing} onClick={() => (full && !editing ? setFull(null) : (setEditing(false), void load()))}>
+            {full && !editing ? "收起" : "看全文"}
+          </button>
+          {skill.mine && (
+            <>
+              <button type="button" className="btn quiet sm" onClick={() => void action.run(async () => (setFull(await call<Skill>("GET", `/api/skills/${skill.id}`)), setEditing(true)))}>
+                改
+              </button>
+              <button type="button" className="btn quiet sm" disabled={action.busy} onClick={() => window.confirm(`删掉技能“${skill.name}”？`) && void action.run(() => call("DELETE", `/api/skills/${skill.id}`))}>
+                删掉
+              </button>
+            </>
+          )}
+        </div>
       </div>
-      {body !== null && <pre className="raw">{body}</pre>}
+      {full && !editing && <pre className="raw">{full.body}</pre>}
+      {full && editing && <SkillForm skill={full} onDone={() => (setEditing(false), setFull(null))} />}
       <ErrorNote error={action.error} />
     </div>
   );

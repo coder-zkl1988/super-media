@@ -20,6 +20,10 @@ export interface RenderOptions {
   crf?: number;
   /** 声音码率（kbps），默认 192。 */
   audioKbps?: number;
+  /** 视频编码，默认 H.264。H.265 加 hvc1 标签，苹果的播放器才认。 */
+  codec?: "h264" | "h265";
+  /** 定码率（kbps）。有它就按码率出，不看 crf。 */
+  videoKbps?: number;
   width: number;
   height: number;
   fps: number;
@@ -314,7 +318,7 @@ export function renderPlan(timeline: Timeline, resolve: (src: string) => string,
   return {
     duration,
     notes,
-    args: ["-hide_banner", "-nostdin", ...inputs, "-filter_complex", [...pictures, ...filters].join(";"), "-map", "[vout]", "-map", "[aout]", "-c:v", "libx264", "-preset", "veryfast", "-crf", String(options.crf ?? 20), "-r", String(fps), "-c:a", "aac", "-b:a", `${options.audioKbps ?? 192}k`, "-ar", "48000", "-t", n(duration), "-movflags", "+faststart", "-progress", "pipe:1", "-y", output],
+    args: ["-hide_banner", "-nostdin", ...inputs, "-filter_complex", [...pictures, ...filters].join(";"), "-map", "[vout]", "-map", "[aout]", ...videoArgs(options), "-r", String(fps), "-c:a", "aac", "-b:a", `${options.audioKbps ?? 192}k`, "-ar", "48000", "-t", n(duration), "-movflags", "+faststart", "-progress", "pipe:1", "-y", output],
   };
 }
 
@@ -447,4 +451,11 @@ function soundChain(clip: Clip, id: number): string {
 export function renderSize(timeline: Pick<Timeline, "width" | "height">, short: number): { width: number; height: number } {
   const even = (v: number) => Math.max(2, Math.round(v / 2) * 2);
   return timeline.width >= timeline.height ? { width: even((short * timeline.width) / timeline.height), height: even(short) } : { width: even(short), height: even((short * timeline.height) / timeline.width) };
+}
+
+/** 视频编码那几个参数：编码器、画质或码率。 */
+export function videoArgs(options: Pick<RenderOptions, "codec" | "crf" | "videoKbps">): string[] {
+  const codec = options.codec === "h265" ? ["-c:v", "libx265", "-tag:v", "hvc1", "-preset", "fast"] : ["-c:v", "libx264", "-preset", "veryfast"];
+  const rate = options.videoKbps ? ["-b:v", `${options.videoKbps}k`, "-maxrate", `${options.videoKbps}k`, "-bufsize", `${options.videoKbps * 2}k`] : ["-crf", String(options.crf ?? 20)];
+  return [...codec, ...rate];
 }

@@ -37,7 +37,7 @@ export class TranscriptManager {
     const file = this.tasks.mediaFile(src);
     if (this.running.has(src)) throw new RequestError("这段素材正在识别。");
     const { models, settings, providers } = this.store.data;
-    const picked = modelId ? models.find((m) => m.id === modelId && m.enabled && m.modes.includes("transcribe")) : selectModel(models, { category: "speech", mode: "transcribe", preference: settings.preference.speech }).chosen?.model;
+    const picked = modelId ? models.find((m) => m.id === modelId && m.enabled && m.modes.includes("transcribe")) : selectModel(models, { category: "speech", mode: "transcribe", preference: settings.preference.speech, prefer: settings.defaultModels?.speech }).chosen?.model;
     if (modelId && !picked) throw new RequestError("选的这个模型不能做语音识别。");
     const model = picked;
     if (!model) throw new RequestError("还没有能做语音识别的模型。接一个（名字里通常带 whisper 或 transcribe），类别会自动认成配音，用法是“语音识别”。");
@@ -128,7 +128,7 @@ export class TranscriptManager {
     const lines = subtitleLines(wordsInClip(clip, transcript.words), 24);
     if (lines.length < 4) throw new RequestError("这个片段里的话太少了，没什么可挑的。");
     const { models, settings, providers } = this.store.data;
-    const model = selectModel(models, { category: "chat", mode: "text", preference: settings.preference.chat }).chosen?.model;
+    const model = selectModel(models, { category: "chat", mode: "text", preference: settings.preference.chat, prefer: settings.defaultModels?.chat }).chosen?.model;
     const provider = model && providers.find((p) => p.id === model.providerId);
     const apiKey = model && this.store.key(model.providerId);
     if (!model || !provider || !apiKey) throw new RequestError("挑片段需要一个对话模型。去“设置 · 模型与接口”接一个。");

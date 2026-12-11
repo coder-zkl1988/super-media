@@ -227,7 +227,8 @@ function Workspace({ timeline, timelines, state, onPick, onCreate }: { timeline:
   const { time, setTime, playing, setPlaying } = usePlayback(total);
   const [selected, setSelected] = useState<string[]>([]);
   const [pps, setPps] = useState(60);
-  const [side, setSide] = useState<"clip" | "export" | "versions" | "assistant">("clip");
+  // 从“版本与审片”交给助手后跳过来，直接打开助手。
+  const [side, setSide] = useState<"clip" | "export" | "versions" | "assistant">(() => (new URLSearchParams(window.location.search).get("side") === "assistant" ? "assistant" : "clip"));
   const [tool, setTool] = useState<Tool>("select");
   // 监视器：节目（时间线拼出来的）或者源素材（左边素材里点“看一下”的那个）。
   const [monitor, setMonitor] = useState<"program" | "source">("program");

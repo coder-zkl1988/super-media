@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
-import { ASSET_KIND_LABEL, type AssetKind } from "@super-media/core";
+import { ASSET_KIND_LABEL, CANVAS_BACKGROUNDS, type AssetKind, type CanvasBackground } from "@super-media/core";
 import { call, upload, useAction, useApp } from "../api";
-import { ErrorNote, Num, Switch } from "../ui";
+import { chooseTheme, useThemeChoice, type ThemeChoice } from "../theme";
+import { ErrorNote, Num, Seg, Switch } from "../ui";
 
 const size = (bytes: number) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : bytes >= 1e6 ? `${(bytes / 1e6).toFixed(1)} MB` : `${Math.ceil(bytes / 1000)} KB`);
 
@@ -30,7 +31,7 @@ export function ExtendPage() {
               <strong>接新的模型服务</strong>：在<Link to="/settings/models">模型与接口</Link>里填地址和密钥。接口格式不一样的，用“自己写格式”把请求和返回的样子描述出来，不用写代码。
             </li>
             <li>
-              <strong>教它新的做法</strong>：往 <span className="mono">skills/</span> 目录里放一份 Markdown，写清楚什么时候用、怎么做。现在有 <Num>{state.skills.length}</Num> 份，在<Link to="/settings/agents">智能体与技能</Link>里能看到。
+              <strong>教它新的做法</strong>：在<Link to="/settings/agents">智能体与技能</Link>里写一个技能，写清楚什么时候用、怎么做；也可以在对话里让智能体把做顺手的流程存成技能。现在有 <Num>{state.skills.length}</Num> 份。
             </li>
             <li>
               <strong>让别的智能体来操作</strong>：打开上面的“外部智能体接入”。
@@ -42,7 +43,9 @@ export function ExtendPage() {
         </section>
       </div>
       <div className="col side" style={{ flex: "1 1 360px" }}>
+        <Looks />
         <StoragePanel />
+        <Backup />
       </div>
     </main>
   );
@@ -161,6 +164,49 @@ function StoragePanel() {
         </>
       )}
       <ErrorNote error={action.error} />
+    </section>
+  );
+}
+
+/** 界面：主题记在这台浏览器里；画布背景是新画布的默认底，单张画布还能自己改。 */
+function Looks() {
+  const { state } = useApp();
+  const theme = useThemeChoice();
+  const action = useAction();
+  if (!state) return null;
+  return (
+    <section className="card" aria-label="界面">
+      <h2>界面</h2>
+      <div className="row between">
+        <span style={{ fontWeight: 500 }}>主题</span>
+        <Seg<ThemeChoice> small label="主题" value={theme} onChange={chooseTheme} options={[{ value: "system", label: "跟系统" }, { value: "light", label: "浅色" }, { value: "dark", label: "深色" }]} />
+      </div>
+      <div className="row between">
+        <span style={{ fontWeight: 500 }}>画布背景</span>
+        <Seg<CanvasBackground> small label="画布背景" value={state.settings.canvasBackground ?? "dots"} onChange={(canvasBackground) => void action.run(() => call("PUT", "/api/settings", { canvasBackground }))} options={CANVAS_BACKGROUNDS.map((b) => ({ value: b.value, label: b.label }))} />
+      </div>
+      <span className="meta">主题只记在这台浏览器里。画布背景是没单独设过的画布用的底，某张画布想不一样，在它的菜单里改。手机和平板会自动换成窄屏布局，不用设。</span>
+      <ErrorNote error={action.error} />
+    </section>
+  );
+}
+
+/** 备份：所有项目各打一个 .smproj，再装进一个 zip。 */
+function Backup() {
+  const { state } = useApp();
+  return (
+    <section className="card" aria-label="备份">
+      <h2>备份</h2>
+      <span className="meta">作品、密钥都只存在这台电脑上，换电脑前记得导出。没有做自动备份到云盘。</span>
+      <div className="row">
+        <a className="btn sm" href="/api/export-all" download aria-disabled={!state?.projects.length}>
+          导出全部作品
+        </a>
+        <Link className="btn quiet sm" to="/assets/projects">
+          导入（去项目列表）
+        </Link>
+      </div>
+      <span className="meta">每个项目一个 .smproj，装在一个 zip 里；在项目列表里点“导入旧工程”一个个导回去。密钥不在里面，换电脑后要重新填。整个包最多 2GB，超出的项目会写在包里的说明里，单独导出。</span>
     </section>
   );
 }

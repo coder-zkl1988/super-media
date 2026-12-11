@@ -1580,19 +1580,36 @@ export function describeTimelineOps(t: Timeline, ops: TimelineOp[]): string[] {
  * 两个版本之间差在哪。按片段的编号对：多了谁、少了谁、谁被挪了、剪了、改了。
  * before 是旧的，after 是新的。
  */
-export function diffTimelines(before: Pick<Timeline, "tracks" | "clips">, after: Pick<Timeline, "tracks" | "clips">): string[] {
-  const out: string[] = [];
+/**
+ * 两个版本之间的一处不同，带着“把现在这一处撤回成 before 那样”要做的操作。
+ * 撤回时拿 before 里存着的那个片段原样放回去（先删掉现在的），轨道没了先把轨道加回来。
+ */
+export interface DiffItem {
+  key: string;
+  text: string;
+  /** 撤回这一处的操作，作用在 after 上。 */
+  revert: TimelineOp[];
+}
+
+export function diffItems(before: Pick<Timeline, "tracks" | "clips">, after: Pick<Timeline, "tracks" | "clips">): DiffItem[] {
+  const out: DiffItem[] = [];
   const quote = (c: Clip) => `“${c.name}”`;
   const trackName = (state: Pick<Timeline, "tracks">, id: string) => state.tracks.find((t) => t.id === id)?.name ?? id;
   const old = new Map(before.clips.map((c) => [c.id, c]));
   const now = new Map(after.clips.map((c) => [c.id, c]));
   const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
-  for (const track of after.tracks) if (!before.tracks.some((t) => t.id === track.id)) out.push(`多了一条轨“${track.name}”`);
-  for (const track of before.tracks) if (!after.tracks.some((t) => t.id === track.id)) out.push(`少了一条轨“${track.name}”`);
+  /** 放回一个片段前，它在的那条轨现在没有了就先加回来。 */
+  const ensureTrack = (trackId: string): TimelineOp[] => {
+    const was = before.tracks.find((t) => t.id === trackId);
+    return after.tracks.some((t) => t.id === trackId) || !was ? [] : [{ type: "add_track", track: structuredClone(was), index: before.tracks.indexOf(was) }];
+  };
+  const restore = (was: Clip): TimelineOp[] => [{ type: "add_clip", clip: structuredClone(was) }, ...(was.ramp ? [{ type: "set_speed" as const, id: was.id, speed: was.speed ?? 1, to: was.ramp.to, ...(was.ramp.mid ? { mid: was.ramp.mid } : {}) }] : [])];
+  for (const track of after.tracks) if (!before.tracks.some((t) => t.id === track.id)) out.push({ key: `track+:${track.id}`, text: `多了一条轨“${track.name}”`, revert: [...(after.clips.some((c) => c.trackId === track.id) ? [{ type: "delete_clips" as const, ids: after.clips.filter((c) => c.trackId === track.id).map((c) => c.id) }] : []), { type: "remove_track", id: track.id }] });
+  for (const track of before.tracks) if (!after.tracks.some((t) => t.id === track.id)) out.push({ key: `track-:${track.id}`, text: `少了一条轨“${track.name}”`, revert: ensureTrack(track.id) });
   for (const c of [...after.clips].sort((a, b) => a.start - b.start)) {
     const was = old.get(c.id);
     if (!was) {
-      out.push(`多了${quote(c)}：在${trackName(after, c.trackId)}的第 ${c.start} 秒，长 ${c.duration} 秒`);
+      out.push({ key: `clip+:${c.id}`, text: `多了${quote(c)}：在${trackName(after, c.trackId)}的第 ${c.start} 秒，长 ${c.duration} 秒`, revert: [{ type: "delete_clips", ids: [c.id] }] });
       continue;
     }
     const changes: string[] = [];
@@ -1611,12 +1628,31 @@ export function diffTimelines(before: Pick<Timeline, "tracks" | "clips">, after:
       !same(was.text, c.text) || !same(was.motion, c.motion) || was.src !== c.src ? "内容" : "",
     ].filter(Boolean);
     if (touched.length) changes.push(`改了${touched.join("、")}`);
-    if (changes.length) out.push(`${quote(c)}：${changes.join("，")}`);
+    if (changes.length) out.push({ key: `clip~:${c.id}`, text: `${quote(c)}：${changes.join("，")}`, revert: [...ensureTrack(was.trackId), { type: "delete_clips", ids: [c.id] }, ...restore(was)] });
   }
-  for (const c of [...before.clips].sort((a, b) => a.start - b.start)) if (!now.has(c.id)) out.push(`少了${quote(c)}（原来在${trackName(before, c.trackId)}的第 ${c.start} 秒）`);
+  for (const c of [...before.clips].sort((a, b) => a.start - b.start)) if (!now.has(c.id)) out.push({ key: `clip-:${c.id}`, text: `少了${quote(c)}（原来在${trackName(before, c.trackId)}的第 ${c.start} 秒）`, revert: [...ensureTrack(c.trackId), ...restore(c)] });
   for (const track of after.tracks) {
     const was = before.tracks.find((t) => t.id === track.id);
-    if (was && !(was.name === track.name && !!was.off === !!track.off && !!was.locked === !!track.locked && (was.volume ?? 1) === (track.volume ?? 1) && same(was.fx, track.fx))) out.push(`“${track.name}”这条轨的设置变了`);
+    if (was && !(was.name === track.name && !!was.off === !!track.off && !!was.locked === !!track.locked && (was.volume ?? 1) === (track.volume ?? 1) && same(readFx(was.fx ?? {}), readFx(track.fx ?? {})))) {
+      out.push({ key: `track~:${track.id}`, text: `“${track.name}”这条轨的设置变了`, revert: [{ type: "update_track", id: track.id, patch: { name: was.name, off: !!was.off, locked: !!was.locked, volume: was.volume ?? 1, fx: was.fx ? structuredClone(was.fx) : readFx({})! } }] });
+    }
   }
   return out;
+}
+
+/** 交给智能体的话：按还没处理的审片意见改这条时间线。 */
+export function reviewFixText(comments: Array<{ t: number; text: string; done: boolean }>): string {
+  const open = comments.filter((c) => !c.done).sort((a, b) => a.t - b.t);
+  const at = (t: number) => `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, "0")}`;
+  return [
+    `按下面这 ${open.length} 条审片意见改这条时间线。时间是时间线上的位置。`,
+    ...open.map((c) => `- ${at(c.t)} ${c.text}`),
+    "先用 timeline_get_state 看清楚每条意见对应的是哪个片段，再一次把改动交上来。看不了画面、听不了声音的地方（比如“这里太暗”“这句听不清”），能用调色、音量这类操作改的就改；改不了的直接告诉我，不要假装改好了。",
+    "改完以后，不要自己把意见标成已处理，我看过再勾。",
+  ].join("\n");
+}
+
+/** 两个版本差在哪，一处一句话。 */
+export function diffTimelines(before: Pick<Timeline, "tracks" | "clips">, after: Pick<Timeline, "tracks" | "clips">): string[] {
+  return diffItems(before, after).map((d) => d.text);
 }

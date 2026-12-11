@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { Task } from "@super-media/core";
+import { CATEGORY_LABEL, TASK_KIND_LABEL, queueAhead, type ModelRecord, type Preference, type Settings, type Task } from "@super-media/core";
 import { call, useAction, useApp } from "../api";
 import { ErrorNote, Money, Num, Seg, StatusTag } from "../ui";
 
@@ -63,7 +63,8 @@ export function Tasks() {
                     <button type="button" className="rowpick" onClick={() => setPicked(task.id)} aria-pressed={task === selected}>
                       <span className="name">{task.request.prompt.slice(0, 40)}</span>
                       <span className="meta">
-                        图片 · {task.request.count} 张 · {task.request.ratio} · {new Date(task.createdAt).toLocaleString("zh-CN", { hour12: false })}
+                        {TASK_KIND_LABEL[task.kind]}
+                        {task.kind === "image" ? ` · ${task.request.count} 张 · ${task.request.ratio}` : task.kind === "video" ? ` · ${task.request.ratio}` : ""} · {new Date(task.createdAt).toLocaleString("zh-CN", { hour12: false })}
                       </span>
                     </button>
                     <span className="muted">{nameOf(task.decision.modelId)}</span>
@@ -77,6 +78,7 @@ export function Tasks() {
                         </div>
                       )}
                       {(task.step || task.gateReason) && <span className="meta">{task.step ?? task.gateReason}</span>}
+                      {task.status === "queued" && <span className="meta">{queueLine(queueAhead(state.tasks, task)!)}</span>}
                     </div>
                     <span className={task.status === "awaiting_approval" ? "price" : ""}>
                       <Money value={task.status === "succeeded" ? task.cost : task.status === "failed" || task.status === "cancelled" ? 0 : task.estimate.amount} />
@@ -118,6 +120,7 @@ export function Tasks() {
                 <li key={r}>{r}</li>
               ))}
             </ul>
+            <Tier task={selected} models={state.models} settings={state.settings} />
             {selected.decision.alternatives.length > 0 && (
               <p className="meta">还考虑过：{selected.decision.alternatives.map((a) => `${nameOf(a.modelId)}（${a.score} 分）`).join("、")}</p>
             )}
@@ -148,5 +151,62 @@ export function Tasks() {
         </section>
       </aside>
     </main>
+  );
+}
+
+/** 排队的任务前面还有几个。同时最多跑 2 个，前面的跑完一个就轮到下一个。 */
+function queueLine(ahead: number): string {
+  return ahead === 0 ? "排在最前面，有空位就开始" : `前面还有 ${ahead} 个`;
+}
+
+const PREFERENCE_TEXT: Record<Preference, string> = { quality: "质量优先", balanced: "均衡", cost: "省钱" };
+const PREFERENCE_ASK: Record<Preference, string> = { quality: "更看重质量", balanced: "质量和花费平衡着来", cost: "尽量省钱" };
+
+/**
+ * 这次为什么是这一档：用的模型自己填的质量、速度，单价在同类里算不算便宜，以及当时按哪种偏好挑的。
+ * 下面两个按钮直接改这一类以后的偏好，只影响之后的新任务。
+ */
+function Tier({ task, models, settings }: { task: Task; models: ModelRecord[]; settings: Settings }) {
+  const action = useAction();
+  const model = models.find((m) => m.id === task.decision.modelId);
+  if (!model || model.category === "other") return null;
+  const category = model.category as keyof Settings["preference"];
+  const peers = models.filter((m) => m.category === model.category && m.enabled && m.price);
+  const top = Math.max(0, ...peers.map((m) => m.price!.amount));
+  // 同类里只有它一个填了单价时没得比，不打分。
+  const saving = model.price && top > 0 && peers.length > 1 ? Math.round((1 - model.price.amount / (top * 1.25)) * 10) : null;
+  const bars: Array<[string, number | null]> = [
+    ["质量", model.quality * 2],
+    ["速度", model.speed * 2],
+    ["省钱", saving],
+  ];
+  const now = settings.preference[category];
+  return (
+    <div className="stack" style={{ gap: 8 }}>
+      <span className="meta">{task.decision.preference ? `当时按“${PREFERENCE_TEXT[task.decision.preference]}”挑的。` : "这次是你指定的模型，没有自动挑。"}质量和速度是这个模型在“模型与接口”里填的分，省钱看单价在同类里贵不贵。</span>
+      <div className="tier-bars">
+        {bars.map(([label, value]) => (
+          <div key={label} className="tier-bar">
+            <span>{label}</span>
+            <div className="bar" aria-hidden="true">
+              <div style={{ width: `${(value ?? 0) * 10}%` }} />
+            </div>
+            <span className="num">{value === null ? "—" : value}</span>
+          </div>
+        ))}
+      </div>
+      {saving === null && <span className="meta">{model.price ? "同类里只有它填了单价，比不出贵不贵。" : "这个模型没填单价，省不省钱算不出来。"}</span>}
+      <div className="stack" style={{ gap: 4 }}>
+        {(["quality", "balanced", "cost"] as const)
+          .filter((p) => p !== now)
+          .map((p) => (
+            <button key={p} type="button" className="btn quiet sm" style={{ alignSelf: "flex-start" }} disabled={action.busy} onClick={() => void action.run(() => call("PUT", "/api/settings", { preference: { ...settings.preference, [category]: p } }))}>
+              以后{CATEGORY_LABEL[category]}都{PREFERENCE_ASK[p]}
+            </button>
+          ))}
+        <span className="meta">现在{CATEGORY_LABEL[category]}是“{PREFERENCE_TEXT[now]}”。改了只影响之后的新任务。</span>
+      </div>
+      <ErrorNote error={action.error} />
+    </div>
   );
 }
