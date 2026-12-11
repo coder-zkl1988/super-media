@@ -20,6 +20,14 @@ import {
   NO_GRADE,
   findFillers,
   findPauses,
+  adjustmentsAt,
+  analyzeFrame,
+  whiteBalance,
+  VOICE_PRESETS,
+  REVERB_LABEL,
+  FX_LABEL,
+  fxOrder,
+  type FxStep,
   karaokeSteps,
   parseSrt,
   popChunks,
@@ -43,7 +51,7 @@ import {
 } from "@super-media/core";
 import { call, upload, useAction, type AppState, type ExportRecord } from "../api";
 import { ErrorNote, Num, Seg, Sticker } from "../ui";
-import { Preview, fmt, gradeMatrix, renderText, usePlayback, useTimelinePick } from "./Edit";
+import { Preview, compareView, fmt, gradeMatrix, pickView, renderText, usePlayback, useShared, useTimelinePick } from "./Edit";
 
 export type Playback = ReturnType<typeof usePlayback>;
 
@@ -674,10 +682,16 @@ function ColorPanel({ timeline, play }: { timeline: Timeline; state: AppState; p
   const visible = visibleAt(timeline, play.time);
   // 调的是画面，不是盖在上面的字幕和文字。
   const top = visible.filter((c) => c.kind !== "text").at(-1) as Clip | undefined;
-  const [scope, setScope] = useState<"clip" | "all">("clip");
+  // 这一刻起作用的调整层，最上面那个排第一。
+  const adjust = [...adjustmentsAt(timeline, play.time)].sort((a, b) => a.level - b.level)[0]?.clip;
+  const [scope, setScope] = useState<"clip" | "all" | "adjust">("clip");
   const action = useAction();
-  const target = scope === "clip" ? top : undefined;
-  const saved: Grade = scope === "all" ? { ...NO_GRADE, ...timeline.grade } : { ...NO_GRADE, ...top?.color };
+  const compare = useShared(compareView);
+  const picking = useShared(pickView);
+  // 离开调色页时把对比和吸颜色都关掉，别的页面的预览不受影响。
+  useEffect(() => () => (compareView.set(null), pickView.set(null)), []);
+  const target = scope === "clip" ? top : scope === "adjust" ? adjust : undefined;
+  const saved: Grade = scope === "all" ? { ...NO_GRADE, ...timeline.grade } : { ...NO_GRADE, ...target?.color };
   // 拖动的时候先只改本地的值，松手才存，免得每动一下都算一步撤销。
   const [draft, setDraft] = useState<Grade>(saved);
   const key = `${scope}:${target?.id}:${JSON.stringify(saved)}`;
@@ -686,7 +700,28 @@ function ColorPanel({ timeline, play }: { timeline: Timeline; state: AppState; p
     setDraft(grade);
     return action.run(() => call("POST", `/api/timelines/${timeline.id}/ops`, { ops: [scope === "all" ? { type: "set_master", grade } : { type: "update_clip", id: target!.id, color: grade }] }));
   };
-  const disabled = scope === "clip" && !target;
+  const disabled = scope !== "all" && !target;
+  const hex = (rgb: [number, number, number]) => `#${rgb.map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+  /** 只调一部分：在播放头这个片段（没有就是从播放头开始 3 秒）上面加一个调整层，选中它接着调。 */
+  const addPartial = (extra: Record<string, unknown>, color: Partial<Grade>) =>
+    action.run(async () => {
+      const from = top ? top.start : Math.round(play.time * 100) / 100;
+      const length = top ? top.duration : 3;
+      const free = timeline.tracks.find((t) => t.kind === "video" && !t.locked && !timeline.clips.some((c) => c.trackId === t.id && c.start < from + length && c.start + c.duration > from));
+      const trackId = free && timeline.tracks.indexOf(free) < timeline.tracks.findIndex((t) => t.id === top?.trackId) ? free.id : `v-${Math.random().toString(36).slice(2, 8)}`;
+      await call("POST", `/api/timelines/${timeline.id}/ops`, { ops: [...(trackId === free?.id ? [] : [{ type: "add_track", kind: "video", id: trackId, name: "局部调色" }]), { type: "add_clip", kind: "adjust", trackId, start: from, duration: length, name: "局部调色", color: { ...NO_GRADE, ...color }, ...extra }] });
+      setScope("adjust");
+    });
+  const byColor = () => pickView.set({ hint: "在画面上点一下要调的那种颜色（比如天空、衣服、皮肤）", done: (rgb) => void addPartial({}, { saturation: 0.25, qualify: { color: hex(rgb), range: 0.25 } }) });
+  const byMask = () => void addPartial({ mask: { shape: "ellipse", size: 0.5, feather: 0.2, x: 0.5, y: 0.5 } }, { exposure: 0.15 });
+  const track = (id: string, from: number) =>
+    action.run(async () => {
+      const r = await call<{ seconds: number; lostAt?: number; flat?: boolean }>("POST", `/api/timelines/${timeline.id}/clips/${id}/track`, { from });
+      setTracked(r.flat ? "蒙版下面那块太平了，没法跟。把蒙版挪到要跟的东西上再试。" : `跟了 ${r.seconds} 秒${r.lostAt !== undefined ? `，到第 ${r.lostAt} 秒跟丢了` : ""}。`);
+    });
+  const [tracked, setTracked] = useState("");
+  const others = timeline.clips.filter((c) => (c.kind === "video" || c.kind === "image") && c.id !== target?.id && !timeline.tracks.find((t) => t.id === c.trackId)?.locked);
+  const [copyTo, setCopyTo] = useState<Set<string>>(new Set());
   const locked = target && timeline.tracks.find((t) => t.id === target.trackId)?.locked;
 
   return (
@@ -698,10 +733,18 @@ function ColorPanel({ timeline, play }: { timeline: Timeline; state: AppState; p
         small
         options={[
           { value: "clip", label: "这个片段" },
+          { value: "adjust", label: "调整层", disabled: !adjust, title: adjust ? undefined : "播放头这一刻没有调整层" },
           { value: "all", label: "整条片子" },
         ]}
       />
       {scope === "clip" && <span className="meta">{target ? `正在调：${target.name}（播放头这一刻最上面的画面）` : "播放头这一刻没有画面。把播放头拖到一个片段上。"}</span>}
+      {scope === "adjust" && <span className="meta">{target ? `正在调：${target.name}（压在下面所有画面上，只在它占的那段时间里起作用）` : "播放头这一刻没有调整层。"}</span>}
+      <div className="row">
+        <button type="button" className={`pill${compare !== null ? " on" : ""}`} aria-pressed={compare !== null} onClick={() => compareView.set(compare === null ? 0.5 : null)} title="预览左边是原片、右边是调色后的">
+          左右对比
+        </button>
+        {compare !== null && <input type="range" min={0.05} max={0.95} step={0.01} value={compare} aria-label="对比的分界线" onChange={(e) => compareView.set(Number(e.target.value))} style={{ flex: 1 }} />}
+      </div>
       {scope === "all" && <span className="meta">整条片子的调色叠在每个片段自己的调色后面，适合最后统一一下色调。</span>}
       {locked && <div className="notice warn">这个片段所在的轨锁住了，改不了。</div>}
 
@@ -739,6 +782,19 @@ function ColorPanel({ timeline, play }: { timeline: Timeline; state: AppState; p
           </label>
         ))}
         <span className="meta">上面五项动整个画面；暗部、中间调、亮部只提亮或压暗那一段亮度。双击一个滑块归零。</span>
+        <div className="row">
+          <button type="button" className={`btn sm${picking ? " primary" : ""}`} disabled={disabled || !!locked || scope === "adjust"} onClick={() => (picking ? pickView.set(null) : pickView.set({ hint: "在画面上点一下本该是白色或灰色的地方", done: (rgb) => void save({ ...draft, ...whiteBalance(rgb) }) }))}>
+            {picking ? "不吸了" : "吸一下白色"}
+          </button>
+          <span className="meta">吸的是原片的颜色，算出色温和色调把它拉回中性（会替换现在的色温和色调）。</span>
+        </div>
+        {(["grain", "vignette"] as const).map((k) => (
+          <label key={k} className="slider">
+            <span>{k === "grain" ? "颗粒" : "暗角"}</span>
+            <input type="range" min={0} max={1} step={0.01} value={draft[k] ?? 0} disabled={disabled || !!locked} onChange={(e) => setDraft({ ...draft, [k]: Number(e.target.value) })} onPointerUp={() => (draft[k] ?? 0) !== (saved[k] ?? 0) && void save(draft)} onKeyUp={() => (draft[k] ?? 0) !== (saved[k] ?? 0) && void save(draft)} onDoubleClick={() => void save({ ...draft, [k]: 0 })} />
+            <Num>{Math.round((draft[k] ?? 0) * 100)}</Num>
+          </label>
+        ))}
       </div>
 
       <div className="stack">
@@ -752,6 +808,79 @@ function ColorPanel({ timeline, play }: { timeline: Timeline; state: AppState; p
       </div>
 
       <CurveEditor curves={draft.curves} disabled={disabled || !!locked} onChange={(curves) => setDraft({ ...draft, curves })} onCommit={(curves) => void save({ ...draft, curves })} />
+
+      <div className="stack">
+        <span className="name">只调一部分</span>
+        <span className="meta">在这个片段上面加一个调整层，它的调色只作用在选中的那一块，加好后在上面“调整层”里接着调。</span>
+        <div className="row">
+          <button type="button" className="btn sm" disabled={action.busy || !!picking} onClick={byColor}>
+            按颜色选区
+          </button>
+          <button type="button" className="btn sm" disabled={action.busy} onClick={byMask}>
+            画一个蒙版
+          </button>
+          <button type="button" className="btn sm" disabled={action.busy || scope !== "adjust" || !target || target.mask.shape === "none"} title={scope === "adjust" && target?.mask.shape !== "none" ? "让蒙版跟着下面视频里的东西走" : "先“画一个蒙版”，把它挪到要跟的东西上"} onClick={() => target && void track(target.id, Math.max(0, play.time - target.start))}>
+            跟着主体走
+          </button>
+        </div>
+        {scope === "adjust" && target?.color?.qualify && (
+          <div className="stack" style={{ gap: 6 }}>
+            <div className="row">
+              <span className="light-dot" style={{ background: target.color.qualify.color, width: 16, height: 16 }} />
+              <span className="meta">只调和这个颜色接近的地方</span>
+              <button type="button" className="btn quiet sm" onClick={() => pickView.set({ hint: "再点一下要调的那种颜色", done: (rgb) => void save({ ...draft, qualify: { color: hex(rgb), range: target.color!.qualify!.range } }) })}>
+                重新吸
+              </button>
+            </div>
+            <label className="slider">
+              <span>范围</span>
+              <input type="range" min={0.02} max={1} step={0.01} defaultValue={target.color.qualify.range} key={target.color.qualify.range} onPointerUp={(e) => void save({ ...draft, qualify: { ...target.color!.qualify!, range: Number((e.target as HTMLInputElement).value) } })} />
+              <Num>{Math.round(target.color.qualify.range * 100)}</Num>
+            </label>
+            <span className="meta">按颜色选的效果预览里看不到（浏览器里做不了逐像素选颜色），导出时才有。</span>
+          </div>
+        )}
+        {scope === "adjust" && target && target.mask.shape !== "none" && (
+          <div className="stack" style={{ gap: 6 }}>
+            {(["size", "feather", "x", "y"] as const).map((k) => (
+              <label key={k} className="slider">
+                <span>{{ size: "大小", feather: "羽化", x: "左右", y: "上下" }[k]}</span>
+                <input type="range" min={k === "size" ? 0.05 : 0} max={k === "feather" ? 0.5 : 1} step={0.01} defaultValue={target.mask[k] ?? 0.5} key={`${k}${target.mask[k]}`} onPointerUp={(e) => void action.run(() => call("POST", `/api/timelines/${timeline.id}/ops`, { ops: [{ type: "update_clip", id: target.id, mask: { ...target.mask, [k]: Number((e.target as HTMLInputElement).value) } }] }))} />
+                <Num>{Math.round((target.mask[k] ?? 0.5) * 100)}</Num>
+              </label>
+            ))}
+            {(target.keys.maskX?.length ?? 0) > 0 && <span className="meta">蒙版位置有 {target.keys.maskX!.length} 个关键帧（跟踪出来的），上面的“左右、上下”改的是没有关键帧时的位置。</span>}
+            {tracked && <span className="meta">{tracked}</span>}
+          </div>
+        )}
+      </div>
+
+      {scope === "clip" && target && others.length > 0 && (
+        <details>
+          <summary>把调色复制到其他镜头</summary>
+          <div className="stack" style={{ gap: 6, marginTop: 6 }}>
+            <span className="meta">把“{target.name}”现在的调色原样贴到选中的镜头上（会替换它们原来的调色）。</span>
+            <div className="row">
+              <button type="button" className="btn quiet sm" onClick={() => setCopyTo(new Set(others.filter((c) => c.trackId === target.trackId).map((c) => c.id)))}>
+                选同一条轨上的
+              </button>
+              <button type="button" className="btn quiet sm" onClick={() => setCopyTo(new Set())}>
+                都不选
+              </button>
+            </div>
+            {others.map((c) => (
+              <label key={c.id} className="row" style={{ gap: 6 }}>
+                <input type="checkbox" checked={copyTo.has(c.id)} onChange={(e) => setCopyTo((set) => (e.target.checked ? new Set([...set, c.id]) : new Set([...set].filter((x) => x !== c.id))))} />
+                <span>{c.name}</span>
+                <span className="meta">{fmt(c.start)}</span>
+              </label>
+            ))}
+            <button type="button" className="btn sm" disabled={!copyTo.size || action.busy} onClick={() => void action.run(async () => (await call("POST", `/api/timelines/${timeline.id}/ops`, { ops: [...copyTo].map((id) => ({ type: "update_clip", id, color: { ...saved, qualify: undefined } })) }), setCopyTo(new Set())))}>
+              贴到选中的 {copyTo.size} 个镜头
+            </button>
+          </div>
+        </details>
+      )}
       <ErrorNote error={action.error} />
       <div className="notice">预览和下面的示波器是近似的：浏览器里用颜色矩阵模拟，导出时用 ffmpeg 的滤镜算，方向和大致的量一样，细节以导出的文件为准。</div>
     </div>
@@ -888,7 +1017,11 @@ function Scopes({ timeline, time }: { timeline: Timeline; time: number }) {
   const wave = useRef<HTMLCanvasElement>(null);
   const hist = useRef<HTMLCanvasElement>(null);
   const parade = useRef<HTMLCanvasElement>(null);
+  const vector = useRef<HTMLCanvasElement>(null);
   const [note, setNote] = useState("");
+  const [report, setReport] = useState<ReturnType<typeof analyzeFrame> | null>(null);
+  const action = useAction();
+  const top = visibleAt(timeline, time).filter((c) => c.kind !== "text").at(-1);
   const visible = visibleAt(timeline, time);
   const signature = `${time.toFixed(2)}|${JSON.stringify(timeline.grade ?? null)}|${visible.map((c) => `${c.id}${JSON.stringify(c.color ?? null)}`).join()}`;
 
@@ -903,8 +1036,7 @@ function Scopes({ timeline, time }: { timeline: Timeline; time: number }) {
       frame.width = W;
       frame.height = H;
       const ctx = frame.getContext("2d", { willReadFrequently: true })!;
-      ctx.fillStyle = "#000";
-      ctx.fillRect(0, 0, W, H);
+      // 底下留成透明的：画面没盖到的黑边不算进自动分析（示波器里它们还是按黑色画）。
       for (const clip of visible) {
         const el = document.querySelector<HTMLVideoElement | HTMLImageElement>(clip.kind === "video" ? `.preview video[data-clip="${clip.id}"]` : `.preview img[data-still="${clip.id}"]`);
         if (!el) continue;
@@ -930,6 +1062,8 @@ function Scopes({ timeline, time }: { timeline: Timeline; time: number }) {
       drawWave(wave.current, data, W, H);
       drawHist(hist.current, data);
       drawParade(parade.current, data, W, H);
+      drawVector(vector.current, data);
+      setReport(visible.length ? analyzeFrame(data, W, H) : null);
     }, 120);
     return () => {
       cancelled = true;
@@ -941,15 +1075,86 @@ function Scopes({ timeline, time }: { timeline: Timeline; time: number }) {
     <section className="card" aria-label="示波器">
       <div className="row between">
         <span className="name">示波器</span>
-        <span className="meta">{note || "亮度波形（横向对应画面从左到右，越高越亮）、红绿蓝各自的波形（三个并排，看偏色）、三个通道的分布。调整层的效果没有算进来。"}</span>
+        <span className="meta">{note || "亮度波形（横向对应画面从左到右，越高越亮）、红绿蓝各自的波形（三个并排，看偏色）、三个通道的分布（直方图）、矢量示波器（离圆心越远越饱和，斜线是肤色线）。调整层的效果没有算进来。"}</span>
       </div>
       <div className="scopes">
         <canvas ref={wave} width={256} height={128} aria-label="亮度波形" />
         <canvas ref={parade} width={384} height={128} aria-label="红绿蓝分量波形" />
         <canvas ref={hist} width={256} height={128} aria-label="红绿蓝分布" />
+        <canvas ref={vector} className="vector" width={128} height={128} aria-label="矢量示波器" />
       </div>
+      {report && (
+        <div className="analysis" aria-label="自动分析">
+          <span className="meta">看了一眼这一刻：</span>
+          {report.notes.map((n) => (
+            <span key={n} className="tag">
+              {n}
+            </span>
+          ))}
+          {top && Object.keys(report.fix).length > 0 && !timeline.tracks.find((t) => t.id === top.trackId)?.locked && (
+            <button
+              type="button"
+              className="btn sm"
+              disabled={action.busy}
+              title="把建议的改动加在这个片段现在的调色上"
+              onClick={() =>
+                void action.run(() => {
+                  const now: Grade = { ...NO_GRADE, ...top.color };
+                  const next = { ...now } as Grade & Record<string, number>;
+                  for (const [k, v] of Object.entries(report.fix)) next[k] = Math.max(-1, Math.min(1, ((now as unknown as Record<string, number>)[k] ?? 0) + (v as number)));
+                  return call("POST", `/api/timelines/${timeline.id}/ops`, { ops: [{ type: "update_clip", id: top.id, color: next }] });
+                })
+              }
+            >
+              照建议调“{top.name}”
+            </button>
+          )}
+          <ErrorNote error={action.error} />
+        </div>
+      )}
     </section>
   );
+}
+
+/** 矢量示波器：每个像素按它的色相和饱和度点在圆里，离圆心越远越饱和。斜线是肤色线，人的皮肤应该落在它附近。 */
+function drawVector(canvas: HTMLCanvasElement | null, data: Uint8ClampedArray) {
+  const ctx = canvas?.getContext("2d");
+  if (!canvas || !ctx) return;
+  const size = canvas.width;
+  const c = size / 2;
+  ctx.fillStyle = "#0a0a0a";
+  ctx.fillRect(0, 0, size, size);
+  ctx.strokeStyle = "rgba(255,255,255,0.18)";
+  ctx.beginPath();
+  ctx.arc(c, c, c - 2, 0, Math.PI * 2);
+  ctx.moveTo(c, 2);
+  ctx.lineTo(c, size - 2);
+  ctx.moveTo(2, c);
+  ctx.lineTo(size - 2, c);
+  ctx.stroke();
+  // 肤色线：从圆心往左上 123°。
+  ctx.strokeStyle = "rgba(255,200,150,0.55)";
+  ctx.beginPath();
+  ctx.moveTo(c, c);
+  ctx.lineTo(c + Math.cos((123 * Math.PI) / 180) * (c - 4), c - Math.sin((123 * Math.PI) / 180) * (c - 4));
+  ctx.stroke();
+  // 六个标准色块的位置（75% 彩条）。
+  const uv = (r: number, g: number, b: number) => [-0.169 * r - 0.331 * g + 0.5 * b, 0.5 * r - 0.419 * g - 0.081 * b] as const;
+  const scale = (c - 4) / 128;
+  ctx.font = "9px sans-serif";
+  ctx.fillStyle = "rgba(255,255,255,0.45)";
+  const marks: Array<[string, number, number, number]> = [["红", 191, 0, 0], ["黄", 191, 191, 0], ["绿", 0, 191, 0], ["青", 0, 191, 191], ["蓝", 0, 0, 191], ["品", 191, 0, 191]];
+  for (const [label, r, g, b] of marks) {
+    const [u, v] = uv(r, g, b);
+    ctx.fillText(label, c + u * scale - 4, c - v * scale + 3);
+  }
+  ctx.globalCompositeOperation = "lighter";
+  ctx.fillStyle = "rgba(120,220,140,0.12)";
+  for (let i = 0; i < data.length; i += 8) {
+    const [u, v] = uv(data[i]!, data[i + 1]!, data[i + 2]!);
+    ctx.fillRect(c + u * scale, c - v * scale, 1.5, 1.5);
+  }
+  ctx.globalCompositeOperation = "source-over";
 }
 
 /** 分量图：红、绿、蓝各画一张波形，并排放。哪个通道整体偏高，画面就偏那个颜色。 */
@@ -1056,7 +1261,7 @@ function Strips({ timeline }: { timeline: Timeline }) {
     <section className="card" aria-label="每条轨">
       <div className="row between">
         <span className="name">每条轨</span>
-        <span className="meta">处理顺序：切低频 → 降噪 → 压缩 → 均衡 → 音量 → 限幅 → 让路 → 编组。</span>
+        <span className="meta">每条轨的效果链可以拖动换顺序；音量、限幅、让路、编组总在后面。</span>
       </div>
       <div className="strips">
         {tracks.map((track) => (
@@ -1103,6 +1308,21 @@ function Strip({ timeline, track }: { timeline: Timeline; track: Track }) {
       <span className="meta">
         {track.kind === "video" ? "画面轨里的原声" : "声音轨"}，{count} 段
       </span>
+      <label className="pill" style={{ alignSelf: "flex-start" }}>
+        一键人声
+        <select value="" onChange={(e) => {
+          const preset = VOICE_PRESETS.find((p) => p.id === e.target.value);
+          // 换成这一套效果；让路和效果链的顺序留着。
+          if (preset) void update({ fx: { ...preset.fx, ...(fx.duck ? { duck: true } : {}), ...(fx.order ? { order: fx.order } : {}) } });
+        }}>
+          <option value="">选一套…</option>
+          {VOICE_PRESETS.map((p) => (
+            <option key={p.id} value={p.id} title={p.hint}>
+              {p.label}
+            </option>
+          ))}
+        </select>
+      </label>
       <label className="slider">
         <span>音量</span>
         <input type="range" min={0} max={2} step={0.01} value={volume} onChange={(e) => setVolume(Number(e.target.value))} onPointerUp={() => volume !== (track.volume ?? 1) && void update({ volume })} onKeyUp={() => volume !== (track.volume ?? 1) && void update({ volume })} onDoubleClick={() => void update({ volume: 1 })} />
@@ -1140,6 +1360,28 @@ function Strip({ timeline, track }: { timeline: Timeline; track: Track }) {
         </button>
       </div>
       <EqRow fx={fx} onChange={(eq) => void update({ fx: { ...fx, eq } })} />
+      <div className="row">
+        <label className="pill">
+          混响
+          <select value={fx.reverb ?? 0} onChange={(e) => void update({ fx: { ...fx, reverb: Number(e.target.value) } })}>
+            {REVERB_LABEL.map((label, i) => (
+              <option key={label} value={i}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="pill">
+          切高频
+          <select value={fx.lowpass ?? 0} onChange={(e) => void update({ fx: { ...fx, lowpass: Number(e.target.value) } })}>
+            <option value={0}>不切</option>
+            <option value={3400}>3400 Hz 以上</option>
+            <option value={8000}>8000 Hz 以上</option>
+            <option value={12000}>12000 Hz 以上</option>
+          </select>
+        </label>
+      </div>
+      <FxChain fx={fx} onChange={(order) => void update({ fx: { ...fx, order } })} />
       {(timeline.buses ?? []).length > 0 && (
         <label className="pill" style={{ alignSelf: "flex-start" }}>
           送到
@@ -1155,6 +1397,55 @@ function Strip({ timeline, track }: { timeline: Timeline; track: Track }) {
       )}
       <ErrorNote error={action.error} />
     </article>
+  );
+}
+
+/** 效果链：每一步一个格子，拖动或者用上下箭头换顺序。没打开的那几步也列出来（灰的），顺序照样记着。 */
+function FxChain({ fx, onChange }: { fx: TrackFx; onChange: (order: FxStep[]) => void }) {
+  const order = fxOrder(fx);
+  const [dragging, setDragging] = useState<FxStep | null>(null);
+  const [over, setOver] = useState<FxStep | null>(null);
+  const on = (step: FxStep) => (step === "highpass" ? !!fx.highpass : step === "lowpass" ? !!fx.lowpass : step === "denoise" ? !!fx.denoise : step === "compress" ? fx.compress : step === "eq" ? !!(fx.eq && (fx.eq.low || fx.eq.mid || fx.eq.high)) : !!fx.reverb);
+  const move = (step: FxStep, to: number) => {
+    const rest = order.filter((s) => s !== step);
+    rest.splice(Math.max(0, Math.min(rest.length, to)), 0, step);
+    onChange(rest);
+  };
+  return (
+    <details>
+      <summary>效果链顺序</summary>
+      <div className="fx-chain" aria-label="效果链，可以拖动顺序">
+        {order.map((step, i) => (
+          <div
+            key={step}
+            className={`fx-step${on(step) ? "" : " off"}${over === step ? " over" : ""}`}
+            draggable
+            onDragStart={() => setDragging(step)}
+            onDragOver={(e) => (e.preventDefault(), setOver(step))}
+            onDragLeave={() => setOver(null)}
+            onDrop={(e) => {
+              e.preventDefault();
+              if (dragging && dragging !== step) move(dragging, order.indexOf(step));
+              setDragging(null);
+              setOver(null);
+            }}
+          >
+            <span aria-hidden="true">⋮⋮</span>
+            <span style={{ flex: 1 }}>
+              {i + 1}. {FX_LABEL[step]}
+              {!on(step) && "（没开）"}
+            </span>
+            <button type="button" className="mini" aria-label={`把${FX_LABEL[step]}往前挪`} disabled={i === 0} onClick={() => move(step, i - 1)}>
+              ↑
+            </button>
+            <button type="button" className="mini" aria-label={`把${FX_LABEL[step]}往后挪`} disabled={i === order.length - 1} onClick={() => move(step, i + 1)}>
+              ↓
+            </button>
+          </div>
+        ))}
+        <span className="meta">声音从上往下一步步过。比如先降噪再压缩，压缩不会把底噪一起推响。</span>
+      </div>
+    </details>
   );
 }
 
@@ -1267,7 +1558,64 @@ function MasterPanel({ timeline, state }: { timeline: Timeline; state: AppState;
         {running ? `导出中 ${running.progress}%` : "导出一版听听（720p）"}
       </button>
       {last?.url && <audio src={last.url} controls preload="metadata" style={{ width: "100%" }} aria-label="上一次导出的声音" />}
-      <div className="notice">预览里只听得到每条轨的音量。切低频、降噪、压缩、让路和响度都是导出时才处理的，要听效果得导出一版。</div>
+      <div className="hr" />
+      <Normalize timeline={timeline} state={state} />
+      <div className="notice">预览里只听得到每条轨的音量。切低频、降噪、压缩、混响、让路和响度都是导出时才处理的，要听效果得导出一版。</div>
+    </div>
+  );
+}
+
+/** 把选中的片段各自拉平到标准响度：量每一段有多响，改它的音量，让几段话（几个人、几次录音）一样响。 */
+function Normalize({ timeline, state }: { timeline: Timeline; state: AppState }) {
+  const sounds = timeline.clips.filter((c) => (c.kind === "audio" || (c.kind === "video" && c.hasAudio)) && c.sourceDuration);
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [target, setTarget] = useState(-16);
+  const [results, setResults] = useState<Array<{ clipId: string; name: string; measured: number | null; volume?: number }> | null>(null);
+  const action = useAction();
+  if (!sounds.length) return null;
+  return (
+    <div className="stack" style={{ gap: 6 }}>
+      <span className="name">把选中的片段拉平到标准</span>
+      <span className="meta">量每个片段用到的那段声音有多响，改它的音量，让几段话一样响。轨道音量、效果链和上面的整体响度照样在后面起作用。</span>
+      <div className="row">
+        <button type="button" className="btn quiet sm" onClick={() => setPicked(new Set(sounds.map((c) => c.id)))}>
+          全选
+        </button>
+        <button type="button" className="btn quiet sm" onClick={() => setPicked(new Set())}>
+          都不选
+        </button>
+      </div>
+      <div className="stack" style={{ gap: 2, maxHeight: 180, overflowY: "auto" }}>
+        {sounds.map((c) => {
+          const r = results?.find((x) => x.clipId === c.id);
+          return (
+            <label key={c.id} className="row" style={{ gap: 6 }}>
+              <input type="checkbox" checked={picked.has(c.id)} onChange={(e) => setPicked((set) => (e.target.checked ? new Set([...set, c.id]) : new Set([...set].filter((x) => x !== c.id))))} />
+              <span>{c.name}</span>
+              <span className="meta">
+                {fmt(c.start)} · {timeline.tracks.find((t) => t.id === c.trackId)?.name}
+                {r && (r.measured === null ? " · 太安静，没动" : ` · 原来 ${r.measured} LUFS，音量 ×${r.volume}`)}
+              </span>
+            </label>
+          );
+        })}
+      </div>
+      <div className="row">
+        <label className="pill">
+          拉到
+          <select value={target} onChange={(e) => setTarget(Number(e.target.value))}>
+            {[-14, -16, -18, -20, -23].map((v) => (
+              <option key={v} value={v}>
+                {v} LUFS
+              </option>
+            ))}
+          </select>
+        </label>
+        <button type="button" className="btn sm" disabled={!picked.size || action.busy || !state.ffmpeg.available} onClick={() => void action.run(async () => setResults((await call<{ results: Array<{ clipId: string; name: string; measured: number | null; volume?: number }> }>("POST", `/api/timelines/${timeline.id}/normalize`, { clipIds: [...picked], target })).results))}>
+          {action.busy ? "正在量…" : `把选中的 ${picked.size} 段拉平`}
+        </button>
+      </div>
+      <ErrorNote error={action.error} />
     </div>
   );
 }

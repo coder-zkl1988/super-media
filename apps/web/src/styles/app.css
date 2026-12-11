@@ -338,7 +338,7 @@ textarea.input.raw-edit { height: 180px; padding: 8px 10px; font-family: ui-mono
 /* 剪辑 */
 .edit-page { outline: none; }
 .preview { position: relative; width: 100%; max-height: 46vh; margin: 0 auto; background: var(--stage); border-radius: 10px; overflow: hidden; }
-.preview > video, .preview > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.preview > video, .preview > img, .preview-layer > video, .preview-layer > img, .preview-mask > video, .preview-mask > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 .preview-empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: rgba(255, 255, 255, 0.55); font-size: 13px; }
 .bin { display: flex; flex-direction: column; gap: 10px; overflow-y: auto; min-height: 120px; flex: 1; }
 .bin-item { display: flex; flex-direction: column; gap: 4px; }
@@ -684,3 +684,22 @@ input.kelvin { accent-color: #e7a64a; }
 .words .speaker { flex: 0 0 100%; margin: 8px 0 0; font-size: 12px; font-weight: 600; color: var(--text-2); }
 .words .word.hit { background: rgba(255, 216, 77, 0.45); }
 .words .word.hit.current { outline: 2px solid #e7a64a; }
+
+/* 第 36 阶段：调色和混音 */
+.preview-layer, .preview-mask { position: absolute; inset: 0; }
+.preview-vignette { position: absolute; inset: 0; pointer-events: none; }
+.preview-grain { position: absolute; inset: -20%; pointer-events: none; mix-blend-mode: overlay; background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/></filter><rect width='160' height='160' filter='url(%23n)'/></svg>"); animation: grain 0.4s steps(3) infinite; }
+@keyframes grain { 0% { transform: translate(0, 0); } 33% { transform: translate(-6%, 4%); } 66% { transform: translate(5%, -5%); } }
+@media (prefers-reduced-motion: reduce) { .preview-grain { animation: none; } }
+.compare-line { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: rgba(255, 255, 255, 0.85); box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.3); z-index: 4; pointer-events: none; }
+.compare-tag { position: absolute; top: 8px; z-index: 4; padding: 2px 6px; border-radius: 4px; background: rgba(0, 0, 0, 0.55); color: #fff; font-size: 11px; pointer-events: none; }
+.compare-tag.left { left: 8px; }
+.compare-tag.right { right: 8px; }
+.pick-layer { position: absolute; inset: 0; z-index: 5; border: 2px dashed #ffd84d; background: rgba(0, 0, 0, 0.08); cursor: crosshair; display: flex; align-items: flex-start; justify-content: center; padding: 8px; font: inherit; }
+.pick-layer span { padding: 3px 8px; border-radius: 4px; background: rgba(0, 0, 0, 0.6); color: #fff; font-size: 12px; }
+.scopes canvas.vector { width: 128px; height: 128px; border-radius: 50%; }
+.analysis { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.fx-chain { display: flex; flex-direction: column; gap: 4px; }
+.fx-step { display: flex; align-items: center; gap: 6px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); cursor: grab; font-size: 13px; }
+.fx-step.off { color: var(--text-2); }
+.fx-step.over { border-color: var(--ink); }

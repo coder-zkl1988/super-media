@@ -677,10 +677,37 @@ const proxyPref = {
 };
 export const useProxyPref = () => useSyncExternalStore(proxyPref.subscribe, proxyPref.get);
 
+/** 一个小的全局状态：调色面板和预览不在一个组件里，用它传“左右对比开着没有”“现在要不要在画面上吸颜色”。 */
+function shared<T>(initial: T) {
+  let value = initial;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => value,
+    set(next: T) {
+      value = next;
+      listeners.forEach((l) => l());
+    },
+    subscribe(l: () => void) {
+      listeners.add(l);
+      return () => void listeners.delete(l);
+    },
+  };
+}
+/** 左右对比：null 是关；数字是分界线在哪（0 到 1），左边是原片。 */
+export const compareView = shared<number | null>(null);
+/** 在预览上点一下吸颜色：吸到的是原片（没调色）那一点附近 5×5 的平均色。 */
+export const pickView = shared<null | { hint: string; done: (rgb: [number, number, number]) => void }>(null);
+export const useShared = <T,>(store: { get: () => T; subscribe: (l: () => void) => () => void }) => useSyncExternalStore(store.subscribe, store.get);
+
+/** 调整层的效果在预览里怎么做：没有蒙版、不按颜色选的直接当滤镜加在下面的画面上；有蒙版的另外叠一层带蒙版的；按颜色选的预览里做不了。 */
+const partial = (clip: Clip) => clip.mask.shape !== "none" || !!clip.color?.qualify;
+
 export function Preview({ timeline, time, playing }: { timeline: Timeline; time: number; playing: boolean }) {
   const frame = useRef<HTMLDivElement>(null);
   const { state } = useApp();
   const useProxy = useProxyPref();
+  const compare = useShared(compareView);
+  const pick = useShared(pickView);
   /** 有做好的轻量副本、开关又开着，预览就放小的那份。 */
   const playable = (src: string) => (useProxy ? (state?.proxies.find((p) => p.src === src && p.status === "ready")?.url ?? src) : src);
   const visuals = visibleAt(timeline, time);
@@ -697,7 +724,7 @@ export function Preview({ timeline, time, playing }: { timeline: Timeline; time:
       const want = clip.offset + sourceAt(clip, time - clip.start);
       if (Math.abs(el.currentTime - want) > (playing ? 0.3 * speed : 0.04)) el.currentTime = want;
       if (el.playbackRate !== speed) el.playbackRate = speed;
-      // 预览里只管音量。降噪、压缩这些效果要导出才听得到。
+      // 预览里只管音量。降噪、压缩这些效果要导出才听得到。对比用的那一份永远静音。
       el.volume = Math.max(0, Math.min(1, clip.volume * valueAt(clip, "volume", time - clip.start) * (timeline.tracks.find((t) => t.id === clip.trackId)?.volume ?? 1)));
       if (playing && el.paused) void el.play().catch(() => {});
       if (!playing && !el.paused) el.pause();
@@ -706,34 +733,108 @@ export function Preview({ timeline, time, playing }: { timeline: Timeline; time:
 
   const order = timeline.tracks.filter((t) => t.kind === "video" && !t.off).map((t) => t.id);
   const adjusts = adjustmentsAt(timeline, time);
+  const masked = adjusts.filter((a) => a.clip.mask.shape !== "none" && !a.clip.color?.qualify);
+  /** 蒙版（片段自己的，或者调整层的）在这一刻的样子：椭圆用遮罩渐变，矩形用裁切。 */
+  const maskStyle = (clip: Clip, t: number) => {
+    const size = maskSizeAt(clip, t);
+    const c = maskCenterAt(clip, t);
+    const mask = clip.mask.shape === "ellipse" ? `radial-gradient(ellipse ${size * 50}% ${size * 50}% at ${c.x * 100}% ${c.y * 100}%, #000 ${(1 - clip.mask.feather) * 100}%, transparent 100%)` : undefined;
+    const inset = clip.mask.shape === "rect" ? `inset(${(c.y - size / 2) * 100}% ${(1 - c.x - size / 2) * 100}% ${(1 - c.y - size / 2) * 100}% ${(c.x - size / 2) * 100}%)` : undefined;
+    return { maskImage: mask, WebkitMaskImage: mask, clipPath: inset };
+  };
+  /** 一个画面元素。graded 为假时是对比用的原片：不过任何调色。extra 是额外加的滤镜（带蒙版的调整层）。 */
+  const visual = (clip: Clip, key: string, graded: boolean, extra: string[] = [], outer?: Clip) => {
+    const t = time - clip.start;
+    // 先抠像，再过片段自己的调色，最后过压在它上面的调整层（预览里是一层层分别调，导出是叠好了一起调，不透明的画面两者一样）。
+    const level = order.indexOf(clip.trackId);
+    const filters = [clip.chroma && chromaMatrix(clip.chroma) ? `url(#chroma-${clip.id})` : "", ...(graded ? [isGraded(clip.color) ? `url(#grade-${clip.id})` : "", ...adjusts.filter((a) => a.level < level && !partial(a.clip)).map((a) => `url(#grade-${a.clip.id})`), ...extra] : [])].filter(Boolean);
+    const own = maskStyle(clip, t);
+    const style = {
+      transform: `translate(${valueAt(clip, "x", t) * 100}%, ${valueAt(clip, "y", t) * 100}%) scale(${valueAt(clip, "scale", t)})`,
+      opacity: valueAt(clip, "opacity", t),
+      ...own,
+      filter: filters.length ? filters.join(" ") : undefined,
+      mixBlendMode: clip.blend && clip.blend !== "normal" ? (clip.blend === "add" ? "plus-lighter" : clip.blend) : undefined,
+    } as React.CSSProperties;
+    const element = clip.kind === "video" ? <video key={key} data-clip={clip.id} src={clip.motion ? clip.src : playable(clip.src)} style={style} muted={!graded || !!outer || !clip.hasAudio || clip.volume === 0} playsInline preload="auto" /> : <img key={key} data-still={graded && !outer ? clip.id : undefined} src={clip.src} alt={clip.name} style={style} />;
+    if (!outer) return element;
+    // 带蒙版的调整层：把下面的画面再叠一份调过色的，只露出蒙版那一块。
+    return (
+      <div key={key} className="preview-mask" style={maskStyle(outer, time - outer.start)}>
+        {element}
+      </div>
+    );
+  };
+  // 按从下往上画；碰到压在带蒙版调整层上面的第一个画面之前，先插那一层调过色的副本。
+  const layers: React.ReactNode[] = [];
+  const pending = [...masked].sort((a, b) => b.level - a.level);
+  for (const clip of visuals) {
+    const level = order.indexOf(clip.trackId);
+    while (pending.length && pending[0]!.level >= level) {
+      const adj = pending.shift()!;
+      for (const below of visuals.filter((v) => order.indexOf(v.trackId) > adj.level)) layers.push(visual(below, `${adj.clip.id}-${below.id}`, true, [`url(#grade-${adj.clip.id})`], adj.clip));
+    }
+    layers.push(visual(clip, clip.id, true));
+  }
+  for (const adj of pending) for (const below of visuals.filter((v) => order.indexOf(v.trackId) > adj.level)) layers.push(visual(below, `${adj.clip.id}-${below.id}`, true, [`url(#grade-${adj.clip.id})`], adj.clip));
+  // 颗粒和暗角：取整条片子、这一刻的画面、没带蒙版的调整层里最重的那个，盖在整个画面上。
+  const looks = [timeline.grade, ...visuals.map((c) => c.color), ...adjusts.filter((a) => !partial(a.clip)).map((a) => a.clip.color)];
+  const grain = Math.max(0, ...looks.map((g) => g?.grain ?? 0));
+  const vignette = Math.max(0, ...looks.map((g) => g?.vignette ?? 0));
+
+  /** 吸颜色：在最上面那个画面（不算文字）的原片上取点击那一点附近 5×5 的平均色。位置按“缩放到放得下、居中”算，不算挪动和缩放的关键帧。 */
+  const sample = (e: React.MouseEvent) => {
+    const box = frame.current!.getBoundingClientRect();
+    const fx = (e.clientX - box.left) / box.width;
+    const fy = (e.clientY - box.top) / box.height;
+    const top = visuals.filter((c) => c.kind !== "text").at(-1);
+    const el = top && frame.current!.querySelector<HTMLVideoElement | HTMLImageElement>(top.kind === "video" ? `video[data-clip="${top.id}"]` : `img[data-still="${top.id}"]`);
+    if (!el || !pick) return;
+    const [w, h] = el instanceof HTMLVideoElement ? [el.videoWidth, el.videoHeight] : [el.naturalWidth, el.naturalHeight];
+    if (!w || !h) return;
+    const scale = Math.min(box.width / w, box.height / h);
+    const sx = (fx * box.width - (box.width - w * scale) / 2) / scale;
+    const sy = (fy * box.height - (box.height - h * scale) / 2) / scale;
+    if (sx < 0 || sy < 0 || sx >= w || sy >= h) return;
+    const canvas = document.createElement("canvas");
+    canvas.width = 5;
+    canvas.height = 5;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
+    ctx.drawImage(el, Math.max(0, sx - 2), Math.max(0, sy - 2), 5, 5, 0, 0, 5, 5);
+    const data = ctx.getImageData(0, 0, 5, 5).data;
+    const avg = [0, 1, 2].map((k) => Math.round(Array.from({ length: 25 }, (_, i) => data[i * 4 + k]!).reduce((a, b) => a + b, 0) / 25)) as [number, number, number];
+    pickView.set(null);
+    pick.done(avg);
+  };
+
   return (
-    <div ref={frame} className="preview" style={{ aspectRatio: `${timeline.width} / ${timeline.height}`, filter: isGraded(timeline.grade) ? `url(#grade-all-${timeline.id})` : undefined }}>
+    <div ref={frame} className={`preview${pick ? " picking" : ""}`} style={{ aspectRatio: `${timeline.width} / ${timeline.height}` }}>
       <GradeDefs timeline={timeline} />
-      {visuals.map((clip) => {
-        const t = time - clip.start;
-        const size = maskSizeAt(clip, t);
-        const c = maskCenterAt(clip, t);
-        const mask = clip.mask.shape === "ellipse" ? `radial-gradient(ellipse ${size * 50}% ${size * 50}% at ${c.x * 100}% ${c.y * 100}%, #000 ${(1 - clip.mask.feather) * 100}%, transparent 100%)` : undefined;
-        const inset = clip.mask.shape === "rect" ? `inset(${(c.y - size / 2) * 100}% ${(1 - c.x - size / 2) * 100}% ${(1 - c.y - size / 2) * 100}% ${(c.x - size / 2) * 100}%)` : undefined;
-        // 先抠像，再过片段自己的调色，最后过压在它上面的调整层（预览里是一层层分别调，导出是叠好了一起调，不透明的画面两者一样）。
-        const level = order.indexOf(clip.trackId);
-        const filters = [clip.chroma && chromaMatrix(clip.chroma) ? `url(#chroma-${clip.id})` : "", isGraded(clip.color) ? `url(#grade-${clip.id})` : "", ...adjusts.filter((a) => a.level < level).map((a) => `url(#grade-${a.clip.id})`)].filter(Boolean);
-        const style = {
-          transform: `translate(${valueAt(clip, "x", t) * 100}%, ${valueAt(clip, "y", t) * 100}%) scale(${valueAt(clip, "scale", t)})`,
-          opacity: valueAt(clip, "opacity", t),
-          maskImage: mask,
-          WebkitMaskImage: mask,
-          clipPath: inset,
-          filter: filters.length ? filters.join(" ") : undefined,
-          mixBlendMode: clip.blend && clip.blend !== "normal" ? (clip.blend === "add" ? "plus-lighter" : clip.blend) : undefined,
-        } as React.CSSProperties;
-        return clip.kind === "video" ? <video key={clip.id} data-clip={clip.id} src={clip.motion ? clip.src : playable(clip.src)} style={style} muted={!clip.hasAudio || clip.volume === 0} playsInline preload="auto" /> : <img key={clip.id} data-still={clip.id} src={clip.src} alt={clip.name} style={style} />;
-      })}
+      <div className="preview-layer" style={{ filter: isGraded(timeline.grade) ? `url(#grade-all-${timeline.id})` : undefined }}>
+        {layers}
+        {vignette > 0 && <span className="preview-vignette" style={{ background: `radial-gradient(ellipse at center, transparent ${70 - vignette * 30}%, rgba(0,0,0,${0.35 + vignette * 0.5}) 100%)` }} />}
+        {grain > 0 && <span className="preview-grain" style={{ opacity: Math.min(0.5, grain * 0.45) }} />}
+      </div>
+      {compare !== null && (
+        <>
+          <div className="preview-layer" style={{ clipPath: `inset(0 ${(1 - compare) * 100}% 0 0)` }} aria-hidden="true">
+            {visuals.map((clip) => visual(clip, `orig-${clip.id}`, false))}
+          </div>
+          <span className="compare-line" style={{ left: `${compare * 100}%` }} />
+          <span className="compare-tag left">原片</span>
+          <span className="compare-tag right">调色后</span>
+        </>
+      )}
       {sounds.map((clip) => (
         <audio key={clip.id} data-clip={clip.id} src={clip.src} preload="auto" />
       ))}
       {visuals.length === 0 && <span className="preview-empty">{timeline.clips.length ? "这一刻没有画面" : "还没有内容"}</span>}
       <SafeFrame width={timeline.width} height={timeline.height} />
+      {pick && (
+        <button type="button" className="pick-layer" aria-label={pick.hint} title={pick.hint} onClick={sample}>
+          <span>{pick.hint}</span>
+        </button>
+      )}
     </div>
   );
 }

@@ -28,6 +28,15 @@ export interface Grade {
   wheels?: Wheels;
   /** 自己拖点的曲线：一条管亮度（三个通道一起），另外三条分别管红绿蓝。 */
   curves?: Curves;
+  /** 颗粒：0 到 1，加一层会动的噪点，像胶片。 */
+  grain?: number;
+  /** 暗角：0 到 1，四周压暗。 */
+  vignette?: number;
+  /**
+   * 只调一种颜色（调整层用）：只有和 color 接近的地方才吃到这个调色，range 是放多宽（0 到 1）。
+   * 比如只把天空调得更蓝、只给肤色提亮。
+   */
+  qualify?: { color: string; range: number };
 }
 
 /** 色轮上的一点：hue 是往哪个颜色偏（度，0 红、120 绿、240 蓝），amount 是偏多少（0 到 1）。 */
@@ -147,6 +156,8 @@ export function gradeTables(grade: Grade | undefined): { r: number[]; g: number[
   return { r: channel(0), g: channel(1), b: channel(2) };
 }
 export const LOOKS: Array<{ id: string; label: string; grade: Grade }> = [
+  { id: "soft-daylight", label: "柔和日光", grade: { exposure: 0.08, contrast: -0.15, saturation: -0.05, temperature: 0.12, tint: 0.02, highs: -0.2 } },
+  { id: "cyber", label: "赛博", grade: { exposure: -0.05, contrast: 0.3, saturation: 0.35, temperature: -0.45, tint: 0.4 } },
   { id: "film", label: "电影感", grade: { exposure: -0.05, contrast: 0.25, saturation: -0.1, temperature: 0.1, tint: 0 } },
   { id: "teal-orange", label: "青橙", grade: { exposure: 0, contrast: 0.2, saturation: 0.15, temperature: 0.3, tint: -0.1 } },
   { id: "mono", label: "黑白", grade: { exposure: 0, contrast: 0.2, saturation: -1, temperature: 0, tint: 0 } },
@@ -155,7 +166,107 @@ export const LOOKS: Array<{ id: string; label: string; grade: Grade }> = [
   { id: "midnight", label: "午夜", grade: { exposure: -0.2, contrast: 0.15, saturation: -0.15, temperature: -0.5, tint: 0 } },
 ];
 export function isGraded(grade: Grade | undefined): grade is Grade {
-  return !!grade && (GRADE_KEYS.some((k) => Math.abs(grade[k]) > 0.001) || hasChannelWork(grade));
+  return !!grade && (GRADE_KEYS.some((k) => Math.abs(grade[k]) > 0.001) || hasChannelWork(grade) || (grade.grain ?? 0) > 0.001 || (grade.vignette ?? 0) > 0.001);
+}
+
+/**
+ * 看一眼画面，说几句人话：有没有过曝、暗部是不是压死了、整体偏什么颜色、肤色冷还是暖、整体亮还是暗。
+ * data 是 RGBA 的像素（一般是缩小后的一帧）。透明的像素（画面没盖到的黑边）不算。fix 是建议怎么调（加在现在的调色上）。
+ */
+export function analyzeFrame(data: ArrayLike<number>, w: number, h: number): { notes: string[]; fix: Partial<Grade> } {
+  const total = Math.floor(Math.min(data.length / 4, w * h));
+  let n = 0;
+  for (let i = 0; i < total; i += 1) if (data[i * 4 + 3]! >= 128) n += 1;
+  if (!n) return { notes: ["这一刻没有画面。"], fix: {} };
+  let clipped = 0;
+  let crushed = 0;
+  let luma = 0;
+  // 中间调的偏色：只看不太亮也不太暗的像素，过曝和死黑的地方颜色不说明问题。
+  let cr = 0;
+  let cb = 0;
+  let mid = 0;
+  // 肤色：色相在 5° 到 50° 之间、饱和度适中的像素，看它的平均色相。
+  let skin = 0;
+  let skinHue = 0;
+  for (let i = 0; i < total; i += 1) {
+    if (data[i * 4 + 3]! < 128) continue;
+    const r = data[i * 4]!;
+    const g = data[i * 4 + 1]!;
+    const b = data[i * 4 + 2]!;
+    const y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    luma += y;
+    // 过曝看亮度：接近纯白才算。很纯的颜色（比如纯红）某个通道到顶，不算过曝。
+    if (y >= 245) clipped += 1;
+    if (y <= 6) crushed += 1;
+    if (y > 50 && y < 205) {
+      cr += r - g;
+      cb += b - g;
+      mid += 1;
+    }
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    const sat = max ? (max - min) / max : 0;
+    if (max > 60 && sat > 0.15 && sat < 0.7 && r >= g && g >= b) {
+      const hue = (60 * (g - b)) / Math.max(1, max - min);
+      if (hue >= 5 && hue <= 50) {
+        skin += 1;
+        skinHue += hue;
+      }
+    }
+  }
+  const notes: string[] = [];
+  const fix: Partial<Grade> = {};
+  const pct = (k: number) => Math.round((k / n) * 100);
+  if (clipped / n > 0.02) {
+    notes.push(`有 ${pct(clipped)}% 的地方过曝了，亮部没有细节`);
+    fix.highs = -0.3;
+  } else notes.push("没有过曝");
+  if (crushed / n > 0.08) {
+    notes.push(`有 ${pct(crushed)}% 的地方暗部压死了`);
+    fix.shadows = 0.25;
+  } else notes.push("暗部有细节");
+  const avg = luma / n;
+  if (avg < 60) {
+    notes.push("整体偏暗");
+    fix.exposure = 0.2;
+  } else if (avg > 190) {
+    notes.push("整体偏亮");
+    fix.exposure = -0.15;
+  }
+  if (mid > n * 0.05) {
+    const r = cr / mid;
+    const b = cb / mid;
+    if (b - r > 12) {
+      notes.push("整体偏蓝");
+      fix.temperature = Math.min(0.5, Math.round(((b - r) / 120) * 100) / 100);
+    } else if (r - b > 25) {
+      notes.push("整体偏黄偏暖");
+      fix.temperature = -Math.min(0.5, Math.round(((r - b) / 160) * 100) / 100);
+    }
+    if (-r > 10 && -b > 10) {
+      notes.push("整体偏绿");
+      fix.tint = 0.2;
+    } else if (r > 15 && b > 15) {
+      notes.push("整体偏品红");
+      fix.tint = -0.2;
+    }
+  }
+  if (skin > n * 0.02) {
+    const hue = skinHue / skin;
+    notes.push(hue < 14 ? "肤色有点红" : hue > 32 ? "肤色有点黄" : "肤色正常");
+  }
+  if (notes.length === 2 && notes[0] === "没有过曝" && notes[1] === "暗部有细节") notes.push("没看出明显的问题");
+  return { notes, fix };
+}
+
+/**
+ * 吸一下白色：rgb 是画面里本该是白色或灰色的那一点（0 到 255，没调过色的原片），
+ * 算出色温和色调各要多少才能把它拉回中性。和预览里调色的算法用的是同一组系数，所以吸完马上看得出效果。
+ */
+export function whiteBalance(rgb: [number, number, number]): { temperature: number; tint: number } {
+  const [r, g, b] = rgb.map((v) => v / 255) as [number, number, number];
+  const c = (v: number) => Math.round(Math.max(-1, Math.min(1, v)) * 100) / 100;
+  return { temperature: c((b - r) / 0.3), tint: c((g - (r + b) / 2) / 0.18) };
 }
 
 /** 一条轨的效果链，按这个顺序处理：切低频 → 降噪 → 压缩 → 音量。 */
@@ -172,6 +283,35 @@ export interface TrackFx {
   eq?: { low: number; mid: number; high: number };
   /** 限幅：这条轨的峰值不超过 −1 分贝，防止爆音。 */
   limit?: boolean;
+  /** 混响：0 关，1 小房间，2 大厅，3 很空旷。 */
+  reverb?: 0 | 1 | 2 | 3;
+  /** 切掉这个频率以上的声音（赫兹），0 是不切。电话音就是切掉 3400 以上。 */
+  lowpass?: number;
+  /** 效果链的顺序。不写就按默认顺序。音量和限幅总在最后。 */
+  order?: FxStep[];
+}
+/** 效果链里能排顺序的几样。 */
+export type FxStep = "highpass" | "lowpass" | "denoise" | "compress" | "eq" | "reverb";
+export const FX_STEPS: FxStep[] = ["highpass", "lowpass", "denoise", "compress", "eq", "reverb"];
+export const FX_LABEL: Record<FxStep, string> = { highpass: "切低频", lowpass: "切高频", denoise: "降噪", compress: "压缩", eq: "均衡", reverb: "混响" };
+export const REVERB_LABEL = ["关", "小房间", "大厅", "很空旷"];
+/** 效果链的实际顺序：存的顺序里认得的先排，没写到的按默认顺序补在后面。 */
+export function fxOrder(fx: Pick<TrackFx, "order"> | undefined): FxStep[] {
+  const mine = (fx?.order ?? []).filter((s, i, all) => FX_STEPS.includes(s) && all.indexOf(s) === i);
+  return [...mine, ...FX_STEPS.filter((s) => !mine.includes(s))];
+}
+/** 一键人声：几套常用的效果组合。 */
+export const VOICE_PRESETS: Array<{ id: string; label: string; hint: string; fx: TrackFx }> = [
+  { id: "clean", label: "干净人声", hint: "去掉低频嗡嗡声和底噪，压平音量，高频亮一点", fx: { highpass: 80, denoise: 2, compress: true, eq: { low: 0, mid: 1, high: 2 } } },
+  { id: "podcast", label: "播客", hint: "近讲、饱满、响度稳", fx: { highpass: 80, denoise: 1, compress: true, eq: { low: 2, mid: 0, high: 2 }, limit: true } },
+  { id: "radio", label: "电台", hint: "中频突出，压得很紧", fx: { highpass: 120, denoise: 1, compress: true, eq: { low: -3, mid: 4, high: -2 }, limit: true } },
+  { id: "deep", label: "低沉", hint: "低频厚，高频收一点", fx: { highpass: 0, denoise: 1, compress: true, eq: { low: 4, mid: -1, high: -3 } } },
+  { id: "phone", label: "电话", hint: "只留 300 到 3400 赫兹，像打电话", fx: { highpass: 300, lowpass: 3400, denoise: 0, compress: true, eq: { low: 0, mid: 4, high: 0 } } },
+  { id: "cinema", label: "电影感", hint: "低频多一点，带一点房间的混响", fx: { highpass: 60, denoise: 1, compress: true, eq: { low: 2, mid: 0, high: 1 }, reverb: 1 } },
+];
+/** 从量出来的响度（LUFS）拉到目标要乘的音量，限在 0.05 到 4 之间（约 −26 到 +12 分贝）。 */
+export function gainToTarget(measured: number, target: number): number {
+  return Math.round(Math.min(4, Math.max(0.05, Math.pow(10, (target - measured) / 20))) * 1000) / 1000;
 }
 
 /** 编组：几条轨先混在一起，过一遍编组自己的效果和音量，再去总输出。比如把几条人声轨编成一组一起压缩。 */
@@ -505,6 +645,10 @@ function readGrade(v: unknown): Grade | undefined {
   if (wheels) grade.wheels = wheels;
   const curves = readCurves(o.curves);
   if (curves) grade.curves = curves;
+  if (finite(o.grain) && o.grain > 0.001) grade.grain = Math.round(clamp(o.grain, 0, 1) * 100) / 100;
+  if (finite(o.vignette) && o.vignette > 0.001) grade.vignette = Math.round(clamp(o.vignette, 0, 1) * 100) / 100;
+  const q = (o.qualify ?? null) as Record<string, unknown> | null;
+  if (q && typeof q.color === "string" && /^#[0-9a-f]{6}$/i.test(q.color)) grade.qualify = { color: q.color.toLowerCase(), range: finite(q.range) ? Math.round(clamp(q.range, 0.02, 1) * 100) / 100 : 0.25 };
   return grade;
 }
 
@@ -554,7 +698,20 @@ function readEq(v: unknown): TrackFx["eq"] | undefined {
 function readFx(v: unknown): TrackFx | undefined {
   if (typeof v !== "object" || v === null) return undefined;
   const o = v as Record<string, unknown>;
-  return { highpass: finite(o.highpass) ? clamp(Math.round(o.highpass), 0, 400) : 0, denoise: ([0, 1, 2, 3] as const).find((n) => n === o.denoise) ?? 0, compress: o.compress === true, ...(o.duck === true ? { duck: true } : {}), ...(readEq(o.eq) ? { eq: readEq(o.eq) } : {}), ...(o.limit === true ? { limit: true } : {}) };
+  const reverb = ([1, 2, 3] as const).find((n) => n === o.reverb);
+  const lowpass = finite(o.lowpass) && o.lowpass > 0 ? clamp(Math.round(o.lowpass), 1000, 16000) : 0;
+  const order = Array.isArray(o.order) ? o.order.filter((s): s is FxStep => FX_STEPS.includes(s as FxStep)).filter((s, i, all) => all.indexOf(s) === i) : [];
+  return {
+    highpass: finite(o.highpass) ? clamp(Math.round(o.highpass), 0, 400) : 0,
+    denoise: ([0, 1, 2, 3] as const).find((n) => n === o.denoise) ?? 0,
+    compress: o.compress === true,
+    ...(o.duck === true ? { duck: true } : {}),
+    ...(readEq(o.eq) ? { eq: readEq(o.eq) } : {}),
+    ...(o.limit === true ? { limit: true } : {}),
+    ...(reverb ? { reverb } : {}),
+    ...(lowpass ? { lowpass } : {}),
+    ...(order.length ? { order } : {}),
+  };
 }
 
 /** 片段的播放速度。 */
@@ -1218,7 +1375,7 @@ export function applyTimelineOps(timeline: Timeline, ops: TimelineOp[], now: str
         const clip = editable(op.id);
         if (op.prop === "volume") {
           if (clip.kind !== "audio" && !clip.hasAudio) fail(`“${clip.name}”没有声音，画不了音量线。`);
-        } else if (clip.kind === "audio" || clip.kind === "adjust") fail(clip.kind === "audio" ? "声音片段没有画面属性可以做关键帧。音量的变化用音量线（prop 为 volume）或淡入淡出。" : "调整层没有位置和大小，不能做关键帧。");
+        } else if (clip.kind === "audio" || (clip.kind === "adjust" && !["mask", "maskX", "maskY"].includes(op.prop))) fail(clip.kind === "audio" ? "声音片段没有画面属性可以做关键帧。音量的变化用音量线（prop 为 volume）或淡入淡出。" : "调整层没有位置和大小，只有蒙版能做关键帧。");
         if (op.prop === "mask" && clip.mask.shape === "none") fail(`“${clip.name}”还没有蒙版。先给它选一个蒙版形状，再给蒙版大小做关键帧。`);
         if (op.t > clip.duration + 1e-6) fail(`关键帧的时间超出了“${clip.name}”的长度。`);
         const before = (clip.keys[op.prop] ?? []).find((k) => Math.abs(k.t - op.t) <= 0.02);

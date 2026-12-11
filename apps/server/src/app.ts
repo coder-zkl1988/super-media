@@ -1278,6 +1278,12 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     }
     return patch;
   }
+  /** 把选中的片段各自拉平到目标响度（改片段的音量）。 */
+  on("POST", "/api/timelines/:id/normalize", async ({ params, body }) => {
+    const input = asObject(body);
+    const ids = Array.isArray(input.clipIds) ? input.clipIds.filter((x): x is string => typeof x === "string") : [];
+    return timelines.normalizeClips(params.id!, ids, typeof input.target === "number" ? input.target : -16);
+  });
   on("POST", "/api/timelines/:id/media", ({ params, body }) => {
     const input = asObject(body);
     return timelines.addMedia(params.id!, { src: text(input.src), name: text(input.name) || undefined, trackId: text(input.trackId) || undefined, start: typeof input.start === "number" ? input.start : undefined, duration: typeof input.duration === "number" ? input.duration : undefined, offset: typeof input.offset === "number" ? input.offset : undefined });
