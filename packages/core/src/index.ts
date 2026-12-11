@@ -20,7 +20,7 @@ export * from "./render";
 export * from "./transcript";
 export * from "./delivery";
 export * from "./motion";
-export * from "./motion";
+export * from "./sources";
 export * from "./director";
 export * from "./reference";
 export * from "./expr";

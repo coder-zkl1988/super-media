@@ -6,6 +6,15 @@ import { ErrorNote, Icon, Num, Seg, Sticker } from "../ui";
 import { Thread } from "./Lab";
 
 const TIMELINE_KEY = "super-media.timeline";
+
+/** 下次打开剪辑时先显示这条时间线（新做出来一条时用）。 */
+export function rememberTimeline(id: string): void {
+  try {
+    localStorage.setItem(TIMELINE_KEY, id);
+  } catch {
+    // 记不住就算了。
+  }
+}
 const ROUGH_CUT =
   "做一版粗剪：先看看这条时间线上已有的片段和资产库里这个项目的视频、图片、配音（有剧本和镜头表的话按镜头顺序），把画面按顺序排到主轨上，每个镜头剪到合适的长度（一般 2 到 5 秒），配音放到对应镜头下面的配音轨，有音乐就铺在音乐轨。先列出你打算怎么排，再提交改动。";
 export const fmt = (s: number) => `${String(Math.floor(s / 60)).padStart(2, "0")}:${(s % 60).toFixed(2).padStart(5, "0")}`;

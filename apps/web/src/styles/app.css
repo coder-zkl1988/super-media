@@ -703,3 +703,11 @@ input.kelvin { accent-color: #e7a64a; }
 .fx-step { display: flex; align-items: center; gap: 6px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); cursor: grab; font-size: 13px; }
 .fx-step.off { color: var(--text-2); }
 .fx-step.over { border-color: var(--ink); }
+
+/* 第 37 阶段：动效的“别的来源”、排好的几段、图层 */
+.source { display: flex; flex-direction: column; gap: 8px; padding-top: 10px; border-top: 1px solid var(--divider); }
+.source > summary { cursor: pointer; font-size: 14px; font-weight: 600; }
+.source[open] { padding-bottom: 6px; }
+.planned { padding: 6px 10px; border-radius: 8px; background: var(--surface); font-size: 13.5px; }
+.layer-row .pill input[type="number"] { height: 22px; border: none; border-radius: 6px; background: var(--surface-2); padding: 0 6px; font: inherit; }
+.layer-row .pill input[type="checkbox"] { width: 15px; height: 15px; accent-color: var(--ink); }

@@ -7,6 +7,8 @@ import { join } from "node:path";
 import {
   DEFAULT_BRAND,
   gainToTarget,
+  readCuts,
+  referenceShots,
   type Clip,
   DENOISE_FILTER,
   SEPARATE_FILTERS,
@@ -611,6 +613,30 @@ export class TimelineManager {
     return { timeline: ops.length ? this.apply(timelineId, ops) : timeline, results };
   }
 
+  /**
+   * 把参考片还原成能改的时间线：按切点拆成一个个镜头（每个片段就是参考片里的那一段），声音单独放一条，每一刀打一个标记。
+   * 之后把镜头一个个换成自己的素材，节奏就照着参考片。没给切点就自己量（ffmpeg 看画面变化，不用模型）。
+   * 只还原切点和声音；参考片里的字幕、特效、调色不会变成能改的东西。
+   */
+  async fromReference(input: { projectId: string; src: string; name: string; cuts?: number[] }): Promise<{ timeline: Timeline; shots: number; measured: boolean }> {
+    if (!this.ffmpeg.available) throw new RequestError("要用 ffmpeg 读参考片。这台电脑上没有找到，装好后重启本程序。");
+    const info = await this.probe(input.src);
+    if (info.kind !== "video" || !info.seconds) throw new RequestError("这不是一个能读出长度的视频文件。");
+    if (info.seconds > 600) throw new RequestError("参考片最长 10 分钟。太长的先自己截一段。");
+    const measured = !input.cuts;
+    const cuts = input.cuts ?? readCuts(await this.run(["-hide_banner", "-i", this.tasks.mediaFile(input.src), "-an", "-vf", "setpts=PTS-STARTPTS,select='gt(scene,0.3)',showinfo", "-f", "null", "-"]), info.seconds);
+    const shots = referenceShots(cuts, info.seconds);
+    if (shots.length > 300) throw new RequestError(`切出来 ${shots.length} 个镜头，太多了（最多 300）。先截短一点。`);
+    const round = (n: number) => Math.round(n * 1000) / 1000;
+    const timeline = this.create(input.projectId, `${input.name.trim().slice(0, 40) || "参考片"} · 还原`, info.width && info.height ? `${info.width}:${info.height}` : "16:9");
+    const ops: unknown[] = shots.map((shot, i) => ({ type: "add_clip", kind: "video", src: input.src, trackId: "v1", start: round(shot.start), duration: round(shot.end - shot.start), offset: round(shot.start), sourceDuration: info.seconds, hasAudio: false, name: `镜头 ${String(i + 1).padStart(2, "0")}` }));
+    if (info.hasAudio) ops.push({ type: "add_clip", kind: "audio", src: input.src, trackId: "a1", start: 0, sourceDuration: info.seconds, name: "参考片的声音" });
+    shots.slice(1).forEach((shot, i) => ops.push({ type: "add_marker", marker: { t: round(shot.start), label: `第 ${i + 1} 刀` } }));
+    this.apply(timeline.id, ops);
+    this.history.delete(timeline.id);
+    return { timeline: this.find(timeline.id), shots: shots.length, measured };
+  }
+
   /** 用 ffmpeg 的 ebur128 量一个文件的整体响度和峰值。 */
   measureLoudness(file: string): Promise<{ loudness: number; peak: number } | null> {
     return this.run(["-hide_banner", "-nostats", "-i", file, "-af", "ebur128=peak=true", "-f", "null", "-"]).then(readLoudness);
@@ -718,13 +744,19 @@ export class TimelineManager {
    * 把界面一帧一帧画好的动效存成一段带透明通道的视频。
    * 进来的是一串首尾相接的 PNG，直接喂给 ffmpeg，不落盘。
    */
-  renderMotion(frames: Readable, fps: number): Promise<{ url: string; seconds: number; frames: number }> {
+  renderMotion(frames: Readable, fps: number, format = "webm"): Promise<{ url: string; seconds: number; frames: number }> {
     if (!this.ffmpeg.available) throw new RequestError("这台电脑上没有找到 ffmpeg，动效存不成视频。装好 ffmpeg 后重启本程序。");
     if (!Number.isFinite(fps) || fps < 1 || fps > 60) throw new RequestError("帧率要在 1 到 60 之间。");
-    const name = `motion-${randomUUID()}.webm`;
+    // 动图：最多每秒 15 帧、最宽 960，先算一张调色板再上色，透明的地方还是透明。
+    const gif = format === "gif";
+    const name = `motion-${randomUUID()}.${gif ? "gif" : "webm"}`;
     const output = join(this.store.mediaDir, name);
+    const encode = gif
+      ? // 每一帧都整张存：动效里画面会从有变到透明，省掉“没变的地方”那种压缩，透明的地方才能真的变回透明（浏览器里看过）。
+        ["-filter_complex", `[0:v]fps=${Math.min(fps, 15)},scale='min(960,iw)':-2:flags=lanczos,split[a][b];[a]palettegen=reserve_transparent=1:stats_mode=diff[p];[b][p]paletteuse=alpha_threshold=128`, "-gifflags", "-offsetting-transdiff", "-loop", "0"]
+      : ["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-b:v", "0", "-crf", "24", "-auto-alt-ref", "0", "-deadline", "good", "-cpu-used", "5", "-row-mt", "1"];
     return new Promise((resolve, reject) => {
-      const child = spawn(this.bin.ffmpeg, ["-hide_banner", "-loglevel", "error", "-y", "-f", "image2pipe", "-framerate", String(fps), "-c:v", "png", "-i", "-", "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-b:v", "0", "-crf", "24", "-auto-alt-ref", "0", "-deadline", "good", "-cpu-used", "5", "-row-mt", "1", output], { stdio: ["pipe", "ignore", "pipe"] });
+      const child = spawn(this.bin.ffmpeg, ["-hide_banner", "-loglevel", "error", "-y", "-f", "image2pipe", "-framerate", String(fps), "-c:v", "png", "-i", "-", ...encode, output], { stdio: ["pipe", "ignore", "pipe"] });
       let log = "";
       let size = 0;
       let first = true;

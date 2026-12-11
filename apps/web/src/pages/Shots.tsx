@@ -1,8 +1,9 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
-import { CAMERA_MOVES, DEFAULT_BRAND, MOTION_BLOCKS, OBJECT_KIND_LABEL, SHOT_SIZES, drawMotion, estimateCost, scriptLabel, selectModel, shotState, type Pen, type Script, type Shot } from "@super-media/core";
+import { CAMERA_MOVES, DEFAULT_BRAND, MOTION_BLOCKS, MOTION_GROUPS, OBJECT_KIND_LABEL, SHOT_SIZES, drawMotion, estimateCost, scriptLabel, selectModel, shotState, type Pen, type Script, type Shot } from "@super-media/core";
 import { call, useAction, useApp, type AppState } from "../api";
 import { renderMotion } from "../motionRender";
+import { FieldInput } from "./Motion";
 import { Helper, LookPicks } from "../pickers";
 import { ErrorNote, Media, Money, Num, Seg, StatusTag } from "../ui";
 import { ScriptStatus, useScript } from "./Scenes";
@@ -202,10 +203,14 @@ export function Shots() {
                     加动效块
                     <select value="" disabled={busy} onChange={(e) => e.target.value && void action.run(() => call("POST", `/api/scripts/${script.id}/scenes/${scene.id}/shots`, { motion: e.target.value }))}>
                       <option value="">选一个…</option>
-                      {MOTION_BLOCKS.map((b) => (
-                        <option key={b.id} value={b.id}>
-                          {b.label}
-                        </option>
+                      {MOTION_GROUPS.map((g) => (
+                        <optgroup key={g} label={g}>
+                          {MOTION_BLOCKS.filter((b) => b.group === g).map((b) => (
+                            <option key={b.id} value={b.id}>
+                              {b.label}
+                            </option>
+                          ))}
+                        </optgroup>
                       ))}
                     </select>
                   </label>
@@ -884,15 +889,24 @@ function MotionEditor({ shot, script, state }: { shot: Shot; script: Script; sta
         动效块：{block.label}。{block.description}颜色和字体用这个项目的品牌设置。
       </span>
       {block.fields.map((field) => (
-        <label key={field.key} className="field">
-          <span className="meta">{field.label}</span>
-          {field.type === "lines" || field.type === "code" ? (
-            <textarea className="input" value={String(params[field.key] ?? "")} onChange={(e) => setParams({ ...params, [field.key]: e.target.value })} onBlur={() => save(params)} />
-          ) : (
-            <input className="input" type={field.type === "number" ? "number" : "text"} value={String(params[field.key] ?? "")} onChange={(e) => setParams({ ...params, [field.key]: field.type === "number" ? Number(e.target.value) : e.target.value })} onBlur={() => save(params)} />
-          )}
+        <div key={field.key} className="field">
+          <label className="meta" htmlFor={`shot-${shot.id}-${field.key}`}>
+            {field.label}
+          </label>
+          <FieldInput
+            field={field}
+            id={`shot-${shot.id}-${field.key}`}
+            value={params[field.key]}
+            onChange={(v) => {
+              const next = { ...params, [field.key]: v };
+              setParams(next);
+              // 选项类的一点就存，打字的离开输入框再存。
+              if (field.type === "choice" || field.type === "multi") save(next);
+            }}
+            onCommit={field.type === "choice" || field.type === "multi" ? undefined : () => save(params)}
+          />
           {field.hint && <span className="meta">{field.hint}</span>}
-        </label>
+        </div>
       ))}
       <div className="row" style={{ gap: 6 }}>
         <button type="button" className="btn sm primary" disabled={action.busy || !state.ffmpeg.available} onClick={() => void render()}>
