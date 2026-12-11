@@ -63,6 +63,9 @@ export function findBeats(samples: ArrayLike<number>, rate: number): Beats | nul
     if (value > best.value) best = { lag, value };
   }
   if (best.lag === 0) return null;
+  // 一串等距的鼓点，间隔一拍和间隔两拍几乎一样像，压缩过的声音（AAC）常常让两拍那个略高一点，
+  // 结果报成一半的速度。一半的间隔也差不多一样像（八成五以上）时，取快的那个。
+  for (let half = Math.round(best.lag / 2); half >= Math.round(60 / 180 / HOP) && score(half) >= best.value * 0.85; half = Math.round(half / 2)) best = { lag: half, value: score(half) };
   // 第一拍落在哪：把起音按这个间隔叠起来，叠得最高的那个位置。
   let phase = 0;
   let top = -Infinity;

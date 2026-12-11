@@ -711,3 +711,31 @@ input.kelvin { accent-color: #e7a64a; }
 .planned { padding: 6px 10px; border-radius: 8px; background: var(--surface); font-size: 13.5px; }
 .layer-row .pill input[type="number"] { height: 22px; border: none; border-radius: 6px; background: var(--surface-2); padding: 0 6px; font: inherit; }
 .layer-row .pill input[type="checkbox"] { width: 15px; height: 15px; accent-color: var(--ink); }
+
+/* 第 38 阶段：片型、胶片条、剧本页、回放、找素材 */
+.film-types { display: grid; grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); gap: 6px; }
+.film-type { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 8px 10px; border: none; border-radius: 10px; background: var(--surface); color: var(--text-body); font: inherit; font-size: 13.5px; text-align: left; cursor: pointer; }
+.film-type.on { background: var(--ink); color: var(--lime); }
+.film-type.on .meta { color: var(--lime); opacity: 0.8; }
+.film-type.short:not(.on) span:first-child { color: var(--text-2); }
+.film-strip { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 4px; }
+.film-strip .frame { flex: 0 0 120px; margin: 0; display: flex; flex-direction: column; gap: 4px; }
+.film-strip .frame img, .film-strip .frame .blank { width: 120px; height: 68px; border-radius: 6px; object-fit: cover; background: var(--surface-2); display: flex; align-items: center; justify-content: center; font-size: 12px; color: var(--text-2); opacity: 0.6; }
+.film-strip .frame.lit img { opacity: 1; box-shadow: inset 0 0 0 2px var(--lime); }
+.film-strip .frame.bad .blank { color: var(--bad, #c0392b); opacity: 1; }
+.film-strip figcaption { font-size: 12px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.screenplay { font-family: "Courier Prime", "Songti SC", "Noto Serif SC", serif; display: flex; flex-direction: column; gap: 6px; max-width: 640px; }
+.screenplay h3 { margin: 0 0 4px; font-size: 17px; text-align: center; }
+.screenplay h4 { margin: 10px 0 2px; font-size: 14px; font-weight: 700; letter-spacing: 0.04em; }
+.screenplay p { margin: 0; font-size: 14px; line-height: 1.7; }
+.screenplay .line { padding-left: 2.2em; }
+.screenplay .who { font-weight: 700; }
+.stages.small li { padding: 5px 8px; }
+.replay-entry { display: flex; flex-direction: column; gap: 3px; padding: 9px 11px; border-radius: 10px; background: var(--surface); }
+.replay-entry.problem { box-shadow: inset 3px 0 0 var(--bad, #c0392b); }
+.replay-entry.decision { box-shadow: inset 3px 0 0 var(--ink); }
+.hit { padding: 8px; border-radius: 10px; background: var(--surface); gap: 6px; }
+.hit video, .hit img, .hit .blank { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 8px; background: var(--ink); color: var(--text-2); display: flex; align-items: center; justify-content: center; font-size: 12px; }
+.basket { display: flex; flex-direction: column; gap: 8px; padding: 10px; border-radius: 10px; background: var(--surface); }
+.lib-item { padding: 8px 0; border-top: 1px solid var(--divider); }
+.lib-item.on .name { color: var(--ink); }

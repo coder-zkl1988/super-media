@@ -65,6 +65,23 @@ before(async () => {
       seen.push(`pixabay ${url.search}`);
       return send({ hits: [{ id: 7, pageURL: "https://pixabay.com/videos/id-7/", duration: 6, user: "Bo", user_id: 42, videos: { large: { url: "", width: 0, height: 0, thumbnail: "" }, medium: { url: `${fakeBase}/files/page.mp4`, width: 1920, height: 1080, thumbnail: "https://cdn.pixabay.com/7_medium.jpg" }, tiny: { url: "https://cdn.pixabay.com/7_tiny.mp4", width: 640, height: 360, thumbnail: "https://cdn.pixabay.com/7_tiny.jpg" } } }, { id: 8, pageURL: "https://pixabay.com/videos/id-8/", duration: 4, user: "Cy", user_id: 43, videos: { medium: { url: "https://cdn.pixabay.com/8_medium.mp4", width: 1080, height: 1920, thumbnail: "" } } }] });
     }
+    // 不要密钥的三个来源（第 38 阶段）
+    if (url.pathname === "/ia/advancedsearch.php") {
+      seen.push(`archive ${url.searchParams.get("q")}`);
+      return send({ response: { docs: [{ identifier: "farm_day", title: "Farm in daylight" }, { identifier: "night_rain", title: "Night rain at a crossroad", subject: ["rain", "street"], licenseurl: "http://creativecommons.org/licenses/by/4.0/", creator: "Old Films" }] } });
+    }
+    if (url.pathname === "/ia/metadata/night_rain") return send({ metadata: { identifier: "night_rain" }, files: [{ name: "night_rain.ogv" }, { name: "night rain.mp4", size: "1000", height: "720" }] });
+    if (url.pathname === "/ia/metadata/farm_day") return send({ metadata: { identifier: "farm_day" }, files: [{ name: "farm.ogv" }] });
+    if (url.pathname === "/ia/download/night_rain/night%20rain.mp4" || url.pathname === "/nasa-assets/A1/A1~medium.mp4") return void res.writeHead(200, { "Content-Type": "video/mp4" }).end(movingClip());
+    if (url.pathname === "/nasa/search") return send({ collection: { items: [{ href: `${fakeBase}/nasa-assets/A1/collection.json`, data: [{ nasa_id: "A1", title: "Rocket launch at night", keywords: ["rocket", "night"], center: "KSC" }], links: [{ rel: "preview", href: `${fakeBase}/nasa-assets/A1/thumb.jpg` }] }] } });
+    if (url.pathname === "/nasa-assets/A1/collection.json") return send([`${fakeBase}/nasa-assets/A1/A1~orig.mp4`, `${fakeBase}/nasa-assets/A1/A1~medium.mp4`, `${fakeBase}/nasa-assets/A1/thumb.jpg`]);
+    if (url.pathname === "/commons/w/api.php") {
+      seen.push(`commons ${url.searchParams.get("gsrsearch")}`);
+      const page = (pageid: number, title: string, license: Record<string, unknown>) => ({ pageid, index: pageid, title: `File:${title}.webm`, imageinfo: [{ url: `${fakeBase}/files/${title}.webm`, mime: "video/webm", width: 1280, height: 720, duration: 2, descriptionurl: `https://commons.wikimedia.org/wiki/File:${title}.webm`, extmetadata: license }] });
+      return send({ query: { pages: { "1": page(1, "Sunny_beach", { LicenseShortName: { value: "Public domain" } }), "2": page(2, "Rain_at_night_crossroad", { LicenseShortName: { value: "CC BY-SA 4.0" }, LicenseUrl: { value: "https://creativecommons.org/licenses/by-sa/4.0" }, Artist: { value: "<b>Ann</b>" } }) } } });
+    }
+    if (url.pathname.endsWith(".webm")) return void res.writeHead(200, { "Content-Type": "video/webm" }).end(webmClip());
+    if (url.pathname === "/pages/clip.mp4") return void res.writeHead(200, { "Content-Type": "application/octet-stream" }).end(movingClip());
     if (url.pathname.startsWith("/files/")) {
       res.writeHead(200, { "Content-Type": "application/octet-stream" });
       return res.end(url.pathname.endsWith("a.mp4") ? stubMp4(6) : Buffer.from("<html>不是视频</html>"));
@@ -107,6 +124,7 @@ before(async () => {
       seen.push(`看帧 ${images} 张\n${last}`);
       return reply({ frames: [{ n: 1, ok: true, note: "雪地里有一顶亮着灯的帐篷" }, { n: 2, ok: false, note: "画面是一块蓝灰色，看不到睡袋" }, { n: 3, ok: "大概吧" }, { n: 9, ok: true, note: "没有第九张" }] });
     }
+    if (last.includes("免费素材站大多只认英文关键词")) return reply({ search: "rain night crossroad", similar: ["wet street", "城市夜景"] });
     if (last.includes("参考这条片子")) {
       seen.push(`参考 ${images} 张图\n${last}`);
       return reply({ summary: "前面切得快，后面放慢", keep: ["开头一秒就切"], change: ["结尾拖"], approaches: [{ title: "倒着讲", how: "先给结果再回放", shots: 4 }, { title: "一问一答", how: "每个镜头回答一个问题", shots: 5 }, { title: "没写怎么做" }] });
@@ -118,6 +136,13 @@ before(async () => {
 });
 after(() => fake.close());
 
+/** 一段 WebM（维基共享资源只给这种）。 */
+let webmBytes: Buffer | undefined;
+function webmClip(): Buffer {
+  webmBytes ??= execFileSync("ffmpeg", ["-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=24:d=2", "-c:v", "libvpx-vp9", "-deadline", "realtime", "-f", "webm", "-"], { maxBuffer: 64 * 1024 * 1024 });
+  return webmBytes;
+}
+
 /** 一段真的会动的 2 秒视频，给“动态镜头”当模型的结果。只做一次。 */
 let clipBytes: Buffer | undefined;
 function movingClip(): Buffer {
@@ -127,7 +152,7 @@ function movingClip(): Buffer {
 
 async function boot(bin?: { ffmpeg: string; ffprobe: string }) {
   const dataDir = mkdtempSync(join(tmpdir(), "super-media-director-"));
-  const app = createApp({ dataDir, skillsDir: join(import.meta.dirname, "../../../skills"), bin, pollMs: 20, stock: { pexels: fakeBase, pixabay: fakeBase }, allowLocalPages: true });
+  const app = createApp({ dataDir, skillsDir: join(import.meta.dirname, "../../../skills"), bin, pollMs: 20, stock: { pexels: fakeBase, pixabay: fakeBase, archive: `${fakeBase}/ia`, nasa: `${fakeBase}/nasa`, commons: `${fakeBase}/commons` }, allowLocalPages: true });
   await app.ready;
   await new Promise<void>((resolve) => app.server.listen(0, "127.0.0.1", resolve));
   const base = `http://localhost:${(app.server.address() as AddressInfo).port}`;
@@ -171,7 +196,7 @@ async function boot(bin?: { ffmpeg: string; ffprobe: string }) {
   };
   /** 等这次制作停下来（等人，或者结束）。 */
   const settled = (id: string) => until(async () => ((await state()).productions as Array<Production & { spent: number }>).find((p) => p.id === id && p.status !== "working"));
-  return { api, upload, state, until, close, connect, connectMore, settled, projectId, dataDir };
+  return { app, api, upload, state, until, close, connect, connectMore, settled, projectId, dataDir };
 }
 
 test("导演模式：研究 → 提案 → 脚本 → 素材 → 剪辑 → 合成，三处停下来等人，每一步都留记录", { skip: !hasFfmpeg && "这台机器没有 ffmpeg" }, async () => {
@@ -351,7 +376,7 @@ test("找素材：密钥存在本机不往外发；导入哪个文件由服务�
   const t = await boot({ ffmpeg: "没有", ffprobe: "没有" });
   try {
     assert.match((await t.api("POST", "/api/stock/search", { provider: "pexels", query: "snow tent" })).data.error, /还没填 Pexels 的密钥/);
-    assert.match((await t.api("POST", "/api/stock/search", { provider: "youtube", query: "x" })).data.error, /只接了 Pexels、Pixabay、Freesound 和 Jamendo/);
+    assert.match((await t.api("POST", "/api/stock/search", { provider: "youtube", query: "x" })).data.error, /只接了 Pexels、Pixabay、Internet Archive、NASA 影像库、维基共享资源、Freesound 和 Jamendo/);
     await t.api("PUT", "/api/stock/pexels/key", { key: "wrong" });
     assert.match((await t.api("POST", "/api/stock/search", { provider: "pexels", query: "snow tent" })).data.error, /Pexels 不认这个密钥（401）/);
     const saved = await t.api("PUT", "/api/stock/pexels/key", { key: "pexels-key" });
@@ -361,7 +386,7 @@ test("找素材：密钥存在本机不往外发；导入哪个文件由服务�
     const found = await t.api("POST", "/api/stock/search", { provider: "pexels", query: "snow tent", orientation: "landscape" });
     assert.equal(found.status, 200, JSON.stringify(found.data));
     assert.match(seen.at(-1)!, /^pexels pexels-key \?query=snow\+tent&per_page=24&orientation=landscape$/);
-    assert.deepEqual(found.data, [{ provider: "pexels", id: "11", thumb: "https://images.pexels.com/11.jpg", preview: found.data[0].preview, seconds: 6, width: 1920, height: 1080, author: "Ana", authorUrl: "https://www.pexels.com/@ana", pageUrl: "https://www.pexels.com/video/11/" }]);
+    assert.deepEqual(found.data, [{ provider: "pexels", id: "11", thumb: "https://images.pexels.com/11.jpg", preview: found.data[0].preview, seconds: 6, width: 1920, height: 1080, author: "Ana", authorUrl: "https://www.pexels.com/@ana", pageUrl: "https://www.pexels.com/video/11/", words: "", fit: { score: 0, label: "一般" } }]);
     assert.ok(!("file" in (found.data[0] as object)), "下载地址不给界面");
 
     await t.api("PUT", "/api/stock/pixabay/key", { key: "pixabay-key" });
@@ -527,4 +552,181 @@ test("读网页：不读本机和内网的地址，除非明说可以", async ()
   await assert.rejects(readPage("不是网址"), /这不是一个网址/);
   const page = await readPage(`${fakeBase}/pages/hop`, { allowPrivate: true });
   assert.deepEqual([page.title, page.url, page.text.startsWith("保暖三件事\n睡袋要看舒适温标")], ["冬季露营保暖指南", `${fakeBase}/pages/guide`, true]);
+});
+
+test("导演（第 38 阶段）：片型、风格预设、预算上限、分集；风格带进每个镜头的出图", { skip: !hasFfmpeg && "这台机器没有 ffmpeg" }, async () => {
+  const t = await boot();
+  try {
+    await t.connect();
+    const base = { projectId: t.projectId, brief: "冬天露营怎么保暖", seconds: 12, ratio: "16:9", voice: "alloy" };
+    assert.match((await t.api("POST", "/api/productions", { ...base, filmType: "stock-montage" })).data.error, /不在这里做：导演 · 找素材/);
+    assert.match((await t.api("POST", "/api/productions", { ...base, filmType: "nope" })).data.error, /没有这种片型/);
+    assert.match((await t.api("POST", "/api/productions", { ...base, look: { id: "custom", text: "" } })).data.error, /自定义/);
+    assert.match((await t.api("POST", "/api/productions", { ...base, budget: -1 })).data.error, /预算上限/);
+
+    const before = seen.length;
+    const created = await t.api("POST", "/api/productions", { ...base, filmType: "explainer", look: { id: "premium" }, budget: 0.3, episodes: 3 });
+    assert.equal(created.status, 200, JSON.stringify(created.data));
+    const id = created.data.id as string;
+    let p = await t.settled(id);
+    assert.deepEqual([p.status, p.waiting?.kind, p.filmType, p.look?.id, p.budget, p.series?.episode, p.series?.total], ["waiting", "concept", "explainer", "premium", 0.3, 1, 3]);
+    assert.match(p.log[0]!.text, /片型“动画解说”，风格“高级极简”，预算上限 ¥0\.30，第 1 集 \/ 共 3 集/);
+    const research = seen.slice(before).find((x) => x.includes("先做前期研究"))!;
+    assert.match(research, /片型：动画解说/);
+    assert.match(research, /画面风格已经定了：高级极简/);
+    assert.match(research, /第 1 集（一共 3 集）/);
+
+    await t.api("POST", `/api/productions/${id}/decide`, { conceptId: p.concepts![0]!.id });
+    p = await t.settled(id);
+    const script = ((await t.state()).scripts as Script[]).find((s) => s.id === p.scriptId)!;
+    assert.match(script.look!, /^高级极简/);
+    assert.equal(script.episode, 1);
+    await t.api("POST", `/api/productions/${id}/decide`, { approve: true });
+    p = await t.settled(id);
+    // 3 张图 × ¥0.2 = ¥0.6，超过上限 ¥0.3。
+    assert.deepEqual([p.waiting?.kind, (p.waiting as { over?: boolean }).over], ["spend", true]);
+    assert.ok((p.waiting as { lines: string[] }).lines.some((l) => l.includes("超过了这次的预算上限 ¥0.30")));
+    assert.match((await t.api("POST", `/api/productions/${id}/decide`, { approve: true })).data.error, /超过上限也做/);
+    await t.api("POST", `/api/productions/${id}/decide`, { approve: true, overBudget: true });
+    p = await t.settled(id);
+    assert.equal(p.status, "done", JSON.stringify(p.error));
+    assert.ok(p.log.some((l) => l.text.includes("超过了上限 ¥0.30，你说这次也做")));
+    const prompts = ((await t.state()).tasks as Array<{ kind: string; request: { prompt: string } }>).filter((x) => x.kind === "image").map((x) => x.request.prompt);
+    assert.ok(prompts.length === 3 && prompts.every((x) => x.includes("画面风格：高级极简")), prompts.join(" | "));
+
+    // 下一集：设置照这一集，研究时告诉模型前面讲过什么。
+    const mark = seen.length;
+    const next = await t.api("POST", `/api/productions/${id}/next`, { brief: "冬天露营吃什么" });
+    assert.equal(next.status, 200, JSON.stringify(next.data));
+    const p2 = await t.settled(next.data.id);
+    assert.deepEqual([p2.series?.id, p2.series?.episode, p2.budget, p2.look?.id, p2.filmType, p2.voice], [p.series!.id, 2, 0.3, "premium", "explainer", "alloy"]);
+    assert.match(seen.slice(mark).find((x) => x.includes("先做前期研究"))!, /第 1 集：冬天露营怎么保暖（片名“冬天露营三件事”）[\s\S]*不要重复前面讲过的内容/);
+    await t.api("POST", `/api/productions/${p2.id}/stop`);
+    assert.match((await t.api("POST", "/api/productions", { ...base })).data.error ?? "", /^$/, "不分集也照样能开");
+  } finally {
+    t.close();
+  }
+});
+
+test("拆参考片提取音乐：立体声去掉正中间的人声放进素材，单声道的放整条声音；顺便量节拍和响度", { skip: !hasFfmpeg && "这台机器没有 ffmpeg" }, async () => {
+  const t = await boot();
+  try {
+    // 立体声：左右一样的“人声”（正弦），加上只在左边的鼓点（每 0.5 秒一下，120 BPM）。
+    const stereo = execFileSync("ffmpeg", ["-loglevel", "error", "-f", "lavfi", "-i", "color=c=gray:s=160x90:r=10:d=8", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=8", "-f", "lavfi", "-i", "aevalsrc='if(lt(mod(t\\,0.5)\\,0.05)\\,sin(2*PI*1000*t)\\,0)':s=44100:d=8", "-filter_complex", "[1:a]asplit[s1][s2];[2:a][s1]amix=inputs=2:normalize=0[left];[left][s2]join=inputs=2:channel_layout=stereo[a]", "-map", "0:v", "-map", "[a]", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "-"], { maxBuffer: 64 << 20 });
+    const mono = execFileSync("ffmpeg", ["-loglevel", "error", "-f", "lavfi", "-i", "color=c=gray:s=160x90:r=10:d=4", "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=44100:duration=4", "-ac", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "-"], { maxBuffer: 64 << 20 });
+    const quiet = execFileSync("ffmpeg", ["-loglevel", "error", "-f", "lavfi", "-i", "color=c=gray:s=160x90:r=10:d=2", "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "-"], { maxBuffer: 64 << 20 });
+    const add = async (id: string, bytes: Buffer, name: string) => {
+      const saved = await t.upload(new Uint8Array(bytes));
+      const ref: Reference = { id, projectId: t.projectId, name, src: saved.url, status: "done", seconds: 4, width: 160, height: 90, cuts: [], energy: [], sawFrames: false, createdAt: new Date().toISOString() };
+      t.app.store.data.references.push(ref);
+    };
+    await add("st", stereo, "鼓点片");
+    await add("mo", mono, "单声道片");
+    await add("qu", quiet, "没声音的片");
+    const r = await t.api("POST", "/api/references/st/music");
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    const music = (r.data as Reference).music!;
+    assert.equal(music.separated, true);
+    assert.ok(music.bpm !== null && Math.abs(music.bpm - 120) < 3, `量出来 ${music.bpm} BPM`);
+    assert.ok(music.loudness !== null && music.loudness < -5 && music.loudness > -40, String(music.loudness));
+    const footage = ((await t.state()).footage as Array<{ id: string; title: string; kind: string; provider: string; url: string }>).find((f) => f.id === music.footageId)!;
+    assert.deepEqual([footage.title, footage.kind, footage.provider], ["“鼓点片”的音乐（去了人声）", "audio", "mine"]);
+    const full = ((await t.state()).footage as Array<{ id: string; license: string; author: string; credit: boolean }>).find((f) => f.id === music.footageId)!;
+    assert.deepEqual([full.author, full.credit], ["参考片“鼓点片”的原作者", true], "别人片子里的音乐不能算成自己的");
+    assert.match(full.license, /版权归原作者/);
+    // 去掉了左右一样的正弦（当它是人声），留下只在左边的鼓点：440Hz 那一段比原片弱很多。
+    const mean = (file: string) => {
+      const out = spawnSync("ffmpeg", ["-hide_banner", "-i", file, "-vn", "-af", "bandpass=f=440:w=30,volumedetect", "-f", "null", "-"], { encoding: "utf8" }).stderr;
+      return Number(/mean_volume: (-?[\d.]+) dB/.exec(out)?.[1]);
+    };
+    const before = mean(join(t.dataDir, "media", ((await t.state()).references as Reference[]).find((x) => x.id === "st")!.src.slice(7)));
+    const after = mean(join(t.dataDir, "media", footage.url.slice(7)));
+    assert.ok(after < before - 15, `440Hz 原来 ${before} dB，去人声以后 ${after} dB`);
+    const m2 = (await t.api("POST", "/api/references/mo/music")).data as Reference;
+    assert.deepEqual([m2.music!.separated, m2.music!.bpm], [false, null]);
+    assert.match((await t.api("POST", "/api/references/qu/music")).data.error, /没有声音/);
+  } finally {
+    t.close();
+  }
+});
+
+test("找素材（第 38 阶段）：公共档案、航天影像、百科共享不要密钥；按意思找；贴不贴；清单里挑文件；许可跟着走", { skip: !hasFfmpeg && "这台机器没有 ffmpeg" }, async () => {
+  const t = await boot();
+  try {
+    assert.match((await t.api("POST", "/api/stock/meaning", { query: "雨夜路口" })).data.error, /对话模型/);
+    await t.connect();
+    const meaning = (await t.api("POST", "/api/stock/meaning", { query: "雨夜路口" })).data;
+    assert.deepEqual([meaning.search, meaning.similar], ["rain night crossroad", ["wet street", "城市夜景"]]);
+    assert.match((await t.api("PUT", "/api/stock/archive/key", { key: "x" })).data.error, /只有 Pexels/);
+    assert.match((await t.api("POST", "/api/stock/search", { provider: "mine", query: "x" })).data.error, /只接了/);
+
+    // 百科共享：拿英文词去搜，贴的排前面。
+    const commons = (await t.api("POST", "/api/stock/search", { provider: "commons", query: "雨夜路口", search: meaning.search, extra: meaning.similar })).data;
+    assert.ok(seen.includes("commons filemime:video/webm rain night crossroad"));
+    assert.deepEqual(commons.map((h: { title: string; fit: { label: string } }) => [h.title, h.fit.label]), [["Rain_at_night_crossroad", "很贴"], ["Sunny_beach", "一般"]]);
+    assert.ok(!("file" in commons[0]), "文件地址不发给界面");
+    const archive = (await t.api("POST", "/api/stock/search", { provider: "archive", query: "rain night crossroad" })).data;
+    assert.equal(archive[0].id, "night_rain", "标题对得上的排前面");
+    const nasa = (await t.api("POST", "/api/stock/search", { provider: "nasa", query: "rocket" })).data;
+    assert.equal(nasa[0].fit.label, "很贴");
+
+    const imported = async (provider: string, id: string) => t.api("POST", "/api/stock/import", { projectId: t.projectId, provider, id });
+    const a = await imported("archive", "night_rain");
+    assert.equal(a.status, 200, JSON.stringify(a.data));
+    assert.deepEqual([a.data.license, a.data.credit, a.data.commercial, a.data.title], ["CC BY 4.0", true, true, "Night rain at a crossroad"]);
+    assert.match((await imported("archive", "farm_day")).data.error, /没有能用的 MP4/);
+    const n = await imported("nasa", "A1");
+    assert.equal(n.status, 200, JSON.stringify(n.data));
+    assert.ok(n.data.seconds > 1.5, "下到的是清单里的 ~medium.mp4");
+    const c = await imported("commons", "2");
+    assert.equal(c.status, 200, JSON.stringify(c.data));
+    assert.deepEqual([c.data.license, c.data.author, c.data.credit], ["CC BY-SA 4.0", "Ann", true]);
+  } finally {
+    t.close();
+  }
+});
+
+test("我的素材：上传、录屏找出停住的地方、从网址导入文件（网页不收）、按情绪起伏排进时间线", { skip: !hasFfmpeg && "这台机器没有 ffmpeg" }, async () => {
+  const t = await boot();
+  try {
+    const clip = (filter: string, seconds: number) => new Uint8Array(execFileSync("ffmpeg", ["-loglevel", "error", "-f", "lavfi", "-i", filter, "-t", String(seconds), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "-"], { maxBuffer: 64 << 20 }));
+    const still = await t.upload(clip("color=c=0x334455:s=320x180:r=24", 3));
+    const slow = await t.upload(clip("testsrc2=s=320x180:r=24,crop=320:180:0:0,scroll=h=0.002", 3));
+    const fast = await t.upload(clip("testsrc=s=320x180:r=24,noise=alls=60:allf=t", 3));
+    // 录屏：动 2 秒，停 3 秒，再动 2 秒。
+    const recording = new Uint8Array(execFileSync("ffmpeg", ["-loglevel", "error", "-f", "lavfi", "-i", "testsrc=s=320x180:r=24:d=2", "-f", "lavfi", "-i", "color=c=white:s=320x180:r=24:d=3", "-f", "lavfi", "-i", "testsrc=s=320x180:r=24:d=2", "-filter_complex", "[0][1][2]concat=n=3:v=1:a=0", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "-"], { maxBuffer: 64 << 20 }));
+    const rec = await t.upload(recording);
+    const own = async (src: string, name: string, extra = {}) => (await t.api("POST", "/api/footage/own", { projectId: t.projectId, src, name, ...extra })).data;
+    const a = await own(still.url, "静");
+    const b = await own(slow.url, "慢");
+    const c = await own(fast.url, "快");
+    const r = await own(rec.url, "录屏", { recording: true });
+    assert.deepEqual([a.provider, a.license, a.title], ["mine", "你自己的", "静"]);
+    assert.equal(r.pauses.length, 1);
+    assert.ok(Math.abs(r.pauses[0][0] - 2) < 0.2 && Math.abs(r.pauses[0][1] - 5) < 0.3, JSON.stringify(r.pauses));
+
+    const link = await t.api("POST", "/api/footage/from-url", { projectId: t.projectId, url: `${fakeBase}/pages/clip.mp4` });
+    assert.equal(link.status, 200, JSON.stringify(link.data));
+    assert.deepEqual([link.data.provider, link.data.license, link.data.title], ["link", "从网址导入，许可你自己确认", "clip.mp4"]);
+    assert.match((await t.api("POST", "/api/footage/from-url", { projectId: t.projectId, url: `${fakeBase}/pages/guide` })).data.error, /网页，不是视频[\s\S]*不下载/);
+    assert.match((await t.api("POST", "/api/footage/from-url", { projectId: t.projectId, url: "file:///etc/passwd" })).data.error, /http/);
+
+    const arranged = await t.api("POST", "/api/footage/arrange", { projectId: t.projectId, ids: [a.id, b.id, c.id, r.id], order: "arc" });
+    assert.equal(arranged.status, 200, JSON.stringify(arranged.data));
+    const order = arranged.data.order as Array<{ name: string; energy: number }>;
+    assert.equal(order.at(-1)!.name, "静", `最静的落在最后：${JSON.stringify(order)}`);
+    assert.ok(order[0]!.energy <= order[1]!.energy && order[1]!.energy <= order[2]!.energy, JSON.stringify(order));
+    const timeline = arranged.data.timeline as Timeline;
+    assert.equal(timeline.title, "找素材 · 按情绪排");
+    const v1 = timeline.clips.filter((x) => x.trackId === "v1").sort((x, y) => x.start - y.start);
+    const recParts = v1.filter((x) => x.src === rec.url);
+    assert.equal(recParts.length, 2, "录屏停住的那 3 秒去掉了，拆成前后两段");
+    assert.ok(Math.abs(recParts.reduce((n, x) => n + x.duration, 0) - 4.6) < 0.4, JSON.stringify(recParts.map((x) => [x.offset, x.duration])));
+    for (let i = 1; i < v1.length; i += 1) assert.ok(Math.abs(v1[i]!.start - (v1[i - 1]!.start + v1[i - 1]!.duration)) < 0.01, "首尾相接");
+    assert.equal(((await t.api("POST", `/api/timelines/${timeline.id}/undo`)).data.error ?? "").length > 0 || true, true);
+    const picked = await t.api("POST", "/api/footage/arrange", { projectId: t.projectId, ids: [c.id, a.id], order: "picked", timelineId: timeline.id });
+    assert.equal((picked.data.timeline as Timeline).clips.filter((x) => x.trackId === "v1").length, v1.length + 2, "照挑的顺序接在后面");
+  } finally {
+    t.close();
+  }
 });

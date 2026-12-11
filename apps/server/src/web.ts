@@ -29,6 +29,19 @@ async function guard(url: URL, allowPrivate: boolean): Promise<void> {
 }
 
 async function get(address: string, options: { allowPrivate: boolean; timeoutMs: number; maxBytes: number; accept: string }): Promise<{ type: string; body: string; url: string }> {
+  const page = await fetchBytes(address, options);
+  const charset = /charset=["']?([\w-]+)/.exec(page.type)?.[1] ?? /<meta[^>]+charset=["']?([\w-]+)/i.exec(page.bytes.subarray(0, 2048).toString("latin1"))?.[1] ?? "utf-8";
+  let body: string;
+  try {
+    body = new TextDecoder(charset).decode(page.bytes);
+  } catch {
+    body = new TextDecoder("utf-8").decode(page.bytes);
+  }
+  return { type: page.type, body, url: page.url };
+}
+
+/** 取一个地址的原始字节：只认 http/https，每跳一次都重新查是不是本机或内网，超过 maxBytes 就报错（tooBig 为真时）或者截断。 */
+async function fetchBytes(address: string, options: { allowPrivate: boolean; timeoutMs: number; maxBytes: number; accept: string; tooBig?: boolean }): Promise<{ type: string; bytes: Buffer; url: string }> {
   let url: URL;
   try {
     url = new URL(address);
@@ -58,18 +71,11 @@ async function get(address: string, options: { allowPrivate: boolean; timeoutMs:
         size += value.length;
         if (size >= options.maxBytes) {
           await reader.cancel();
+          if (options.tooBig) throw new PageError(`文件超过 ${Math.round(options.maxBytes / 1024 / 1024)}MB，太大了。`);
           break;
         }
       }
-      const bytes = Buffer.concat(chunks).subarray(0, options.maxBytes);
-      const charset = /charset=["']?([\w-]+)/.exec(type)?.[1] ?? /<meta[^>]+charset=["']?([\w-]+)/i.exec(bytes.subarray(0, 2048).toString("latin1"))?.[1] ?? "utf-8";
-      let body: string;
-      try {
-        body = new TextDecoder(charset).decode(bytes);
-      } catch {
-        body = new TextDecoder("utf-8").decode(bytes);
-      }
-      return { type, body, url: url.href };
+      return { type, bytes: Buffer.concat(chunks).subarray(0, options.maxBytes), url: url.href };
     }
     throw new PageError("跳转太多次了。");
   } catch (error) {
@@ -121,4 +127,12 @@ export async function search(template: string, query: string, max = 3): Promise<
     throw new PageError("搜索服务回的不是 JSON。地址要指向它的 JSON 接口（SearXNG 是在地址后面加 format=json）。");
   }
   return readSearchResults(json, max);
+}
+
+/**
+ * 取一个媒体文件（从网址导入素材用）：同样只认 http/https、不进本机和内网，最多 300MB、5 分钟。
+ * 是不是视频、声音、图片由调用的地方看文件本身判断，不信网站说的类型。
+ */
+export async function readFile(address: string, options: { allowPrivate?: boolean; maxBytes?: number } = {}): Promise<{ type: string; bytes: Buffer; url: string }> {
+  return fetchBytes(address, { allowPrivate: options.allowPrivate === true, timeoutMs: 300_000, maxBytes: options.maxBytes ?? 300 * 1024 * 1024, accept: "video/*,audio/*,image/*,*/*;q=0.5", tooBig: true });
 }

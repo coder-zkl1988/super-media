@@ -146,7 +146,9 @@ export class LocalizeManager {
       const task = this.tasks.tasks.find((t) => t.outputs.some((o) => o.url === clip.src));
       const stock = this.store.data.footage.find((f) => f.url === clip.src);
       if (stock) {
-        footage.add(footageCredit(stock));
+        // 自己传的、录的算自己拍的；从参考片里提的音乐、网址导入的照样列出来。
+        if (stock.provider === "mine" && !stock.credit) own += 1;
+        else footage.add(footageCredit(stock));
         continue;
       }
       if (!task) {
