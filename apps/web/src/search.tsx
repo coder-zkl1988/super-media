@@ -1,3 +1,4 @@
+import { Sticker } from "./ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { AREAS, SETTINGS } from "./nav";
@@ -119,8 +120,9 @@ export function SearchBox() {
 
   return (
     <>
-      <button ref={opener} type="button" className="btn search-open" onClick={() => setOpen(true)} aria-haspopup="dialog" title="找功能或素材（Ctrl/⌘ + K）">
-        找功能或素材
+      <button ref={opener} type="button" className="btn search-open" onClick={() => setOpen(true)} aria-haspopup="dialog" aria-label="找功能或素材" title="找功能或素材（Ctrl/⌘ + K）">
+        <Sticker name="search" size={19} />
+        <span className="search-label">找功能或素材</span>
         <kbd>Ctrl K</kbd>
       </button>
       {open && (

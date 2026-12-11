@@ -357,7 +357,11 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     const projectId = text(input.projectId) || undefined;
     const assetIds = Array.isArray(input.assetIds) ? input.assetIds.filter((id): id is string => typeof id === "string" && store.data.assets.some((a) => a.id === id && !a.deletedAt)) : [];
     const looks = readLooks(input.looks, store.data.assets.filter((a) => assetIds.includes(a.id)));
+    // 设计稿的“参考图”：带一张自己传的图，按它来出（走“参考生成”，要能改图的模型）。
+    const reference = text(input.reference);
+    if (reference && !existsSync(tasks.mediaFile(reference))) throw new RequestError("参考图找不到了，重新传一张。");
     return tasks.createImage({
+      ...(reference ? { edit: { tool: "reference", source: `/media/${basename(tasks.mediaFile(reference))}` } } : {}),
       assetIds,
       ...(looks ? { looks } : {}),
       prompt: text(input.prompt),

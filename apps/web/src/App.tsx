@@ -4,7 +4,6 @@ import { ALL_SCREENS, AREAS, MOVED, SETTINGS, type Screen } from "./nav";
 import { useApp, useSaving, type AppState } from "./api";
 import { SearchBox } from "./search";
 import { Num, Sticker } from "./ui";
-import { ThemeToggle } from "./theme";
 import { QuickGenerate } from "./pages/QuickGenerate";
 import { Tasks } from "./pages/Tasks";
 import { Models } from "./pages/Models";
@@ -174,13 +173,11 @@ function Shell() {
         <div className="topbar-side end">
           <SearchBox />
           <NavLink to="/tasks" className={({ isActive }) => `btn${isActive ? " primary" : ""}`}>
-            <Sticker name="list" size={20} />
             任务
-            {active > 0 && <span className="tag ink"><Num>{active}</Num></span>}
+            {active > 0 && <span className="count"><Num>{active}</Num></span>}
           </NavLink>
-          <ThemeToggle />
+          {/* 主题按设计稿放在“设置 · 扩展与存储”里，顶栏不放。 */}
           <Link to="/settings/models" className={`btn${inSettings ? " primary" : ""}`}>
-            <Sticker name="gear" size={20} />
             设置
           </Link>
         </div>

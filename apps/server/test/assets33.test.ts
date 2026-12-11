@@ -266,3 +266,24 @@ test("角色绑的音色调音高：配出来以后用 ffmpeg 调，文件还在
     t.close();
   }
 });
+
+test("快速生成带参考图：走“参考生成”，发给改图接口；图找不到就先说", async () => {
+  const t = await boot();
+  try {
+    const missing = await t.api("POST", "/api/generate/image", { projectId: t.projectId, prompt: "照这张出", reference: "/media/没有这个.png" });
+    assert.equal(missing.status, 400);
+    assert.match(missing.data.error, /找不到要处理的那张图/);
+    const ref = await t.upload(solidPng(32, 32, [10, 200, 10]));
+    calls.length = 0;
+    const made = (await t.api("POST", "/api/generate/image", { projectId: t.projectId, prompt: "照这张出一张雪地版", ratio: "1:1", count: 1, reference: ref.url })).data as Task;
+    assert.deepEqual(made.request.edit, { tool: "reference", source: ref.url });
+    const finished = await t.done(made.id);
+    assert.equal(finished.status, "succeeded", finished.error?.message);
+    assert.ok(calls.some((c) => c.path === "/v1/images/edits"), "带参考图时发给改图接口");
+    // 不带参考图还是普通的文生图。
+    const plain = (await t.api("POST", "/api/generate/image", { projectId: t.projectId, prompt: "一张雪地", ratio: "1:1", count: 1 })).data as Task;
+    assert.equal(plain.request.edit, undefined);
+  } finally {
+    t.close();
+  }
+});
