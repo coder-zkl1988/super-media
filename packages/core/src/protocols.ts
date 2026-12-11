@@ -56,6 +56,8 @@ export interface JobInput {
   instructions?: string;
   /** 随机种子，只有自己写的格式里用 {seed} 才会带上。 */
   seed?: number;
+  /** 歌词，只有自己写的格式里用 {lyrics} 才会带上。 */
+  lyrics?: string;
 }
 
 export type JobState =
@@ -255,7 +257,7 @@ const speech: Protocol = {
 
 /**
  * 用户用一份 JSON 描述某个接口怎么调。没有内置协议的模型（音乐、放大、抠图、克隆声音……）靠它接进来。
- * 请求里可以用花括号占位：{model} {prompt} {seconds} {ratio} {resolution} {size} {voice} {speed} {instructions} {seed}
+ * 请求里可以用花括号占位：{model} {prompt} {seconds} {ratio} {resolution} {size} {voice} {speed} {instructions} {seed} {lyrics}
  * {image}（第一张图的 data URL）{image_base64} {last_image} {images}（全部图片的 data URL 列表）{audio} {jobId}。
  * 整个值就是一个占位符时保留原来的类型（数字还是数字，列表还是列表）。
  */
@@ -364,6 +366,7 @@ const custom: Protocol = {
       from: input.range?.from,
       to: input.range?.to,
       seed: input.seed,
+      lyrics: input.lyrics,
     };
     return { method: c.create.method ?? "POST", path: String(fill(c.create.path, vars)), headers: c.create.headers, json: c.create.method === "GET" ? undefined : fill(c.create.body ?? {}, vars), binary: c.resultType === "file" && !c.jobId };
   },

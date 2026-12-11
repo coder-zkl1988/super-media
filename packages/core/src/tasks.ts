@@ -25,14 +25,14 @@ export interface ImageRequest {
   edit?: ImageEdit;
   /** 画质：high 时对认这个参数的模型要高画质（见 decisions）；不写就是模型自己的默认。 */
   quality?: "standard" | "high";
-  /** 随机种子。项目设了“全项目固定”时自动带上；只有收这个参数的接口会用上。 */
-  seed?: number;
+  /** 随机种子。项目设了“全项目固定”时自动带上；只有收这个参数的接口会用上。null 是这次明确要随机，不跟随项目。 */
+  seed?: number | null;
   /** 视频任务的参数。prompt 是画面里发生什么，count 是候选数。 */
   video?: VideoSpec;
   /** 配音任务的参数。prompt 是要念的稿子。 */
   speech?: { voice: string; speed: number; instructions?: string };
   /** 音乐或音效任务的参数。prompt 是描述。 */
-  music?: { seconds: number; kind: "music" | "sfx" };
+  music?: { seconds: number; kind: "music" | "sfx"; lyrics?: string };
   /** 克隆声音：用哪段录音。 */
   clone?: { sample: string; name: string };
   /** 设计音色：不给录音，写一句话描述想要的声音。 */
@@ -46,6 +46,8 @@ export interface VideoSpec {
   withAudio: boolean;
   /** 运镜，拼进提示词。 */
   camera?: string;
+  /** 特效（子弹时间、甩镜转场……），也是拼进提示词的一句话。 */
+  effect?: string;
   /** 用到的图片，都是 /media/ 下的地址。 */
   first?: string;
   last?: string;

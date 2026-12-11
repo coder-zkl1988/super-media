@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   DEFAULT_BRAND,
+  DENOISE_FILTER,
+  SEPARATE_FILTERS,
   TimelineError,
   applyTimelineOps,
   emptyTimeline,
@@ -88,6 +90,8 @@ export interface Probe {
   fps?: number | null;
   videoCodec?: string | null;
   audioCodec?: string | null;
+  /** 声音有几个声道。 */
+  channels?: number | null;
 }
 
 /** 一次要跑的导出。 */
@@ -276,10 +280,10 @@ export class TimelineManager {
 
   private ffprobe(file: string): Promise<Probe | null> {
     return new Promise((resolve) => {
-      execFile(this.bin.ffprobe, ["-v", "error", "-show_entries", "format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate", "-of", "json", file], { timeout: 20_000 }, (error, stdout) => {
+      execFile(this.bin.ffprobe, ["-v", "error", "-show_entries", "format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate,channels", "-of", "json", file], { timeout: 20_000 }, (error, stdout) => {
         if (error) return resolve(null);
         try {
-          const data = JSON.parse(stdout) as { format?: { duration?: string }; streams?: Array<{ codec_type?: string; codec_name?: string; width?: number; height?: number; avg_frame_rate?: string }> };
+          const data = JSON.parse(stdout) as { format?: { duration?: string }; streams?: Array<{ codec_type?: string; codec_name?: string; width?: number; height?: number; avg_frame_rate?: string; channels?: number }> };
           const video = data.streams?.find((s) => s.codec_type === "video");
           const sound = data.streams?.find((s) => s.codec_type === "audio");
           const audio = !!sound;
@@ -287,7 +291,7 @@ export class TimelineManager {
           const fps = num && den ? Math.round((num / den) * 1000) / 1000 : null;
           const seconds = Number(data.format?.duration);
           if (!video && !audio) return resolve(null);
-          resolve({ kind: video ? "video" : "audio", seconds: Number.isFinite(seconds) ? Math.round(seconds * 1000) / 1000 : null, hasAudio: audio, width: video?.width ?? null, height: video?.height ?? null, fps, videoCodec: video?.codec_name ?? null, audioCodec: sound?.codec_name ?? null });
+          resolve({ kind: video ? "video" : "audio", seconds: Number.isFinite(seconds) ? Math.round(seconds * 1000) / 1000 : null, hasAudio: audio, width: video?.width ?? null, height: video?.height ?? null, fps, videoCodec: video?.codec_name ?? null, audioCodec: sound?.codec_name ?? null, channels: sound?.channels ?? null });
         } catch {
           resolve(null);
         }
@@ -627,6 +631,39 @@ export class TimelineManager {
     return new Promise((resolve) => {
       execFile(this.bin.ffmpeg, ["-hide_banner", "-loglevel", "error", "-y", "-i", file, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", output], { timeout: 300_000 }, (error) => resolve(!error && existsSync(output)));
     });
+  }
+
+  /**
+   * 人声粗分：用左右声道相减、相加的老办法，从一段视频或声音里分出“偏人声”和“伴奏”两轨（做法见 core 的 SEPARATE_FILTERS）。
+   * 不是真正的人声分离：单声道的没法分；伴奏里正中间的鼓和贝斯会被减弱；人声那一轨还带着伴奏。
+   */
+  async separate(src: string): Promise<{ vocals: string; backing: string; seconds: number | null }> {
+    if (!this.ffmpeg.available) throw new RequestError("这台电脑上没有 ffmpeg，没法分。装好 ffmpeg 后重启本程序。");
+    const file = this.tasks.mediaFile(src);
+    const info = await this.ffprobe(file);
+    if (!info?.hasAudio) throw new RequestError("这段素材里没有声音。");
+    if ((info.channels ?? 0) < 2) throw new RequestError("这段声音是单声道的。用左右声道相减的办法分不了人声和伴奏，要专门的人声分离模型。");
+    const id = randomUUID();
+    const out = { vocals: `sep-vocals-${id}.wav`, backing: `sep-backing-${id}.wav` };
+    for (const [part, filter] of [["vocals", SEPARATE_FILTERS.vocals], ["backing", SEPARATE_FILTERS.backing]] as const) {
+      const target = join(this.store.mediaDir, out[part]);
+      await this.run(["-hide_banner", "-loglevel", "error", "-y", "-i", file, "-vn", "-af", filter, "-ac", "1", "-ar", "44100", target]);
+      if (!existsSync(target) || statSync(target).size < 100) throw new RequestError("ffmpeg 没能分出来。");
+    }
+    return { vocals: `/media/${out.vocals}`, backing: `/media/${out.backing}`, seconds: info.seconds };
+  }
+
+  /** 降噪（克隆声音前用）：做法见 core 的 DENOISE_FILTER。存成一个新的 WAV，原文件不动。 */
+  async denoise(src: string): Promise<{ url: string; seconds: number | null }> {
+    if (!this.ffmpeg.available) throw new RequestError("这台电脑上没有 ffmpeg，没法降噪。");
+    const file = this.tasks.mediaFile(src);
+    const info = await this.ffprobe(file);
+    if (!info?.hasAudio) throw new RequestError("这段素材里没有声音。");
+    const name = `den-${randomUUID()}.wav`;
+    const target = join(this.store.mediaDir, name);
+    await this.run(["-hide_banner", "-loglevel", "error", "-y", "-i", file, "-vn", "-af", DENOISE_FILTER, "-ar", "44100", target]);
+    if (!existsSync(target) || statSync(target).size < 100) throw new RequestError("ffmpeg 没能降噪。");
+    return { url: `/media/${name}`, seconds: info.seconds };
   }
 
   /**

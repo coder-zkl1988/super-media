@@ -28,6 +28,7 @@ export const VIDEO_TOOLS: VideoTool[] = [
   { id: "reshoot", label: "片段重拍", group: "重做", needs: "video-edit", hint: "只重做其中一段，前后不动", inputs: ["prompt", "range"], required: ["prompt"] },
   { id: "extend", label: "续写", group: "重做", needs: "video-extend", hint: "接着这段视频的结尾往下生成", inputs: ["prompt"], required: [] },
   { id: "restyle", label: "改一帧，套用整段", group: "重做", needs: "video-edit", hint: "先把其中一帧改成想要的样子，再让整段视频照着这一帧变", inputs: ["image", "prompt"], required: ["image"] },
+  { id: "stylize", label: "视频转绘", group: "重做", needs: "video-edit", hint: "整段视频换一种画风（动画、油画、黏土……），动作和构图不变", inputs: ["prompt"], required: ["prompt"] },
   { id: "desub", label: "去字幕", group: "清理", needs: "video-edit", hint: "把烧在画面里的字幕和水印去掉", inputs: [], required: [] },
   { id: "erase", label: "消除主体", group: "清理", needs: "video-edit", hint: "把画面里的某个人或东西去掉，补上背景", inputs: ["prompt", "range"], required: ["prompt"] },
   { id: "matte", label: "抠像", group: "拆解", needs: "video-cutout", hint: "去掉背景，只留主体，得到一段带透明通道（或绿底）的视频", inputs: [], required: [] },
@@ -66,6 +67,8 @@ export function videoToolPrompt(tool: VideoTool, params: VideoToolParams): strin
       return `Continue this video from its last frame, matching its subjects, style, lighting and camera movement.${extra}`;
     case "restyle":
       return `Apply the look of the reference image to the whole video. The reference image is one edited frame of this video: change every frame the same way, and keep the original motion, timing and composition.${extra}`;
+    case "stylize":
+      return `Re-render the whole video in this visual style: ${said}. Keep every subject, movement, timing, camera move and composition exactly the same; only the look changes, consistently on every frame.`;
     case "desub":
       return "Remove the burned-in subtitles, captions and watermarks from this video. Fill in what was behind them so the picture looks untouched. Change nothing else.";
     case "erase":

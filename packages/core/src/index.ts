@@ -14,6 +14,7 @@ export * from "./protocols";
 export * from "./video";
 export * from "./story";
 export * from "./scripting";
+export * from "./cine";
 export * from "./timeline";
 export * from "./render";
 export * from "./transcript";

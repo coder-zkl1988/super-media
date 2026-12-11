@@ -628,7 +628,7 @@ export function FootagePage() {
   if (!state || !project) return <main className="lab" aria-busy="true" />;
   const info = STOCK_PROVIDERS[provider];
   const hint = state.stock[provider].hint;
-  const mine = state.footage.filter((f) => f.projectId === project.id);
+  const mine = state.footage.filter((f) => f.projectId === project.id && f.kind !== "audio");
   const have = new Set(mine.map((f) => `${f.provider}:${f.stockId}`));
   return (
     <main className="lab">
@@ -636,7 +636,7 @@ export function FootagePage() {
         <section className="card">
           <h1 className="title-xl">找免费素材</h1>
           <div className="row">
-            <Seg label="素材站" value={provider} onChange={(v) => (setProvider(v), setHits(null))} small options={(Object.keys(STOCK_PROVIDERS) as StockProvider[]).map((value) => ({ value, label: STOCK_PROVIDERS[value].label }))} />
+            <Seg label="素材站" value={provider} onChange={(v) => (setProvider(v), setHits(null))} small options={(Object.keys(STOCK_PROVIDERS) as StockProvider[]).filter((value) => STOCK_PROVIDERS[value].kind === "video").map((value) => ({ value, label: STOCK_PROVIDERS[value].label }))} />
             <span className="meta">{hint ? `密钥已保存（${hint}）` : "还没填密钥"}</span>
           </div>
           <form

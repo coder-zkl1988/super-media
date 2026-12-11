@@ -1,3 +1,4 @@
+import type { Direction } from "./types";
 import type { Brand } from "./motion";
 import type { CanvasOp } from "./canvas";
 import type { TimelineOp } from "./timeline";
@@ -17,6 +18,10 @@ export interface Project {
   series?: string;
   /** 项目默认设置：这个项目里新开的生成沿用它。 */
   defaults?: ProjectDefaults;
+  /** 影视指导：整个项目共用的风格、配色、构图、相机、节奏。出图和视频没单独给的时候用它。 */
+  direction?: Direction;
+  /** 定调素材：几张定下整体感觉的图（本机文件地址），最多 8 张。 */
+  moodboard?: string[];
 }
 
 export type ProjectStatus = "draft" | "active" | "shooting" | "waiting" | "done";

@@ -1,13 +1,17 @@
-/**
- * 免费素材站。只接了公开文档写明接口的两家：Pexels 和 Pixabay，都要用户自己去申请密钥。
- * 这里把两家各自的返回整理成同一个样子。授权说明写的是两家官网的许可名字和链接，
- * 具体能怎么用以它们当时的条款为准，不替用户下结论。
- */
-export type StockProvider = "pexels" | "pixabay";
+import { ccLicense } from "./cine";
 
-export const STOCK_PROVIDERS: Record<StockProvider, { label: string; keyUrl: string; license: string; licenseUrl: string }> = {
-  pexels: { label: "Pexels", keyUrl: "https://www.pexels.com/api/", license: "Pexels License", licenseUrl: "https://www.pexels.com/license/" },
-  pixabay: { label: "Pixabay", keyUrl: "https://pixabay.com/api/docs/", license: "Pixabay Content License", licenseUrl: "https://pixabay.com/service/license-summary/" },
+/**
+ * 免费素材站。只接了公开文档写明接口的：视频是 Pexels 和 Pixabay，音效是 Freesound，音乐是 Jamendo，都要用户自己去申请密钥。
+ * 这里把各家的返回整理成同一个样子。视频两家的许可是整站统一的；Freesound 和 Jamendo 每一条有自己的知识共享许可，
+ * 记在每一条上。具体能怎么用以它们当时的条款为准，不替用户下结论。
+ */
+export type StockProvider = "pexels" | "pixabay" | "freesound" | "jamendo";
+
+export const STOCK_PROVIDERS: Record<StockProvider, { label: string; kind: "video" | "audio"; keyUrl: string; license: string; licenseUrl: string }> = {
+  pexels: { label: "Pexels", kind: "video", keyUrl: "https://www.pexels.com/api/", license: "Pexels License", licenseUrl: "https://www.pexels.com/license/" },
+  pixabay: { label: "Pixabay", kind: "video", keyUrl: "https://pixabay.com/api/docs/", license: "Pixabay Content License", licenseUrl: "https://pixabay.com/service/license-summary/" },
+  freesound: { label: "Freesound", kind: "audio", keyUrl: "https://freesound.org/apiv2/apply", license: "每一条的知识共享许可", licenseUrl: "https://freesound.org/help/faq/#licenses" },
+  jamendo: { label: "Jamendo", kind: "audio", keyUrl: "https://devportal.jamendo.com/", license: "每一首的知识共享许可", licenseUrl: "https://www.jamendo.com/legal/creative-commons" },
 };
 
 export interface StockHit {
@@ -25,6 +29,13 @@ export interface StockHit {
   pageUrl: string;
   /** 要下载的那个文件。只留在服务端，不发给界面。 */
   file: string;
+  /** 音乐和音效才有：名字、这一条的许可。 */
+  title?: string;
+  license?: string;
+  licenseUrl?: string;
+  /** 要不要署名、能不能商用（null 是看不出来）。 */
+  credit?: boolean;
+  commercial?: boolean | null;
 }
 
 /** 导进素材库的一条素材，带着它的来历。 */
@@ -45,6 +56,11 @@ export interface Footage {
   width: number | null;
   height: number | null;
   importedAt: string;
+  /** 音乐和音效。没有就是视频。 */
+  kind?: "audio";
+  title?: string;
+  /** 要不要署名（音乐和音效按每一条的许可，视频按素材站的条款不强制）。 */
+  credit?: boolean;
 }
 
 const text = (v: unknown) => (typeof v === "string" ? v : "");
@@ -57,6 +73,14 @@ export function stockRequest(provider: StockProvider, base: string, key: string,
     const params = new URLSearchParams({ query: q, per_page: "24" });
     if (orientation !== "any") params.set("orientation", orientation);
     return { url: `${base}/v1/videos/search?${params}`, headers: { Authorization: key } };
+  }
+  if (provider === "freesound") {
+    const params = new URLSearchParams({ query: q, fields: "id,name,duration,license,username,previews,url", page_size: "24" });
+    return { url: `${base}/apiv2/search/?${params}`, headers: { Authorization: `Token ${key}` } };
+  }
+  if (provider === "jamendo") {
+    const params = new URLSearchParams({ client_id: key, format: "json", limit: "24", search: q, audioformat: "mp32" });
+    return { url: `${base}/v3.0/tracks/?${params}`, headers: {} };
   }
   return { url: `${base}/api/videos/?${new URLSearchParams({ key, q, per_page: "24", safesearch: "true" })}`, headers: {} };
 }
@@ -72,6 +96,29 @@ export function readStockHits(provider: StockProvider, body: unknown, orientatio
   const https = (v: unknown) => (typeof v === "string" && (options.allowHttp ? /^https?:\/\// : /^https:\/\//).test(v) ? v : "");
   const o = (body ?? {}) as Record<string, unknown>;
   const hits: StockHit[] = [];
+  if (provider === "freesound") {
+    for (const row of Array.isArray(o.results) ? (o.results as Array<Record<string, unknown>>) : []) {
+      const previews = (row.previews ?? {}) as Record<string, unknown>;
+      const file = https(previews["preview-hq-mp3"]) || https(previews["preview-lq-mp3"]);
+      if (!file || !row.id) continue;
+      const licenseUrl = text(row.license);
+      const license = ccLicense(licenseUrl);
+      const user = text(row.username);
+      hits.push({ provider, id: String(row.id), thumb: "", preview: file, seconds: num(row.duration), width: 0, height: 0, author: user || "Freesound 上的作者", authorUrl: user ? `https://freesound.org/people/${encodeURIComponent(user)}/` : "", pageUrl: https(row.url), file, title: text(row.name).slice(0, 80), license: license.label, licenseUrl, credit: license.credit, commercial: license.commercial });
+    }
+    return hits;
+  }
+  if (provider === "jamendo") {
+    for (const row of Array.isArray(o.results) ? (o.results as Array<Record<string, unknown>>) : []) {
+      // 作者没开放下载的，接口给的下载地址是空的，不列出来。
+      const file = row.audiodownload_allowed === false ? "" : https(row.audiodownload);
+      if (!file || !row.id) continue;
+      const licenseUrl = text(row.license_ccurl);
+      const license = ccLicense(licenseUrl);
+      hits.push({ provider, id: String(row.id), thumb: https(row.image) || https(row.album_image), preview: https(row.audio) || file, seconds: Number(row.duration) || 0, width: 0, height: 0, author: text(row.artist_name) || "Jamendo 上的音乐人", authorUrl: "", pageUrl: https(row.shareurl), file, title: text(row.name).slice(0, 80), license: license.label, licenseUrl, credit: license.credit, commercial: license.commercial });
+    }
+    return hits;
+  }
   if (provider === "pexels") {
     for (const row of Array.isArray(o.videos) ? (o.videos as Array<Record<string, unknown>>) : []) {
       const files = (Array.isArray(row.video_files) ? (row.video_files as Array<Record<string, unknown>>) : []).filter((f) => f.file_type === "video/mp4" && f.quality !== "hls").map((f) => ({ width: num(f.width), height: num(f.height), url: https(f.link) }));
@@ -96,6 +143,7 @@ export function readStockHits(provider: StockProvider, body: unknown, orientatio
 }
 
 /** 署名的一行字。 */
-export function footageCredit(f: Pick<Footage, "provider" | "author" | "pageUrl" | "license">): string {
-  return `视频素材：${f.author}（${STOCK_PROVIDERS[f.provider].label}），${f.license}${f.pageUrl ? `，${f.pageUrl}` : ""}`;
+export function footageCredit(f: Pick<Footage, "provider" | "author" | "pageUrl" | "license" | "kind" | "title">): string {
+  const what = f.kind === "audio" ? (f.provider === "jamendo" ? "音乐" : "音效") : "视频素材";
+  return `${what}：${f.title ? `《${f.title}》，` : ""}${f.author}（${STOCK_PROVIDERS[f.provider].label}），${f.license}${f.pageUrl ? `，${f.pageUrl}` : ""}`;
 }

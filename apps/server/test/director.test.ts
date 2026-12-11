@@ -351,11 +351,11 @@ test("找素材：密钥存在本机不往外发；导入哪个文件由服务�
   const t = await boot({ ffmpeg: "没有", ffprobe: "没有" });
   try {
     assert.match((await t.api("POST", "/api/stock/search", { provider: "pexels", query: "snow tent" })).data.error, /还没填 Pexels 的密钥/);
-    assert.match((await t.api("POST", "/api/stock/search", { provider: "youtube", query: "x" })).data.error, /只接了 Pexels 和 Pixabay/);
+    assert.match((await t.api("POST", "/api/stock/search", { provider: "youtube", query: "x" })).data.error, /只接了 Pexels、Pixabay、Freesound 和 Jamendo/);
     await t.api("PUT", "/api/stock/pexels/key", { key: "wrong" });
     assert.match((await t.api("POST", "/api/stock/search", { provider: "pexels", query: "snow tent" })).data.error, /Pexels 不认这个密钥（401）/);
     const saved = await t.api("PUT", "/api/stock/pexels/key", { key: "pexels-key" });
-    assert.deepEqual(saved.data, { pexels: { hint: "…-key" }, pixabay: { hint: "" } });
+    assert.deepEqual(saved.data, { pexels: { hint: "…-key" }, pixabay: { hint: "" }, freesound: { hint: "" }, jamendo: { hint: "" } });
     assert.ok(!JSON.stringify(await t.state()).includes("pexels-key"), "密钥不出现在给界面的数据里");
 
     const found = await t.api("POST", "/api/stock/search", { provider: "pexels", query: "snow tent", orientation: "landscape" });

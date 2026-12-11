@@ -204,7 +204,7 @@ test("对话说明：放手程度和能不能看图都写进去", async () => {
 });
 
 test("视频工具：每个都有说明和要的东西；缺模型时说清楚怎么接；该带的话都带上", () => {
-  assert.deepEqual(VIDEO_TOOLS.map((t) => t.id), ["upgrade", "reshoot", "extend", "restyle", "desub", "erase", "matte", "motion"]);
+  assert.deepEqual(VIDEO_TOOLS.map((t) => t.id), ["upgrade", "reshoot", "extend", "restyle", "stylize", "desub", "erase", "matte", "motion"]);
   const model = (modes: string[]) => ({ id: "m", category: "video", enabled: true, modes }) as unknown as ModelRecord;
   const reshoot = videoTool("reshoot")!;
   assert.match(videoToolBlocked(reshoot, [model(["text-to-video"])])!, /没有通用的接口格式.*勾上“改已有的视频”.*\{video\}/);

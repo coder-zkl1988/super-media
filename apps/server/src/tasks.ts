@@ -26,6 +26,8 @@ import {
   videoToolBlocked,
   videoToolPrompt,
   withCamera,
+  directionText,
+  speechText,
   type Category,
   type ImageRequest,
   type JobImage,
@@ -211,6 +213,9 @@ export class TaskManager extends EventEmitter {
     // 项目设了“全项目固定随机种子”，这个项目里的生成都带上它（自己给了种子的不改）。
     const seed = this.store.data.projects.find((p) => p.id === options.projectId)?.defaults?.seed;
     if (request.seed === undefined && seed !== undefined) request = { ...request, seed };
+    // 项目的影视指导：这一次没单独给的，用项目的。
+    const direction = this.store.data.projects.find((p) => p.id === options.projectId)?.direction;
+    if (!request.direction && direction && (kind === "image" || kind === "video") && !request.edit) request = { ...request, direction };
     const estimate = estimateCost(model, Math.round(units * 10000) / 10000);
     const verdict = gate(estimate, this.store.data.settings, this.spent());
     const hold = verdict.action === "ask" ? verdict.reason : options.holdReason;
@@ -438,7 +443,10 @@ export class TaskManager extends EventEmitter {
     // 引用的资产由程序附上设定，不指望改写时模型自己记得带。
     const brief = assetBrief(this.store.data.assets.filter((a) => task.request.assetIds?.includes(a.id)), task.request.looks);
     task.rewriteNote = rewritten.note;
-    return brief ? `${rewritten.prompt}\n\nKeep these consistent:\n${brief}` : rewritten.prompt;
+    // 改写时影视指导已经交给对话模型写进去了；没改写的，照原样接在后面，不丢。
+    const direction = rewritten.prompt === task.request.prompt ? directionText(task.request.direction) : "";
+    const body = direction ? `${rewritten.prompt}\n\n影视指导：${direction}` : rewritten.prompt;
+    return brief ? `${body}\n\nKeep these consistent:\n${brief}` : body;
   }
 
   /** 出图或改图。返回实际拿到几张。 */
@@ -461,7 +469,7 @@ export class TaskManager extends EventEmitter {
         endpoint,
         signal,
         pollMs: this.pollMs,
-        input: { model: model.name, prompt, images: [{ data: this.media(edit.source), role: "first" }], ratio: task.request.ratio, seed: task.request.seed },
+        input: { model: model.name, prompt, images: [{ data: this.media(edit.source), role: "first" }], ratio: task.request.ratio, seed: task.request.seed ?? undefined },
         onJob: (id) => this.jobCreated(task, id),
       });
       if (!result.bytes) throw new ApiError("模型服务没有返回图片", null);
@@ -508,7 +516,7 @@ export class TaskManager extends EventEmitter {
     const protocol = model.protocol;
     if (!protocol) throw new RequestError(`${model.name} 还没有选接口格式。去“设置 · 模型与接口”里给它选一个。`);
     const request = task.request;
-    const input: JobInput = { model: model.name, prompt: request.prompt, images: [], ratio: request.ratio, seed: request.seed };
+    const input: JobInput = { model: model.name, prompt: request.prompt, images: [], ratio: request.ratio, seed: request.seed ?? undefined };
     let want: "video" | "audio" | "text" = "audio";
     let units = 1;
 
@@ -520,7 +528,7 @@ export class TaskManager extends EventEmitter {
       const refs = [...(spec.references ?? []), ...(spec.mode === "reference" ? this.assetImages(task, 4) : [])];
       for (const url of refs.slice(0, model.limits.maxReferenceImages ?? 9)) images.push({ data: this.media(url), role: "reference" });
       // 续跑时不再改写，提示词用上次的。
-      const prompt = task.finalPrompt ?? withCamera(await this.prompt(task, model, signal), spec.camera);
+      const prompt = task.finalPrompt ?? withCamera(await this.prompt(task, model, signal), spec.camera, spec.effect);
       task.finalPrompt = prompt;
       const tool = videoTool(spec.tool);
       Object.assign(input, { prompt, images, seconds: spec.seconds, resolution: spec.resolution, withAudio: spec.withAudio, mode: tool ? tool.needs : videoMode(spec.mode)!.needs, audio: spec.audio ? this.media(spec.audio) : undefined, ...(tool && spec.source ? { video: this.media(spec.source), tool: tool.id, range: spec.range } : {}) });
@@ -528,11 +536,20 @@ export class TaskManager extends EventEmitter {
       units = spec.seconds;
     } else if (task.kind === "speech") {
       Object.assign(input, request.speech);
-      task.finalPrompt = request.prompt;
+      // 稿子里的停顿和语气标记，按这个模型认不认换成它的写法；认不了的去掉并说一声。
+      const spoken = speechText(request.prompt, model.modes.includes("voice-tags"));
+      if (spoken.dropped.length) this.note(task, `${model.name} 没标“认语气标记”，${[...new Set(spoken.dropped)].join("、")}念不出来，已经去掉`);
+      input.prompt = spoken.text;
+      task.finalPrompt = spoken.text;
       units = request.prompt.length / 1000;
     } else if (task.kind === "music") {
       input.seconds = request.music!.seconds;
       input.mode = request.music!.kind;
+      if (request.music!.lyrics) {
+        // 歌词只能通过自己写的格式里的 {lyrics} 带过去；格式里没写就别花这个钱。
+        if (model.protocol !== "custom" || !JSON.stringify(model.custom ?? {}).includes("{lyrics}")) throw new RequestError(`${model.name} 的调用格式里没有 {lyrics}，歌词发不过去。去“设置 · 模型与接口”里，在它的调用格式里把歌词用 {lyrics} 写上。`);
+        input.lyrics = request.music!.lyrics;
+      }
       task.finalPrompt = request.prompt;
       units = request.music!.seconds;
     } else {

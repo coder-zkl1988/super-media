@@ -7,7 +7,8 @@ import type { Store } from "./store";
 import { RequestError, type TaskManager } from "./tasks";
 import type { TimelineManager } from "./timeline";
 
-const BASES: Record<StockProvider, string> = { pexels: "https://api.pexels.com", pixabay: "https://pixabay.com" };
+const BASES: Record<StockProvider, string> = { pexels: "https://api.pexels.com", pixabay: "https://pixabay.com", freesound: "https://freesound.org", jamendo: "https://api.jamendo.com" };
+const NAMES = "Pexels、Pixabay、Freesound 和 Jamendo";
 const MAX_BYTES = 300 * 1024 * 1024;
 const secret = (provider: StockProvider) => `stock:${provider}`;
 
@@ -31,11 +32,11 @@ export class StockManager {
 
   /** 给界面看：哪家填了密钥。密钥本身不往外发。 */
   status(): Record<StockProvider, { hint: string }> {
-    return { pexels: { hint: this.store.keyHint(secret("pexels")) }, pixabay: { hint: this.store.keyHint(secret("pixabay")) } };
+    return Object.fromEntries((Object.keys(STOCK_PROVIDERS) as StockProvider[]).map((p) => [p, { hint: this.store.keyHint(secret(p)) }])) as Record<StockProvider, { hint: string }>;
   }
 
   setKey(provider: string, key: string): void {
-    if (!(provider in STOCK_PROVIDERS)) throw new RequestError("只接了 Pexels 和 Pixabay。");
+    if (!(provider in STOCK_PROVIDERS)) throw new RequestError(`只接了 ${NAMES}。`);
     const value = key.trim();
     if (value.length > 200) throw new RequestError("这个密钥太长了，不像是对的。");
     this.store.setKey(secret(provider as StockProvider), value || null);
@@ -43,10 +44,10 @@ export class StockManager {
   }
 
   async search(input: { provider: string; query: string; orientation: string }): Promise<Array<Omit<StockHit, "file">>> {
-    if (!(input.provider in STOCK_PROVIDERS)) throw new RequestError("只接了 Pexels 和 Pixabay。");
+    if (!(input.provider in STOCK_PROVIDERS)) throw new RequestError(`只接了 ${NAMES}。`);
     const provider = input.provider as StockProvider;
     const query = input.query.trim();
-    if (!query) throw new RequestError("写几个词说说要找什么画面。");
+    if (!query) throw new RequestError(STOCK_PROVIDERS[provider].kind === "audio" ? "写几个词说说要找什么声音。" : "写几个词说说要找什么画面。");
     const key = this.store.key(secret(provider));
     if (!key) throw new RequestError(`还没填 ${STOCK_PROVIDERS[provider].label} 的密钥。去它的网站免费申请一个，填在上面。`);
     const orientation = input.orientation === "landscape" || input.orientation === "portrait" ? input.orientation : "any";
@@ -97,11 +98,30 @@ export class StockManager {
     const bytes = Buffer.concat(chunks);
     // 不信素材站说的类型，看文件本身。
     const info = readMediaInfo(bytes);
-    if (info?.kind !== "video") throw new ApiError("下载回来的不是视频文件。", response.status);
+    const audio = provider.kind === "audio";
+    if (info?.kind !== (audio ? "audio" : "video")) throw new ApiError(audio ? "下载回来的不是音频文件。" : "下载回来的不是视频文件。", response.status);
     const name = `stock-${randomUUID()}.${info.ext}`;
     writeFileSync(join(this.store.mediaDir, name), bytes);
     const probed = await this.timelines.probe(`/media/${name}`).catch(() => null);
-    const footage: Footage = { id: randomUUID().slice(0, 8), projectId: input.projectId, url: `/media/${name}`, provider: hit.provider, stockId: hit.id, author: hit.author, authorUrl: hit.authorUrl, pageUrl: hit.pageUrl, license: provider.license, licenseUrl: provider.licenseUrl, query: found.query.slice(0, 100), seconds: probed?.seconds ?? info.seconds ?? (hit.seconds || null), width: probed?.width ?? (hit.width || null), height: probed?.height ?? (hit.height || null), importedAt: new Date().toISOString() };
+    const footage: Footage = {
+      id: randomUUID().slice(0, 8),
+      projectId: input.projectId,
+      url: `/media/${name}`,
+      provider: hit.provider,
+      stockId: hit.id,
+      author: hit.author,
+      authorUrl: hit.authorUrl,
+      pageUrl: hit.pageUrl,
+      // 音乐和音效每一条有自己的许可；视频按整站的。
+      license: hit.license ?? provider.license,
+      licenseUrl: hit.licenseUrl ?? provider.licenseUrl,
+      query: found.query.slice(0, 100),
+      seconds: probed?.seconds ?? info.seconds ?? (hit.seconds || null),
+      width: audio ? null : (probed?.width ?? (hit.width || null)),
+      height: audio ? null : (probed?.height ?? (hit.height || null)),
+      importedAt: new Date().toISOString(),
+      ...(audio ? { kind: "audio" as const, title: hit.title, credit: hit.credit ?? true } : {}),
+    };
     this.store.data.footage.unshift(footage);
     this.store.save();
     this.tasks.emit("change");

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
-import { CAMERA_MOVES, VIDEO_MODES, VIDEO_TOOLS, estimateCost, gate, selectModel, videoModeBlocked, videoToolBlocked, type Project, type VideoModeId } from "@super-media/core";
+import { CAMERA_EFFECTS, CAMERA_MOVES, DIRECTION_FIELDS, DIRECTION_SETS, VIDEO_MODES, VIDEO_TOOLS, directionText, estimateCost, gate, selectModel, videoModeBlocked, videoToolBlocked, type CanvasDoc, type Direction, type Project, type VideoModeId } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState, type Uploaded } from "../api";
 import { AudioSlot, Helper, ImageList, ImageSlot, LookPicks } from "../pickers";
 import { ErrorNote, Money, Num, Seg, StatusTag, Switch } from "../ui";
@@ -32,6 +32,13 @@ export function VideoGen() {
   const [withAudio, setWithAudio] = useState(false);
   const [count, setCount] = useState(1);
   const [camera, setCamera] = useState("");
+  const [effect, setEffect] = useState("");
+  const [direction, setDirection] = useState<Direction>(() => project?.direction ?? {});
+  // 切到别的项目，或者项目的影视指导改了，这一镜跟着项目的重新开始。
+  useEffect(() => setDirection(project?.direction ?? {}), [project?.id, JSON.stringify(project?.direction ?? {})]); // eslint-disable-line react-hooks/exhaustive-deps
+  const [seedMode, setSeedMode] = useState<"project" | "random" | "fixed">("project");
+  const [seed, setSeed] = useState("");
+  const [withMood, setWithMood] = useState(false);
   const [modelId, setModelId] = useState("auto");
   const [rewrite, setRewrite] = useState(true);
   const [assetIds, setAssetIds] = useState<string[]>([]);
@@ -62,9 +69,12 @@ export function VideoGen() {
               ? "至少给一张参考图，或者引用一个带图的角色。"
               : mode.id === "keyframes" && references.length < 3
                 ? "关键帧至少要三张图。"
-                : !model
-                  ? "选的模型不支持这种生成方式。"
-                  : null);
+                : seedMode === "fixed" && !/^\d{1,10}$/.test(seed)
+                  ? "固定种子要写一个整数。"
+                  : !model
+                    ? "选的模型不支持这种生成方式。"
+                    : null);
+  const mood = project.moodboard ?? [];
 
   const submit = () =>
     action.run(() =>
@@ -78,13 +88,17 @@ export function VideoGen() {
         withAudio,
         count,
         camera,
+        effect: effect || undefined,
+        direction,
+        seed: seedMode === "fixed" ? Number(seed) : seedMode === "random" ? "random" : undefined,
         modelId,
         rewrite,
         assetIds: mode.id === "reference" ? assetIds : [],
         looks: mode.id === "reference" ? looks : undefined,
         first: mode.inputs.includes("first") ? first : undefined,
         last: mode.inputs.includes("last") ? last : undefined,
-        references: mode.inputs.includes("references") ? references : [],
+        // 全能参考可以把定调素材也当参考图带上（最多凑到 9 张）。
+        references: mode.inputs.includes("references") ? (mode.id === "reference" && withMood ? [...new Set([...references, ...mood])].slice(0, 9) : references) : [],
         audio: mode.inputs.includes("audio") ? audio?.url : undefined,
       }),
     );
@@ -205,9 +219,27 @@ export function VideoGen() {
               <Switch on={rewrite} onChange={setRewrite} labelledBy="v-rewrite" />
             </span>
           </div>
-          <div className="stack">
-            <span className="meta">运镜（会写进提示词）</span>
-            <Seg label="运镜" value={camera} onChange={setCamera} small options={[{ value: "", label: "不指定" }, ...CAMERA_MOVES.map((c) => ({ value: c.id, label: c.label }))]} />
+          <CameraPlaza camera={camera} effect={effect} onCamera={setCamera} onEffect={setEffect} />
+          {mode.id === "reference" && mood.length > 0 && (
+            <label className="row meta" style={{ gap: 6 }}>
+              <input type="checkbox" checked={withMood} onChange={(e) => setWithMood(e.target.checked)} />
+              把 {mood.length} 张定调素材也当参考图带上
+            </label>
+          )}
+          <div className="row" style={{ gap: 6 }}>
+            <span className="meta">随机种子</span>
+            <Seg
+              label="随机种子"
+              value={seedMode}
+              onChange={setSeedMode}
+              small
+              options={[
+                { value: "project", label: project.defaults?.seed !== undefined ? `跟随项目（${project.defaults.seed}）` : "跟随项目（没固定）" },
+                { value: "random", label: "这次随机" },
+                { value: "fixed", label: "固定一个数" },
+              ]}
+            />
+            {seedMode === "fixed" && <input className="input sm" style={{ width: 120 }} inputMode="numeric" aria-label="种子" value={seed} onChange={(e) => setSeed(e.target.value.replace(/\D/g, "").slice(0, 10))} />}
           </div>
           <div className="row between">
             <span className="muted">
@@ -226,7 +258,7 @@ export function VideoGen() {
             </button>
           </div>
           {missing && !blocked && <span className="meta">{missing}</span>}
-          <p className="meta">带同步声音、清晰度这些选项不是每个模型都认，模型不认时会被忽略或者报错，报错的原文会原样给你看。</p>
+          <p className="meta">带同步声音、清晰度这些选项不是每个模型都认，模型不认时会被忽略或者报错，报错的原文会原样给你看。运镜、特效、影视指导都是写进提示词的话；种子只有调用格式里写了 {"{seed}"} 的模型才收得到。</p>
           <ErrorNote error={action.error} />
         </section>
 
@@ -234,6 +266,8 @@ export function VideoGen() {
       </div>
 
       <aside className="col side" style={{ flex: "1 1 340px" }}>
+        <DirectionPanel project={project} direction={direction} onChange={setDirection} />
+        <MoodBoard state={state} project={project} />
         <section className="card">
           <div className="card-head">
             <h2>候选对比</h2>
@@ -269,7 +303,9 @@ function VideoEdit({ state, project }: { state: AppState; project: Project }) {
   const action = useAction();
   const uploading = useAction();
 
-  const tool = VIDEO_TOOLS.find((t) => t.id === toolId)!;
+  // “人声分离”不交给模型，在本机用 ffmpeg 粗分，界面单独一块。
+  const local = toolId === "separate";
+  const tool = VIDEO_TOOLS.find((t) => t.id === toolId) ?? VIDEO_TOOLS[0]!;
   const blocked = videoToolBlocked(tool, state.models);
   const capable = state.models.filter((m) => m.category === "video" && m.enabled && m.modes.includes(tool.needs));
   const model = modelId === "auto" ? selectModel(state.models, { category: "video", mode: tool.needs, preference: state.settings.preference.video }).chosen?.model : capable.find((m) => m.id === modelId);
@@ -339,8 +375,14 @@ function VideoEdit({ state, project }: { state: AppState; project: Project }) {
             </button>
           );
         })}
+        <button type="button" aria-pressed={local} title="在本机用 ffmpeg 粗分，不用模型" onClick={() => setToolId("separate")}>
+          人声分离
+          <span className="meta">本机粗分：偏人声和伴奏两轨，不用模型</span>
+        </button>
       </div>
-      {blocked ? (
+      {local ? (
+        <Separate state={state} project={project} />
+      ) : blocked ? (
         <div className="notice">{blocked}</div>
       ) : (
         <>
@@ -484,5 +526,274 @@ function VideoEdit({ state, project }: { state: AppState; project: Project }) {
         </>
       )}
     </section>
+  );
+}
+
+/** 运镜广场：九种机位运动和几种特效，每个带一句说明。都是写进提示词的话。 */
+function CameraPlaza({ camera, effect, onCamera, onEffect }: { camera: string; effect: string; onCamera: (v: string) => void; onEffect: (v: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const picked = [CAMERA_MOVES.find((c) => c.id === camera)?.label, CAMERA_EFFECTS.find((e) => e.id === effect)?.label].filter(Boolean).join(" + ");
+  return (
+    <div className="stack">
+      <div className="row" style={{ gap: 6 }}>
+        <span className="meta">运镜</span>
+        <Seg label="运镜" value={camera} onChange={onCamera} small options={[{ value: "", label: "不指定" }, ...CAMERA_MOVES.map((c) => ({ value: c.id, label: c.label }))]} />
+        <button type="button" className={`pill${open ? " on" : ""}`} aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+          运镜广场
+        </button>
+        {effect && (
+          <span className="tag ink">
+            特效：{CAMERA_EFFECTS.find((e) => e.id === effect)?.label}
+            <button type="button" className="link-button" aria-label="去掉特效" onClick={() => onEffect("")}>
+              ×
+            </button>
+          </span>
+        )}
+      </div>
+      {open && (
+        <div className="plaza" role="group" aria-label="运镜广场">
+          {CAMERA_MOVES.map((c) => (
+            <button key={c.id} type="button" className={`plaza-card${camera === c.id ? " on" : ""}`} aria-pressed={camera === c.id} onClick={() => onCamera(camera === c.id ? "" : c.id)}>
+              <span className={`plaza-demo move-${c.id}`} aria-hidden="true">
+                <i />
+              </span>
+              <span className="name">{c.label}</span>
+              <span className="meta">{c.hint}</span>
+            </button>
+          ))}
+          {CAMERA_EFFECTS.map((c) => (
+            <button key={c.id} type="button" className={`plaza-card fx${effect === c.id ? " on" : ""}`} aria-pressed={effect === c.id} onClick={() => onEffect(effect === c.id ? "" : c.id)}>
+              <span className="tag">特效</span>
+              <span className="name">{c.label}</span>
+              <span className="meta">{c.hint}</span>
+            </button>
+          ))}
+          <span className="meta" style={{ gridColumn: "1 / -1" }}>
+            选了：{picked || "什么都没选"}。运镜和特效都只是写进提示词的一句话，模型拍不拍得出来要看模型。
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** 影视指导：整个项目共用一套（存在项目上），这一镜可以单独改；“换一套”轮着换几套现成的。 */
+function DirectionPanel({ project, direction, onChange }: { project: Project; direction: Direction; onChange: (d: Direction) => void }) {
+  const action = useAction();
+  const [setIndex, setSetIndex] = useState(0);
+  const saved = project.direction ?? {};
+  const changed = JSON.stringify(direction) !== JSON.stringify(saved);
+  const next = () => {
+    const set = DIRECTION_SETS[setIndex % DIRECTION_SETS.length]!;
+    setSetIndex(setIndex + 1);
+    onChange(set.direction);
+  };
+  return (
+    <section className="card" aria-labelledby="dir-title">
+      <div className="card-head">
+        <h2 id="dir-title">影视指导</h2>
+        <button type="button" className="btn sm" onClick={next} title="轮着换几套现成的">
+          换一套
+        </button>
+      </div>
+      <span className="meta">整个项目共用，这一镜可以单独改。改写提示词时会交给对话模型写进去；不改写时原样接在提示词后面。</span>
+      {DIRECTION_FIELDS.map((f) => (
+        <label key={f.key} className="row between" style={{ gap: 8 }}>
+          <span className="meta" style={{ width: 36 }}>{f.label}</span>
+          <input
+            className="input sm"
+            style={{ flex: 1 }}
+            list={`dir-${f.key}`}
+            placeholder="不指定"
+            value={direction[f.key] ?? ""}
+            onChange={(e) => onChange({ ...direction, [f.key]: e.target.value || undefined })}
+          />
+          <datalist id={`dir-${f.key}`}>
+            {f.options.map((o) => (
+              <option key={o} value={o} />
+            ))}
+          </datalist>
+        </label>
+      ))}
+      {changed && (
+        <div className="row" style={{ gap: 6 }}>
+          <span className="meta">这一镜和项目的不一样。</span>
+          <button type="button" className="btn sm" disabled={action.busy} onClick={() => void action.run(() => call("PATCH", `/api/projects/${project.id}`, { direction }))}>
+            存成项目的
+          </button>
+          <button type="button" className="btn quiet sm" onClick={() => onChange(saved)}>
+            恢复成项目的
+          </button>
+        </div>
+      )}
+      {directionText(direction) && <span className="meta">会写进去：{directionText(direction)}</span>}
+      <ErrorNote error={action.error} />
+    </section>
+  );
+}
+
+/** 定调素材：几张定下整体感觉的图，存在项目上。全能参考时可以带上；能一键摆到画布上。 */
+function MoodBoard({ state, project }: { state: AppState; project: Project }) {
+  const action = useAction();
+  const [picking, setPicking] = useState(false);
+  const mood = project.moodboard ?? [];
+  const save = (next: string[]) => action.run(() => call("PATCH", `/api/projects/${project.id}`, { moodboard: next }));
+  const recent = state.tasks
+    .filter((t) => t.kind === "image" && t.status === "succeeded" && t.projectId === project.id)
+    .flatMap((t) => t.outputs.map((o) => o.url))
+    .filter((u) => !mood.includes(u))
+    .slice(0, 12);
+  const toCanvas = () =>
+    action.run(async () => {
+      const mine = state.canvases.filter((c) => c.projectId === project.id);
+      const canvas = mine[0] ?? (await call<CanvasDoc>("POST", "/api/canvases", { projectId: project.id, title: "定调素材" }));
+      await call("POST", `/api/canvases/${canvas.id}/ops`, { ops: mood.map((src, i) => ({ type: "add_node", nodeType: "image", title: `定调 ${i + 1}`, src, x: 60 + i * 260, y: 60 })) });
+    });
+  return (
+    <section className="card" aria-labelledby="mood-title">
+      <div className="card-head">
+        <h2 id="mood-title">定调素材 {mood.length} 张</h2>
+        <button type="button" className="btn sm" disabled={!mood.length || action.busy} onClick={() => void toCanvas()}>
+          放到画布
+        </button>
+      </div>
+      <span className="meta">几张定下整体感觉的图，整个项目共用。“全能参考”时可以勾上一起发给模型。</span>
+      <div className="mood-grid">
+        {mood.map((url) => (
+          <figure key={url}>
+            <img src={url} alt="定调素材" />
+            <button type="button" className="btn quiet sm" aria-label="从定调素材里拿掉" disabled={action.busy} onClick={() => void save(mood.filter((u) => u !== url))}>
+              拿掉
+            </button>
+          </figure>
+        ))}
+      </div>
+      {mood.length < 8 && (
+        <div className="row" style={{ gap: 6 }}>
+          <ImageSlot label="加一张" value={undefined} onChange={(url) => url && void save([...mood, url])} />
+          {recent.length > 0 && (
+            <button type="button" className={`pill${picking ? " on" : ""}`} aria-expanded={picking} onClick={() => setPicking((v) => !v)}>
+              从生成过的里挑
+            </button>
+          )}
+        </div>
+      )}
+      {picking && (
+        <div className="mood-grid">
+          {recent.map((url) => (
+            <button key={url} type="button" className="mood-pick" disabled={action.busy || mood.length >= 8} onClick={() => void save([...mood, url])}>
+              <img src={url} alt="生成过的图" />
+            </button>
+          ))}
+        </div>
+      )}
+      <ErrorNote error={action.error} />
+    </section>
+  );
+}
+
+/**
+ * 人声分离（本机粗分）：用 ffmpeg 把左右声道相减、相加，分出“偏人声”和“伴奏”两轨。
+ * 不是模型做的真分离：单声道分不了，伴奏里正中间的鼓和贝斯会弱一些，人声那一轨里伴奏也还在。
+ */
+function Separate({ state, project }: { state: AppState; project: Project }) {
+  const [source, setSource] = useState<string>();
+  const [result, setResult] = useState<{ vocals: string; backing: string } | null>(null);
+  const picker = useRef<HTMLInputElement>(null);
+  const action = useAction();
+  const made = state.tasks
+    .filter((t) => (t.kind === "video" || t.kind === "music") && t.projectId === project.id && t.status === "succeeded")
+    .flatMap((t) => (t.outputs[0] ? [{ url: t.outputs[0].url, label: `${t.kind === "video" ? "视频" : "音乐"} · ${t.request.prompt.slice(0, 20)}` }] : []))
+    .slice(0, 12);
+  return (
+    <div className="stack" style={{ gap: 8 }}>
+      <div className="notice">
+        这一项不用模型，在本机用 ffmpeg 做：人声一般在左右声道正中间，左右相减就去掉了中间的人声（剩下伴奏，变成单声道，中间的鼓和贝斯也会弱一些）；左右相加再只留人声的频段，得到偏人声的一轨（伴奏还在，只是小一些）。单声道的素材分不了。要干净的分离，得接专门的人声分离模型（现在没有通用接口，还没接）。
+      </div>
+      <div className="row" style={{ gap: 6 }}>
+        {made.length > 0 && (
+          <label className="pill">
+            <span className="sr">从生成过的里选</span>
+            <select value={source ?? ""} onChange={(e) => (setSource(e.target.value || undefined), setResult(null))}>
+              <option value="">从生成过的里选…</option>
+              {made.map((m) => (
+                <option key={m.url} value={m.url}>
+                  {m.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        <button type="button" className="btn sm" disabled={action.busy} onClick={() => picker.current?.click()}>
+          上传一段视频或声音
+        </button>
+        <input
+          ref={picker}
+          type="file"
+          accept="video/*,audio/*"
+          hidden
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = "";
+            if (file)
+              void action.run(async () => {
+                const saved = await upload(file);
+                if (saved.kind !== "video" && saved.kind !== "audio") throw new Error("要一段视频或者声音。");
+                setSource(saved.url);
+                setResult(null);
+              });
+          }}
+        />
+      </div>
+      {source && <audio src={source} controls preload="metadata" style={{ width: "100%" }} aria-label="要分的素材" />}
+      <button type="button" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={!source || action.busy || !state.ffmpeg.available} onClick={() => void action.run(async () => setResult(await call("POST", "/api/audio-tools/separate", { src: source })))}>
+        {action.busy ? "正在分…" : "分成两轨"}
+      </button>
+      {!state.ffmpeg.available && <span className="meta">要先装 ffmpeg。</span>}
+      {result && (
+        <div className="stack" style={{ gap: 6 }}>
+          <span className="meta">偏人声</span>
+          <audio src={result.vocals} controls preload="metadata" style={{ width: "100%" }} aria-label="偏人声的一轨" />
+          <span className="meta">伴奏（去掉了正中间的声音）</span>
+          <audio src={result.backing} controls preload="metadata" style={{ width: "100%" }} aria-label="伴奏" />
+          <PlaceOnTimeline state={state} project={project} items={[{ src: result.vocals, name: "偏人声" }, { src: result.backing, name: "伴奏" }]} />
+        </div>
+      )}
+      <ErrorNote error={action.error} />
+    </div>
+  );
+}
+
+/** 把几段声音放到这个项目最近打开的那条时间线上（接在配音轨或音乐轨末尾）。 */
+export function PlaceOnTimeline({ state, project, items }: { state: AppState; project: Project; items: Array<{ src: string; name: string }> }) {
+  const action = useAction();
+  const [done, setDone] = useState("");
+  const mine = state.timelines.filter((t) => t.projectId === project.id);
+  let wanted: string | null = null;
+  try {
+    wanted = localStorage.getItem("super-media.timeline");
+  } catch {
+    wanted = null;
+  }
+  const timeline = mine.find((t) => t.id === wanted) ?? mine[0];
+  if (!timeline) return <span className="meta">这个项目还没有时间线，先在“剪辑”里建一条，才能放上去。</span>;
+  return (
+    <div className="row" style={{ gap: 6 }}>
+      <button
+        type="button"
+        className="btn sm"
+        disabled={action.busy}
+        onClick={() =>
+          void action.run(async () => {
+            for (const item of items) await call("POST", `/api/timelines/${timeline.id}/media`, { src: item.src, name: item.name });
+            setDone(`放到“${timeline.title}”上了。`);
+          })
+        }
+      >
+        放到时间线“{timeline.title}”
+      </button>
+      {done && <span className="meta">{done}</span>}
+      <ErrorNote error={action.error} />
+    </div>
   );
 }
