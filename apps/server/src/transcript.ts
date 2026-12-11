@@ -81,7 +81,9 @@ export class TranscriptManager {
       } catch (error) {
         throw new ApiError((error as Error).message, response.status, text.slice(0, 2000));
       }
-      const transcript: Transcript = { id: randomUUID().slice(0, 8), src, words, language: typeof (body as { language?: unknown }).language === "string" ? (body as { language: string }).language : undefined, modelId: model.id, at: new Date().toISOString() };
+      // 接口分了说话人的，先叫“说话人 A”“说话人 B”，用户再改名字。
+      const heard = [...new Set(words.flatMap((w) => (w.speaker ? [w.speaker] : [])))];
+      const transcript: Transcript = { id: randomUUID().slice(0, 8), src, words, language: typeof (body as { language?: unknown }).language === "string" ? (body as { language: string }).language : undefined, modelId: model.id, at: new Date().toISOString(), ...(heard.length ? { speakers: Object.fromEntries(heard.map((k) => [k, `说话人 ${k}`])) } : {}) };
       this.store.data.transcripts = [transcript, ...this.store.data.transcripts.filter((t) => t.src !== src)];
       model.verify = { state: "verified", at: transcript.at, checks: { ...model.verify.checks, transcribe: "ok" } };
       this.store.save();
@@ -163,6 +165,80 @@ export class TranscriptManager {
     }
     for (const p of picks) if (!(Number.isFinite(p.from) && Number.isFinite(p.to) && p.to > p.from)) throw new RequestError("有一段的起止时间不对。");
     return picks.map((p) => this.short(timelineId, clipId, p, p.title, target === "same" ? undefined : { ratio: target, cover }));
+  }
+
+  /**
+   * 只要高光的混剪：挑出来的几段（素材里的时间）按先后接在一条新时间线的主轨上，每段前后留一点气口，
+   * 段和段之间硬切。原来的时间线不动。
+   */
+  async montage(timelineId: string, clipId: string, picks: Range[], ratio: string, title: string): Promise<Timeline> {
+    const timeline = this.timelines.find(timelineId);
+    const clip = timeline.clips.find((c) => c.id === clipId);
+    if (!clip || !clip.sourceDuration) throw new RequestError("找不到这个片段。");
+    const valid = picks.filter((p) => Number.isFinite(p.from) && Number.isFinite(p.to) && p.to > p.from);
+    if (valid.length < 2) throw new RequestError("混剪至少要两段。");
+    if (valid.length > 20) throw new RequestError("一次最多混 20 段。");
+    const target = SHORT_RATIOS.includes(ratio) ? ratio : "same";
+    let cover = 1;
+    if (target !== "same") {
+      const info = await this.timelines.probe(clip.src).catch(() => null);
+      const [w, h] = target.split(":").map(Number) as [number, number];
+      const have = info?.width && info.height ? info.width / info.height : timeline.width / timeline.height;
+      cover = Math.round((have > w / h ? have / (w / h) : w / h / have) * 1000) / 1000;
+    }
+    const speed = speedOf(clip);
+    const round = (n: number) => Math.round(n * 1000) / 1000;
+    const lo = clip.offset;
+    const hi = clip.offset + sourceUsed(clip);
+    const pieces = [...valid]
+      .sort((a, b) => a.from - b.from)
+      .map((p) => ({ from: Math.max(lo, p.from - 0.15), to: Math.min(hi, p.to + 0.3) }))
+      .filter((p) => p.to - p.from > 0.5);
+    if (pieces.length < 2) throw new RequestError("挑出来的段落不在这个片段用到的素材里。");
+    // 前后留的气口可能让相邻两段重叠，重叠的地方并成一段。
+    const merged: Range[] = [];
+    for (const p of pieces) {
+      const last = merged[merged.length - 1];
+      if (last && p.from <= last.to) last.to = Math.max(last.to, p.to);
+      else merged.push({ ...p });
+    }
+    const made = this.timelines.create(timeline.projectId, title.slice(0, 40) || `${clip.name.slice(0, 20)} 高光混剪`, target === "same" ? `${timeline.width}:${timeline.height}` : target);
+    const keys = cover > 1.001 && clip.kind !== "audio" ? { scale: [{ t: 0, v: Math.min(8, cover) }] } : {};
+    let at = 0;
+    const ops = merged.map((p) => {
+      const duration = round((p.to - p.from) / speed);
+      const op = { type: "add_clip", clip: { ...clip, id: `clip-${randomUUID().slice(0, 8)}`, trackId: clip.kind === "audio" ? "a1" : "v1", start: round(at), offset: round(p.from), duration, keys, fadeIn: 0, fadeOut: 0, transition: { type: "none", duration: clip.transition.duration } } };
+      at += duration;
+      return op;
+    });
+    return this.timelines.apply(made.id, ops);
+  }
+
+  /** 说话人：改名字（编号到名字），或者把素材里 from 到 to 秒之间的词标成 speaker 说的。 */
+  speakers(id: string, input: { names?: Record<string, unknown>; assign?: { from: number; to: number; speaker: string } }): Transcript {
+    const transcript = this.store.data.transcripts.find((t) => t.id === id);
+    if (!transcript) throw new RequestError("找不到这份识别结果。");
+    if (input.assign) {
+      const { from, to, speaker } = input.assign;
+      if (!/^[A-Z]$/.test(speaker)) throw new RequestError("说话人的编号是一个大写字母（A 到 Z）。");
+      if (!(Number.isFinite(from) && Number.isFinite(to) && to > from)) throw new RequestError("要说清楚是哪一段。");
+      let hit = 0;
+      transcript.words = transcript.words.map((w) => (w.start >= from - 0.01 && w.end <= to + 0.01 ? (hit++, { ...w, speaker }) : w));
+      if (!hit) throw new RequestError("这一段里没有识别出的词。");
+      transcript.speakers = { ...transcript.speakers, [speaker]: transcript.speakers?.[speaker] ?? `说话人 ${speaker}` };
+    }
+    if (input.names) {
+      const names = { ...transcript.speakers };
+      for (const [key, value] of Object.entries(input.names)) {
+        if (!/^[A-Z]$/.test(key)) continue;
+        const name = typeof value === "string" ? value.trim().slice(0, 20) : "";
+        if (name) names[key] = name;
+      }
+      transcript.speakers = names;
+    }
+    this.store.save();
+    this.tasks.emit("change");
+    return transcript;
   }
 
   /** 把片段里的一段素材另存成一条新的时间线。原来的时间线不动。frame 给了就换成那个画幅，画面放大 cover 倍铺满。 */

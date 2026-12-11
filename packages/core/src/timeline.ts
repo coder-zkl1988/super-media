@@ -201,6 +201,11 @@ export interface Track {
   fx?: TrackFx;
   /** 送到哪个编组。不写就直接去总输出。 */
   bus?: string;
+  /**
+   * 跟着主轨：主轨（最下面那条画面轨）上的片段挪动、波纹删除、波纹剪的时候，这条轨上对应的片段一起挪。
+   * 比如配音轨跟着主轨，重剪画面时台词不会错位。主轨自己不用设。
+   */
+  follow?: boolean;
 }
 
 /** adjust 是调整层：自己没有画面，它的调色作用在它下面所有的画面上，只在它占的这段时间里生效。 */
@@ -218,7 +223,36 @@ const KEY_RANGE: Record<KeyProp, [number, number]> = { x: [-2, 2], y: [-2, 2], s
 export interface Keyframe {
   t: number;
   v: number;
+  /** 从这一帧到下一帧怎么变：不写是匀速；in 缓入（慢慢起步）、out 缓出（慢慢停下）、inout 两头都慢。 */
+  ease?: Ease;
 }
+export type Ease = "in" | "out" | "inout";
+export const EASES: Array<{ id: Ease | "linear"; label: string }> = [
+  { id: "linear", label: "匀速" },
+  { id: "in", label: "缓入" },
+  { id: "out", label: "缓出" },
+  { id: "inout", label: "缓入缓出" },
+];
+/** u 是这一段走了多少（0 到 1），返回变化走了多少。 */
+export function eased(ease: Ease | undefined, u: number): number {
+  if (ease === "in") return u * u;
+  if (ease === "out") return 1 - (1 - u) * (1 - u);
+  if (ease === "inout") return u * u * (3 - 2 * u);
+  return u;
+}
+const readEase = (v: unknown): Ease | undefined => (v === "in" || v === "out" || v === "inout" ? v : undefined);
+
+/** 混合模式：这个画面怎么和下面的画面叠。正常就是盖上去。 */
+export type BlendMode = "normal" | "multiply" | "screen" | "overlay" | "lighten" | "darken" | "add";
+export const BLEND_MODES: Array<{ id: BlendMode; label: string }> = [
+  { id: "normal", label: "正常" },
+  { id: "multiply", label: "正片叠底" },
+  { id: "screen", label: "滤色" },
+  { id: "overlay", label: "叠加" },
+  { id: "lighten", label: "变亮" },
+  { id: "darken", label: "变暗" },
+  { id: "add", label: "相加" },
+];
 
 export type MaskShape = "none" | "ellipse" | "rect";
 export type TransitionType = "none" | "dissolve" | "dip";
@@ -266,7 +300,9 @@ export interface Clip {
   /** 这个片段的调色。调整层的调色作用在它下面的所有画面上。 */
   color?: Grade;
   /** 文字片段的内容和样式，改了以后界面会重新画那张图。 */
-  text?: { content: string; size: number; color: string; position: "top" | "middle" | "bottom" };
+  text?: { content: string; size: number; color: string; position: "top" | "middle" | "bottom"; highlight?: { chars: number; color: string } };
+  /** 混合模式。不写就是正常。 */
+  blend?: BlendMode;
   /** 动效片段：这段视频是哪个动效块、用什么参数渲染出来的。 */
   motion?: MotionSpec;
   /** 嵌套：这段视频是把另一条时间线渲染出来得到的。revision 是渲染时那条时间线的修订号，对不上就说明那边改过了。 */
@@ -329,7 +365,7 @@ export interface Timeline {
 
 export type TimelineOp =
   | { type: "add_track"; track: Track; index?: number }
-  | { type: "update_track"; id: string; patch: Partial<Pick<Track, "name" | "locked" | "off" | "volume" | "fx">> & { bus?: string | null } }
+  | { type: "update_track"; id: string; patch: Partial<Pick<Track, "name" | "locked" | "off" | "volume" | "fx" | "follow">> & { bus?: string | null } }
   | { type: "add_bus"; bus: Bus }
   | { type: "update_bus"; id: string; patch: Partial<Pick<Bus, "name" | "volume" | "fx">> }
   | { type: "remove_bus"; id: string }
@@ -337,7 +373,7 @@ export type TimelineOp =
   | { type: "set_master"; grade?: Grade; loudness?: number | null }
   | { type: "remove_track"; id: string }
   | { type: "add_clip"; clip: Clip }
-  | { type: "update_clip"; id: string; patch: Partial<Pick<Clip, "name" | "volume" | "fadeIn" | "fadeOut" | "transition" | "mask" | "text" | "src" | "color">> & { chroma?: Clip["chroma"] | null } }
+  | { type: "update_clip"; id: string; patch: Partial<Pick<Clip, "name" | "volume" | "fadeIn" | "fadeOut" | "transition" | "mask" | "text" | "src" | "color" | "blend" | "offset" | "duration" | "sourceDuration" | "hasAudio">> & { chroma?: Clip["chroma"] | null } }
   | { type: "move_clip"; id: string; start: number; trackId?: string }
   | { type: "trim_clip"; id: string; edge: "start" | "end"; to: number; ripple?: boolean }
   | { type: "roll_edit"; id: string; to: number }
@@ -351,7 +387,7 @@ export type TimelineOp =
   | { type: "slip_clip"; id: string; offset: number }
   | { type: "split_clip"; id: string; at: number; newId: string }
   | { type: "delete_clips"; ids: string[]; ripple?: boolean }
-  | { type: "set_key"; id: string; prop: KeyProp; t: number; v: number | null };
+  | { type: "set_key"; id: string; prop: KeyProp; t: number; v: number | null; ease?: Ease | "linear" };
 
 export class TimelineError extends Error {}
 
@@ -398,7 +434,7 @@ export function valueAt(clip: Pick<Clip, "keys">, prop: KeyProp, t: number): num
   for (let i = 1; i < keys.length; i += 1) {
     const a = keys[i - 1]!;
     const b = keys[i]!;
-    if (t <= b.t) return a.v + ((b.v - a.v) * (t - a.t)) / Math.max(1e-6, b.t - a.t);
+    if (t <= b.t) return a.v + (b.v - a.v) * eased(a.ease, (t - a.t) / Math.max(1e-6, b.t - a.t));
   }
   return keys[keys.length - 1]!.v;
 }
@@ -439,6 +475,14 @@ function readMotion(v: unknown): MotionSpec | undefined {
   return { block: o.block, params: readMotionParams(o.block, o.params), brand: readBrand(o.brand) };
 }
 
+/** 卡拉 OK 字幕：前 chars 个字用另一个颜色。 */
+function readHighlight(v: unknown): { chars: number; color: string } | undefined {
+  const o = (v ?? {}) as Record<string, unknown>;
+  if (!finite(o.chars) || o.chars < 0) return undefined;
+  return { chars: Math.round(clamp(o.chars, 0, 500)), color: typeof o.color === "string" && /^#[0-9a-f]{6}$/i.test(o.color) ? o.color : "#ffd84d" };
+}
+const readBlend = (v: unknown): BlendMode | undefined => (BLEND_MODES.some((b) => b.id === v) ? (v as BlendMode) : undefined);
+
 function readText(v: unknown): Clip["text"] | undefined {
   const o = (v ?? {}) as Record<string, unknown>;
   if (typeof o.content !== "string") return undefined;
@@ -447,6 +491,7 @@ function readText(v: unknown): Clip["text"] | undefined {
     size: finite(o.size) ? clamp(o.size, 12, 300) : 64,
     color: typeof o.color === "string" && /^#[0-9a-f]{6}$/i.test(o.color) ? o.color : "#ffffff",
     position: o.position === "top" || o.position === "middle" ? o.position : "bottom",
+    ...(readHighlight(o.highlight) ? { highlight: readHighlight(o.highlight) } : {}),
   };
 }
 
@@ -665,6 +710,7 @@ export function normalizeTimelineOps(timeline: Timeline, input: unknown, makeId:
         if (typeof p.name === "string" && p.name.trim()) patch.name = p.name.trim().slice(0, 40);
         if (typeof p.locked === "boolean") patch.locked = p.locked;
         if (typeof p.off === "boolean") patch.off = p.off;
+        if (typeof p.follow === "boolean") patch.follow = p.follow;
         if (finite(p.volume)) patch.volume = clamp(p.volume, 0, 4);
         const fx = readFx(p.fx);
         if (fx) patch.fx = fx;
@@ -722,7 +768,7 @@ export function normalizeTimelineOps(timeline: Timeline, input: unknown, makeId:
         const keys: Clip["keys"] = {};
         for (const prop of KEY_PROPS) {
           const list = (c.keys as Record<string, unknown> | undefined)?.[prop];
-          if (Array.isArray(list)) keys[prop] = list.flatMap((k: { t?: unknown; v?: unknown }) => (finite(k?.t) && finite(k?.v) ? [{ t: round(clamp(k.t, 0, duration)), v: clamp(k.v, ...KEY_RANGE[prop]) }] : [])).sort((a, b) => a.t - b.t);
+          if (Array.isArray(list)) keys[prop] = list.flatMap((k: { t?: unknown; v?: unknown; ease?: unknown }) => (finite(k?.t) && finite(k?.v) ? [{ t: round(clamp(k.t, 0, duration)), v: clamp(k.v, ...KEY_RANGE[prop]), ...(readEase(k.ease) ? { ease: readEase(k.ease) } : {}) }] : [])).sort((a, b) => a.t - b.t);
         }
         return {
           type: "add_clip",
@@ -746,6 +792,7 @@ export function normalizeTimelineOps(timeline: Timeline, input: unknown, makeId:
             speed: speed === 1 ? undefined : speed,
             color: readGrade(c.color),
             chroma: kind === "video" || kind === "image" ? readChroma(c.chroma) : undefined,
+            blend: kind !== "audio" && kind !== "adjust" && readBlend(c.blend) !== "normal" ? readBlend(c.blend) : undefined,
             text: kind === "text" ? (readText(c.text) ?? fail("文字片段要有 text.content。")) : undefined,
             motion: kind === "video" ? readMotion(c.motion) : undefined,
             nest: kind === "video" && typeof (c.nest as { timelineId?: unknown } | undefined)?.timelineId === "string" ? { timelineId: String((c.nest as { timelineId: string }).timelineId).slice(0, 80), revision: finite((c.nest as { revision?: unknown }).revision) ? Math.round((c.nest as { revision: number }).revision) : 0 } : undefined,
@@ -766,6 +813,15 @@ export function normalizeTimelineOps(timeline: Timeline, input: unknown, makeId:
         const text = readText(p.text);
         if (text) patch.text = text;
         if (media(p.src)) patch.src = media(p.src);
+        // 换素材时服务端会把新素材的长度、有没有声音、从哪开始用、多长一起带上。
+        if (patch.src) {
+          if (finite(p.sourceDuration) && p.sourceDuration > 0) patch.sourceDuration = round(p.sourceDuration);
+          if (typeof p.hasAudio === "boolean") patch.hasAudio = p.hasAudio;
+          if (finite(p.offset) && p.offset >= 0) patch.offset = round(p.offset);
+          if (finite(p.duration) && p.duration >= MIN) patch.duration = round(p.duration);
+        }
+        const blend = readBlend(p.blend);
+        if (blend) patch.blend = blend;
         const color = readGrade(p.color);
         if (color) patch.color = color;
         if (p.chroma === null) patch.chroma = null;
@@ -799,7 +855,8 @@ export function normalizeTimelineOps(timeline: Timeline, input: unknown, makeId:
       case "remove_range": {
         const from = finite(op.from) ? op.from : (timeline.range?.in ?? fail("要写 from 和 to，或者先设好入点和出点。"));
         const to = finite(op.to) ? op.to : (timeline.range?.out ?? fail("要写 from 和 to，或者先设好入点和出点。"));
-        if (to - from < MIN) fail(`要去掉的那段至少 ${MIN} 秒。`);
+        // 合拢空隙时可能只有一两帧，所以这里比片段的最短长度放得宽。
+        if (to - from < 0.02) fail("要去掉的那段至少 0.02 秒。");
         const trackIds = Array.isArray(op.trackIds) ? op.trackIds.filter((x): x is string => typeof x === "string").slice(0, 50) : undefined;
         // 跨过这一段的片段会被切成两半，后一半要一个新编号；最多每个片段一个。
         return { type: "remove_range", from: Math.max(0, round(from)), to: round(to), ripple: op.ripple === true, trackIds, newIds: timeline.clips.map(() => `clip-${makeId()}`) };
@@ -829,7 +886,8 @@ export function normalizeTimelineOps(timeline: Timeline, input: unknown, makeId:
       case "set_key": {
         if (!KEY_PROPS.includes(op.prop as KeyProp)) fail(`prop 只能是 ${KEY_PROPS.join("、")}。`);
         const prop = op.prop as KeyProp;
-        return { type: "set_key", id: id(), prop, t: finite(op.t) ? Math.max(0, round(op.t)) : fail("要写 t（从片段开头算起的秒数）。"), v: op.v === null ? null : finite(op.v) ? clamp(op.v, ...KEY_RANGE[prop]) : fail("要写 v，或者写 null 删掉这一帧。") };
+        const ease = op.ease === "linear" ? "linear" : readEase(op.ease);
+        return { type: "set_key", id: id(), prop, t: finite(op.t) ? Math.max(0, round(op.t)) : fail("要写 t（从片段开头算起的秒数）。"), v: op.v === null ? null : finite(op.v) ? clamp(op.v, ...KEY_RANGE[prop]) : fail("要写 v，或者写 null 删掉这一帧。"), ...(ease ? { ease } : {}) };
       }
       default:
         return fail(`不认识的操作类型“${String(op.type)}”。`);
@@ -885,6 +943,20 @@ export function applyTimelineOps(timeline: Timeline, ops: TimelineOp[], now: str
   };
   const put = (next: Clip) => {
     clips = clips.map((c) => (c.id === next.id ? next : c));
+  };
+  /** 主轨：最下面那条画面轨。 */
+  const mainId = () => mainTrackId({ tracks });
+  /** 跟着主轨的轨（锁住的不动）。 */
+  const followers = () => tracks.filter((t) => t.follow && !t.locked && t.id !== mainId()).map((t) => t.id);
+  /** 主轨上 from 之后的东西整体挪了 by 秒：跟着的轨上从 from 开始的片段一起挪。 */
+  const shiftFollowers = (from: number, by: number) => {
+    if (Math.abs(by) < 1e-6) return;
+    const ids = followers();
+    clips = clips.map((c) => {
+      if (!ids.includes(c.trackId) || c.start < from - 2e-3) return c;
+      if (c.start + by < -1e-6) fail(`跟着主轨的“${c.name}”会被挪到 0 秒之前。`);
+      return { ...c, start: round(Math.max(0, c.start + by)) };
+    });
   };
 
   for (const op of ops) {
@@ -943,18 +1015,32 @@ export function applyTimelineOps(timeline: Timeline, ops: TimelineOp[], now: str
       }
       case "update_clip": {
         const clip = editable(op.id);
-        const { chroma, ...rest } = op.patch;
+        const { chroma, blend, ...rest } = op.patch;
         if (chroma && clip.kind !== "video" && clip.kind !== "image") fail(`“${clip.name}”不是视频或图片，没有可以抠的画面。`);
+        if (blend && (clip.kind === "audio" || clip.kind === "adjust")) fail(`“${clip.name}”没有画面，用不了混合模式。`);
         const next: Clip = { ...clip, ...rest };
         if (chroma === null) delete next.chroma;
         else if (chroma) next.chroma = chroma;
+        if (blend === "normal") delete next.blend;
+        else if (blend) next.blend = blend;
+        if (rest.src && next.sourceDuration && next.offset + sourceUsed(next) > next.sourceDuration + 1e-3) fail(`换上的素材只有 ${next.sourceDuration} 秒，放不下“${clip.name}”这么长。`);
         put(next);
         break;
       }
       case "move_clip": {
         const clip = editable(op.id);
         if (op.trackId && track(op.trackId).locked) fail(`“${track(op.trackId).name}”这条轨锁住了，不能把片段挪上去。`);
-        put({ ...clip, start: op.start, trackId: op.trackId ?? clip.trackId });
+        // 主轨上的片段在本轨挪动：跟着主轨的轨上、落在它这段时间里开始的片段一起挪。
+        if (clip.trackId === mainId() && (!op.trackId || op.trackId === clip.trackId)) {
+          const by = op.start - clip.start;
+          const ids = followers();
+          clips = clips.map((c) => {
+            if (!ids.includes(c.trackId) || c.start < clip.start - 2e-3 || c.start >= clip.start + clip.duration - 2e-3) return c;
+            if (c.start + by < -1e-6) fail(`跟着主轨的“${c.name}”会被挪到 0 秒之前。`);
+            return { ...c, start: round(Math.max(0, c.start + by)) };
+          });
+        }
+        put({ ...clips.find((c) => c.id === clip.id)!, start: op.start, trackId: op.trackId ?? clip.trackId });
         break;
       }
       case "trim_clip": {
@@ -965,11 +1051,13 @@ export function applyTimelineOps(timeline: Timeline, ops: TimelineOp[], now: str
           if (!op.ripple || Math.abs(by) < 1e-6) return;
           clips = clips.map((c) => (c.trackId === clip.trackId && c.id !== clip.id && c.start >= from - 2e-3 ? { ...c, start: round(Math.max(0, c.start + by)) } : c));
         };
+        const onMain = op.ripple && clip.trackId === mainId();
         if (op.edge === "end") {
           const to = Math.min(Math.max(op.to, 0), latestEnd(clip));
           if (to - clip.start < MIN) fail(`“${clip.name}”不能剪到比 ${MIN} 秒还短。`);
           put(withEnd(clip, to));
           shiftAfter(end, to - end);
+          if (onMain) shiftFollowers(end, to - end);
         } else if (op.ripple) {
           // 波纹剪开头：片段留在原地，从素材里更晚（或更早）的地方开始，变短（或变长），后面的跟着挪。
           // 片段不挪位置，所以往回拉只受素材开头的限制，可以“拉到”比 0 秒还早的地方。
@@ -978,6 +1066,7 @@ export function applyTimelineOps(timeline: Timeline, ops: TimelineOp[], now: str
           const trimmed = withStart(clip, to);
           put({ ...trimmed, start: clip.start });
           shiftAfter(end, clip.start - to);
+          if (onMain) shiftFollowers(end, clip.start - to);
         } else {
           // 往前拉开头，最多拉到素材的第 0 秒；图片和文字没有这个限制。
           const to = Math.max(op.to, earliestStart(clip), 0);
@@ -1025,7 +1114,9 @@ export function applyTimelineOps(timeline: Timeline, ops: TimelineOp[], now: str
       case "remove_range": {
         const ids = [...op.newIds];
         const span = op.to - op.from;
-        const targets = tracks.filter((t) => !t.locked && (!op.trackIds || op.trackIds.includes(t.id))).map((t) => t.id);
+        // 只动几条轨、其中有主轨的：跟着主轨的轨也一起去掉这一段。
+        const wanted = op.trackIds && mainId() && op.trackIds.includes(mainId()!) ? [...op.trackIds, ...followers()] : op.trackIds;
+        const targets = tracks.filter((t) => !t.locked && (!wanted || wanted.includes(t.id))).map((t) => t.id);
         if (op.trackIds) for (const tid of op.trackIds) if (track(tid).locked) fail(`“${track(tid).name}”这条轨锁住了，不能从上面去掉内容。`);
         const next: Clip[] = [];
         for (const c of clips) {
@@ -1110,7 +1201,15 @@ export function applyTimelineOps(timeline: Timeline, ops: TimelineOp[], now: str
         if (op.ripple) {
           // 抽掉并合拢：同一条轨上后面的片段往前补上空出来的时间。
           for (const removed of [...gone].sort((a, b) => b.start - a.start)) {
-            clips = clips.map((c) => (c.trackId === removed.trackId && c.start >= removed.start + removed.duration - 1e-6 ? { ...c, start: round(c.start - removed.duration) } : c));
+            const end = removed.start + removed.duration;
+            clips = clips.map((c) => (c.trackId === removed.trackId && c.start >= end - 1e-6 ? { ...c, start: round(c.start - removed.duration) } : c));
+            if (removed.trackId !== mainId()) continue;
+            // 主轨上抽掉的：跟着的轨上整个落在这段时间里的片段一起去掉，后面的一起往前挪；跨过边界的不替你剪，先停下。
+            const ids = followers();
+            const crossing = clips.find((c) => ids.includes(c.trackId) && c.start < end - 2e-3 && c.start + c.duration > removed.start + 2e-3 && !(c.start >= removed.start - 2e-3 && c.start + c.duration <= end + 2e-3));
+            if (crossing) fail(`跟着主轨的“${crossing.name}”跨过了要抽掉的“${removed.name}”的边，合拢会让它错位。先把它剪短，或者让它所在的轨先不跟着主轨。`);
+            clips = clips.filter((c) => !(ids.includes(c.trackId) && c.start >= removed.start - 2e-3 && c.start + c.duration <= end + 2e-3));
+            shiftFollowers(end, -removed.duration);
           }
         }
         break;
@@ -1122,8 +1221,11 @@ export function applyTimelineOps(timeline: Timeline, ops: TimelineOp[], now: str
         } else if (clip.kind === "audio" || clip.kind === "adjust") fail(clip.kind === "audio" ? "声音片段没有画面属性可以做关键帧。音量的变化用音量线（prop 为 volume）或淡入淡出。" : "调整层没有位置和大小，不能做关键帧。");
         if (op.prop === "mask" && clip.mask.shape === "none") fail(`“${clip.name}”还没有蒙版。先给它选一个蒙版形状，再给蒙版大小做关键帧。`);
         if (op.t > clip.duration + 1e-6) fail(`关键帧的时间超出了“${clip.name}”的长度。`);
+        const before = (clip.keys[op.prop] ?? []).find((k) => Math.abs(k.t - op.t) <= 0.02);
         const others = (clip.keys[op.prop] ?? []).filter((k) => Math.abs(k.t - op.t) > 0.02);
-        const next = op.v === null ? others : [...others, { t: op.t, v: op.v }].sort((a, b) => a.t - b.t);
+        // 缓动：这次说了就用这次的（linear 是去掉），没说就保留这一帧原来的。
+        const ease = op.ease === "linear" ? undefined : (op.ease ?? before?.ease);
+        const next = op.v === null ? others : [...others, { t: op.t, v: op.v, ...(ease ? { ease } : {}) }].sort((a, b) => a.t - b.t);
         const keys = { ...clip.keys };
         if (next.length) keys[op.prop] = next;
         else delete keys[op.prop];
@@ -1162,7 +1264,7 @@ function clipKeys(keys: Clip["keys"], shift: number, duration: number): Clip["ke
   for (const prop of KEY_PROPS) {
     const list = keys[prop];
     if (!list?.length) continue;
-    const moved = list.map((k) => ({ t: round(clamp(k.t - shift, 0, duration)), v: k.v }));
+    const moved = list.map((k) => ({ ...k, t: round(clamp(k.t - shift, 0, duration)) }));
     // 收到同一个时间点上的只留最后一个。
     out[prop] = moved.filter((k, i) => i === moved.length - 1 || Math.abs(moved[i + 1]!.t - k.t) > 1e-3);
   }
@@ -1206,6 +1308,41 @@ function clip(value: string, max: number): string {
 }
 
 /** 给助手看的时间线概览。 */
+/** 主轨：最下面那条画面轨（新时间线里叫“主轨”的那条）。 */
+export function mainTrackId(t: Pick<Timeline, "tracks">): string | undefined {
+  return [...t.tracks].reverse().find((x) => x.kind === "video")?.id;
+}
+
+/** 一条轨上的空隙。blocked：跟着主轨的轨在这段时间里有东西，合拢会把它剪掉，所以不合拢。 */
+export interface Gap {
+  trackId: string;
+  from: number;
+  to: number;
+  blocked?: string;
+}
+/** 找一条轨（默认主轨）上的空隙：开头到第一个片段、片段和片段之间。不到一帧（1/24 秒左右）的不算。 */
+export function findGaps(t: Pick<Timeline, "tracks" | "clips">, trackId = mainTrackId(t)): Gap[] {
+  if (!trackId) return [];
+  const mine = t.clips.filter((c) => c.trackId === trackId).sort((a, b) => a.start - b.start);
+  const followers = trackId === mainTrackId(t) ? t.tracks.filter((x) => x.follow && x.id !== trackId).map((x) => x.id) : [];
+  const gaps: Gap[] = [];
+  let at = 0;
+  for (const c of mine) {
+    if (c.start - at > 0.04) {
+      const inside = t.clips.find((x) => followers.includes(x.trackId) && x.start < c.start - 2e-3 && x.start + x.duration > at + 2e-3);
+      gaps.push({ trackId, from: round(at), to: round(c.start), ...(inside ? { blocked: `${t.tracks.find((x) => x.id === inside.trackId)?.name ?? "跟着的轨"}这里有“${inside.name}”` } : {}) });
+    }
+    at = Math.max(at, c.start + c.duration);
+  }
+  return gaps;
+}
+/** 合拢空隙的操作：从后往前，每个空隙一次“抽掉这段并合拢”（只动这条轨和跟着它的轨）。被挡住的跳过。 */
+export function closeGapsOps(t: Pick<Timeline, "tracks" | "clips">, trackId = mainTrackId(t)): { ops: unknown[]; closed: number; skipped: Gap[] } {
+  const gaps = findGaps(t, trackId);
+  const open = gaps.filter((g) => !g.blocked);
+  return { ops: [...open].reverse().map((g) => ({ type: "remove_range", from: g.from, to: g.to, ripple: true, trackIds: [g.trackId] })), closed: open.length, skipped: gaps.filter((g) => g.blocked) };
+}
+
 export function describeTimeline(t: Timeline): string {
   const lines = [`时间线「${t.title}」，${t.width}×${t.height}，${t.fps} 帧每秒，总长 ${timelineDuration(t)} 秒，修订 ${t.revision}。`, "轨道从上到下（画面轨靠上的盖住靠下的）："];
   for (const track of t.tracks) {

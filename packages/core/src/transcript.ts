@@ -9,6 +9,8 @@ export interface Word {
   text: string;
   start: number;
   end: number;
+  /** 谁说的：说话人的编号（比如 "A"），名字在 Transcript.speakers 里。 */
+  speaker?: string;
 }
 
 export interface Transcript {
@@ -19,6 +21,8 @@ export interface Transcript {
   language?: string;
   modelId: string;
   at: string;
+  /** 说话人编号到名字，比如 { A: "主持人", B: "嘉宾" }。 */
+  speakers?: Record<string, string>;
 }
 
 export interface Range {
@@ -28,16 +32,71 @@ export interface Range {
 
 const round = (n: number) => Math.round(n * 1000) / 1000;
 
-/** 读语音识别接口的返回。必须带每个词的起止时间，不然没法对着词剪。 */
+/** 说话人的写法各家不一样（SPEAKER_00、speaker_1、A、0……），统一成 A、B、C。 */
+function speakerKey(raw: unknown, seen: Map<string, string>): string | undefined {
+  if (typeof raw !== "string" && typeof raw !== "number") return undefined;
+  const key = String(raw).trim();
+  if (!key) return undefined;
+  if (!seen.has(key)) seen.set(key, seen.size < 26 ? String.fromCharCode(65 + seen.size) : `S${seen.size + 1}`);
+  return seen.get(key);
+}
+
+/**
+ * 读语音识别接口的返回。必须带每个词的起止时间，不然没法对着词剪。
+ * 能分说话人的接口会在词上（words[].speaker）或段落上（segments[].speaker）写是谁说的，有就带上；没有就不分。
+ */
 export function readTranscription(body: unknown): Word[] {
   const raw = (body as { words?: unknown } | null)?.words;
   if (!Array.isArray(raw) || raw.length === 0) throw new Error("这个模型没有给每个词的时间，做不了文字剪辑。换一个支持词级时间戳的语音识别模型（比如 whisper 系列）。");
-  return raw.flatMap((w: { word?: unknown; text?: unknown; start?: unknown; end?: unknown }): Word[] => {
+  const seen = new Map<string, string>();
+  const segments = ((body as { segments?: unknown }).segments ?? []) as Array<{ start?: unknown; end?: unknown; speaker?: unknown }>;
+  const bySegment = Array.isArray(segments) ? segments.flatMap((seg) => (Number.isFinite(Number(seg?.start)) && Number.isFinite(Number(seg?.end)) && seg?.speaker !== undefined ? [{ start: Number(seg.start), end: Number(seg.end), speaker: seg.speaker }] : [])) : [];
+  return raw.flatMap((w: { word?: unknown; text?: unknown; start?: unknown; end?: unknown; speaker?: unknown }): Word[] => {
     const text = (typeof w?.word === "string" ? w.word : typeof w?.text === "string" ? w.text : "").trim();
     const start = Number(w?.start);
     const end = Number(w?.end);
-    return text && Number.isFinite(start) && Number.isFinite(end) && end > start && start >= 0 ? [{ text, start: round(start), end: round(end) }] : [];
+    if (!(text && Number.isFinite(start) && Number.isFinite(end) && end > start && start >= 0)) return [];
+    const middle = (start + end) / 2;
+    const speaker = speakerKey(w?.speaker ?? bySegment.find((seg) => middle >= seg.start && middle <= seg.end)?.speaker, seen);
+    return [{ text, start: round(start), end: round(end), ...(speaker ? { speaker } : {}) }];
   });
+}
+
+/** 去掉空格和标点、统一大小写，用来按意思找字。 */
+const plain = (s: string) => s.replace(/[\s，。！？、；：,.!?;:…“”"'‘’「」（）()\-—]/g, "").toLowerCase();
+
+/**
+ * 在识别出的词里找一句话：不管它被拆成几个词、中间有没有标点。返回每处匹配从第几个词到第几个词（含）。
+ * 最多 200 处。
+ */
+export function searchWords(words: Array<Pick<Word, "text">>, query: string): Array<{ from: number; to: number }> {
+  const q = plain(query);
+  if (!q) return [];
+  let text = "";
+  const owner: number[] = [];
+  words.forEach((w, i) => {
+    const part = plain(w.text);
+    text += part;
+    for (let k = 0; k < part.length; k += 1) owner.push(i);
+  });
+  const hits: Array<{ from: number; to: number }> = [];
+  let at = text.indexOf(q);
+  while (at >= 0 && hits.length < 200) {
+    hits.push({ from: owner[at]!, to: owner[at + q.length - 1]! });
+    at = text.indexOf(q, at + q.length);
+  }
+  return hits;
+}
+
+/** 一段段连着同一个人说的话：给文字剪辑按说话人分段显示用。 */
+export function speakerRuns(words: Array<Pick<Word, "speaker">>): Array<{ from: number; to: number; speaker?: string }> {
+  const runs: Array<{ from: number; to: number; speaker?: string }> = [];
+  words.forEach((w, i) => {
+    const last = runs[runs.length - 1];
+    if (last && last.speaker === w.speaker) last.to = i;
+    else runs.push({ from: i, to: i, speaker: w.speaker });
+  });
+  return runs;
 }
 
 /** 落在这个片段用到的那段素材里的词。 */
@@ -157,6 +216,55 @@ function stamp(seconds: number): string {
 
 export function toSrt(lines: SubtitleLine[]): string {
   return lines.map((line, i) => `${i + 1}\n${stamp(line.start)} --> ${stamp(line.end)}\n${line.text}\n`).join("\n");
+}
+
+/**
+ * 读 SRT（也认 WebVTT）：时间写成 00:01:02,345 或 00:01:02.345，小时可以省。字幕里的几行用换行连着，
+ * 去掉 <i> 这类标签。时间不对的条目跳过。最多 2000 条。
+ */
+export function parseSrt(text: string): SubtitleLine[] {
+  const time = (s: string): number | null => {
+    const m = /^(?:(\d+):)?(\d{1,2}):(\d{1,2})[,.](\d{1,3})$/.exec(s.trim());
+    if (!m) return null;
+    return round(Number(m[1] ?? 0) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(m[4]!.padEnd(3, "0")) / 1000);
+  };
+  const lines: SubtitleLine[] = [];
+  for (const block of text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split(/\n\s*\n/)) {
+    const rows = block.split("\n").map((r) => r.trim()).filter(Boolean);
+    const at = rows.findIndex((r) => r.includes("-->"));
+    if (at < 0) continue;
+    const [a, b] = rows[at]!.split("-->").map((x) => x.trim().split(/\s+/)[0]!);
+    const start = time(a ?? "");
+    const end = time(b ?? "");
+    const content = rows.slice(at + 1).join("\n").replace(/<[^>]+>/g, "").trim();
+    if (start === null || end === null || end <= start || !content) continue;
+    lines.push({ text: content.slice(0, 200), start, end });
+    if (lines.length >= 2000) break;
+  }
+  return lines.sort((x, y) => x.start - y.start);
+}
+
+/**
+ * 卡拉 OK 字幕：一行里每个词一步，这一步从这个词开始到下一个词开始（最后一个到行尾），
+ * chars 是这一步要高亮到第几个字（含这个词）。
+ */
+export function karaokeSteps(words: Array<Pick<Word, "text" | "start" | "end">>): Array<{ start: number; end: number; chars: number; text: string }> {
+  const strip = (s: string) => s.replace(/[，。！？、；：,.!?;:…“”"]/g, "");
+  const cjk = (s: string) => /[㐀-鿿]/.test(s);
+  let text = "";
+  const marks: number[] = [];
+  for (const w of words) {
+    const part = strip(w.text);
+    if (text && part && !cjk(text.slice(-1)) && !cjk(part[0]!)) text += " ";
+    text += part;
+    marks.push(text.length);
+  }
+  return words.map((w, i) => ({ start: w.start, end: i + 1 < words.length ? words[i + 1]!.start : w.end, chars: marks[i]!, text }));
+}
+
+/** 大字弹出：每次只出一小块（最多 maxChars 个字，遇到标点或停顿就断），一块一块蹦出来。 */
+export function popChunks(words: Array<Pick<Word, "text" | "start" | "end">>, maxChars = 6, maxGap = 0.4): SubtitleLine[] {
+  return subtitleLines(words as Word[], maxChars, maxGap);
 }
 
 /** 从长内容里挑出来的一段，可以单独做成短片。时间是素材里的时间。 */

@@ -301,10 +301,12 @@ export class TimelineManager {
   }
 
   /** 把一个文件放上时间线。不说放哪条轨就按类型挑第一条没锁的，接在末尾。 */
-  async addMedia(timelineId: string, input: { src: string; name?: string; trackId?: string; start?: number; duration?: number }): Promise<Timeline> {
+  /** 放一段素材上时间线。offset 是从素材的第几秒开始用（源素材监视器里设的入点），duration 是用多长。 */
+  async addMedia(timelineId: string, input: { src: string; name?: string; trackId?: string; start?: number; duration?: number; offset?: number }): Promise<Timeline> {
     const info = await this.probe(input.src);
     if (info.kind !== "image" && !info.seconds) throw new RequestError("读不出这个文件有多长。装上 ffmpeg 后再试，或者换成 MP4。");
-    return this.apply(timelineId, [{ type: "add_clip", kind: info.kind, src: input.src, name: input.name, trackId: input.trackId, start: input.start, duration: input.duration, sourceDuration: info.seconds ?? undefined, hasAudio: info.hasAudio }]);
+    const offset = info.kind !== "image" && typeof input.offset === "number" && input.offset > 0 ? Math.min(input.offset, Math.max(0, info.seconds! - 0.1)) : undefined;
+    return this.apply(timelineId, [{ type: "add_clip", kind: info.kind, src: input.src, name: input.name, trackId: input.trackId, start: input.start, duration: input.duration, offset, sourceDuration: info.seconds ?? undefined, hasAudio: info.hasAudio }]);
   }
 
   /**

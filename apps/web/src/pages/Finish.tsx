@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router";
 import {
   GRADE_KEYS,
@@ -20,6 +20,10 @@ import {
   NO_GRADE,
   findFillers,
   findPauses,
+  karaokeSteps,
+  parseSrt,
+  popChunks,
+  searchWords,
   isGraded,
   speedOf,
   subtitleLines,
@@ -114,6 +118,44 @@ function StageBody({ timeline, timelines, state, onPick, children, below }: { ti
 
 /* ───────────────────────── 文字剪辑 ───────────────────────── */
 
+type CaptionStyle = "plain" | "karaoke" | "pop";
+const CAPTION_STYLES: Array<{ value: CaptionStyle; label: string; hint: string }> = [
+  { value: "plain", label: "普通字幕", hint: "一行一行，放在下面" },
+  { value: "karaoke", label: "卡拉 OK", hint: "整行显示，说到哪个词哪个词变黄" },
+  { value: "pop", label: "大字弹出", hint: "每次几个大字，一块一块蹦到画面中间" },
+];
+
+/**
+ * 卡拉 OK 和大字弹出的字幕：每一块是一个文字片段（在浏览器里画成透明图）。卡拉 OK 每个词一块，高亮到这个词；
+ * 大字弹出每块几个字、放在中间、用缩放的关键帧蹦出来（缓出）。
+ */
+async function styledCaptionOps(style: Exclude<CaptionStyle, "plain">, words: Array<{ piece: Clip; words: Word[] }>, width: number, height: number): Promise<unknown[]> {
+  const narrow = width < height;
+  type Item = { text: string; start: number; end: number; chars?: number };
+  const items: Item[] = [];
+  for (const { piece, words: list } of words) {
+    if (style === "karaoke") {
+      for (const line of subtitleLines(list, narrow ? 11 : 16)) {
+        const inLine = list.filter((w) => w.start >= line.start - 1e-3 && w.end <= line.end + 1e-3);
+        for (const step of karaokeSteps(inLine)) items.push({ text: step.text, start: toTimeline(piece, step.start), end: toTimeline(piece, step.end), chars: step.chars });
+      }
+    } else for (const chunk of popChunks(list, narrow ? 5 : 6)) items.push({ text: chunk.text, start: toTimeline(piece, chunk.start), end: toTimeline(piece, chunk.end) });
+  }
+  if (items.length > 400) throw new Error(`这样要做 ${items.length} 块字幕，太多了（最多 400）。先把片子切短，或者换成普通字幕。`);
+  const trackId = `v-sub-${Math.random().toString(36).slice(2, 8)}`;
+  const ops: unknown[] = [{ type: "add_track", kind: "video", id: trackId, name: style === "karaoke" ? "字幕 · 卡拉 OK" : "字幕 · 大字" }];
+  const size = Math.round(Math.min(width, height) / (style === "pop" ? 10 : 22));
+  for (const [i, item] of items.entries()) {
+    const text = { content: item.text, size, color: "#ffffff", position: style === "pop" ? ("middle" as const) : ("bottom" as const), ...(item.chars !== undefined ? { highlight: { chars: item.chars, color: "#ffd84d" } } : {}) };
+    const saved = await upload(await renderText(text, width, height));
+    const end = Math.min(item.end, items[i + 1]?.start ?? Infinity);
+    const duration = Math.max(0.2, Math.round((end - item.start) * 1000) / 1000);
+    const pop = style === "pop" ? { keys: { scale: [{ t: 0, v: 0.6, ease: "out" }, { t: Math.min(0.12, duration / 2), v: 1.08, ease: "inout" }, { t: Math.min(0.22, duration), v: 1 }] } } : {};
+    ops.push({ type: "add_clip", kind: "text", src: saved.url, trackId, start: item.start, duration, name: item.text.slice(0, 12), text, ...pop });
+  }
+  return ops;
+}
+
 /** 字幕行变成时间线操作：一条新的“字幕”轨，每行在浏览器里画成一张透明图再传上去。 */
 async function subtitleOps(lines: Array<{ text: string; start: number; end: number }>, width: number, height: number): Promise<unknown[]> {
   if (lines.length > 200) throw new Error("字幕超过 200 行了。先把片子切短一点再加。");
@@ -164,6 +206,13 @@ function TranscriptPanel({ timeline, state, play }: { timeline: Timeline; state:
   const [anchor, setAnchor] = useState<number | null>(null);
   const [minPause, setMinPause] = useState(0.8);
   const [highlights, setHighlights] = useState<Highlight[] | null>(null);
+  const [query, setQuery] = useState("");
+  const [hitAt, setHitAt] = useState(0);
+  const [style, setStyle] = useState<CaptionStyle>("plain");
+  const [montageRatio, setMontageRatio] = useState("same");
+  const [montage, setMontage] = useState<Timeline | null>(null);
+  const srtInput = useRef<HTMLInputElement>(null);
+  const navigate = useNavigate();
   const action = useAction();
   const busy = src ? state.transcribing.includes(src) : false;
   useEffect(() => {
@@ -181,6 +230,19 @@ function TranscriptPanel({ timeline, state, play }: { timeline: Timeline; state:
   const words: Array<Word & { piece: Clip }> = transcript ? pieces.flatMap((piece) => wordsInClip(piece, transcript.words).map((w) => ({ ...w, piece }))) : [];
   const fillers = new Set(findFillers(words));
   const pauses = pieces.flatMap((piece) => findPauses(words.filter((w) => w.piece === piece), minPause).map((p) => ({ ...p, piece })));
+  // 搜一句话：命中的词标出来，上一处、下一处跳过去。
+  const hits = query.trim() ? searchWords(words, query) : [];
+  const hitWords = new Set(hits.flatMap((h) => Array.from({ length: h.to - h.from + 1 }, (_, k) => h.from + k)));
+  const current = hits.length ? hits[((hitAt % hits.length) + hits.length) % hits.length]! : null;
+  const goHit = (step: number) => {
+    if (!hits.length) return;
+    const next = (((hitAt + step) % hits.length) + hits.length) % hits.length;
+    setHitAt(next);
+    const word = words[hits[next]!.from]!;
+    play.seek(toTimeline(word.piece, word.start));
+  };
+  const speakers = transcript?.speakers ?? {};
+  const speakerName = (key?: string) => (key ? (speakers[key] ?? `说话人 ${key}`) : "");
   const sourceTime = (piece: Clip) => (play.time >= piece.start && play.time < piece.start + piece.duration ? piece.offset + (play.time - piece.start) * speedOf(piece) : -1);
   const longest = [...pieces].sort((a, b) => b.duration - a.duration)[0]!;
 
@@ -215,7 +277,22 @@ function TranscriptPanel({ timeline, state, play }: { timeline: Timeline; state:
   const lines = pieces.flatMap((piece) => subtitleLines(words.filter((w) => w.piece === piece)).map((l) => ({ text: l.text, start: toTimeline(piece, l.start), end: toTimeline(piece, l.end) })));
   const addSubtitles = () =>
     action.run(async () => {
-      await call("POST", `/api/timelines/${timeline.id}/ops`, { ops: await subtitleOps(lines, timeline.width, timeline.height) });
+      const ops = style === "plain" ? await subtitleOps(lines, timeline.width, timeline.height) : await styledCaptionOps(style, pieces.map((piece) => ({ piece, words: words.filter((w) => w.piece === piece) })), timeline.width, timeline.height);
+      await call("POST", `/api/timelines/${timeline.id}/ops`, { ops });
+    });
+  /** 导入 SRT：按 SRT 里的时间（从时间线开头算）加一条字幕轨。 */
+  const importSrt = (file: File) =>
+    action.run(async () => {
+      const parsed = parseSrt(await file.text());
+      if (!parsed.length) throw new Error("这个文件里没有读出字幕。要 SRT 或 WebVTT 格式，时间写成 00:00:01,000 --> 00:00:02,500。");
+      await call("POST", `/api/timelines/${timeline.id}/ops`, { ops: await subtitleOps(parsed, timeline.width, timeline.height) });
+    });
+  /** 把选中的词标成某个说话人。 */
+  const assignSpeaker = (speaker: string) =>
+    action.run(async () => {
+      const chosen = [...picked].map((i) => words[i]!).filter(Boolean);
+      if (!chosen.length || !transcript) return;
+      await call("PATCH", `/api/transcripts/${transcript.id}`, { assign: { from: Math.min(...chosen.map((w) => w.start)), to: Math.max(...chosen.map((w) => w.end)), speaker } });
     });
   const downloadSrt = () => {
     const link = document.createElement("a");
@@ -254,6 +331,22 @@ function TranscriptPanel({ timeline, state, play }: { timeline: Timeline; state:
         )}
       </div>
 
+      <div className="row">
+        <button type="button" className="btn sm" disabled={action.busy} title="把一个 SRT（或 WebVTT）文件按里面的时间加成一条字幕轨，从时间线开头算" onClick={() => srtInput.current?.click()}>
+          导入 SRT
+        </button>
+        <input
+          ref={srtInput}
+          type="file"
+          accept=".srt,.vtt,text/plain"
+          hidden
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = "";
+            if (file) void importSrt(file);
+          }}
+        />
+      </div>
       {models.length === 0 && (
         <div className="notice warn">
           还没有能做语音识别的模型。去<Link to="/settings/models">模型与接口</Link>接一个带词级时间戳的（名字里通常有 whisper 或 transcribe）。这一步不在本机做，声音会发给你接的那个服务。
@@ -276,6 +369,19 @@ function TranscriptPanel({ timeline, state, play }: { timeline: Timeline; state:
 
       {transcript && (
         <>
+          <div className="row">
+            <input className="input" style={{ flex: 1, minWidth: 140 }} aria-label="找一句话" placeholder="找一句话，比如：炉子点不着" value={query} onChange={(e) => (setQuery(e.target.value), setHitAt(0))} onKeyDown={(e) => e.key === "Enter" && goHit(e.shiftKey ? -1 : 1)} />
+            <span className="meta">{query.trim() ? (hits.length ? `${(((hitAt % hits.length) + hits.length) % hits.length) + 1} / ${hits.length} 处` : "没找到") : ""}</span>
+            <button type="button" className="btn sm" disabled={!hits.length} onClick={() => goHit(-1)}>
+              上一处
+            </button>
+            <button type="button" className="btn sm" disabled={!hits.length} onClick={() => goHit(1)}>
+              下一处
+            </button>
+            <button type="button" className="btn quiet sm" disabled={!hits.length} title="把找到的这些都选中，可以一起剪掉" onClick={() => setPicked(new Set(hitWords))}>
+              全选中
+            </button>
+          </div>
           <div className="row">
             <button type="button" className="btn primary sm" disabled={picked.size === 0 || action.busy} onClick={() => void cut(ranges())}>
               剪掉选中的 <Num>{picked.size}</Num> 个词
@@ -304,6 +410,29 @@ function TranscriptPanel({ timeline, state, play }: { timeline: Timeline; state:
             </button>
           </div>
           <p className="meta">点一个词选中它并跳到那一刻，按住 Shift 再点是连选。剪掉以后后面的内容往前合拢，剪错了点“撤销”。</p>
+          <details>
+            <summary>说话人{Object.keys(speakers).length ? `（${Object.keys(speakers).length} 个）` : ""}</summary>
+            <div className="stack" style={{ gap: 6, marginTop: 6 }}>
+              <span className="meta">
+                {Object.keys(speakers).length ? "识别时分好的说话人，名字可以改。" : "这次识别没有分说话人（要识别接口同时给出词的时间和说话人才能自动分）。"}
+                选中几个词，再点下面的字母，就把这一段标成那个人说的。
+              </span>
+              {Object.entries(speakers).map(([key, name]) => (
+                <label key={key} className="row" style={{ flexWrap: "nowrap" }}>
+                  <span className="tag">{key}</span>
+                  <input className="input" defaultValue={name} key={name} aria-label={`说话人 ${key} 的名字`} onBlur={(e) => e.target.value.trim() && e.target.value !== name && void action.run(() => call("PATCH", `/api/transcripts/${transcript.id}`, { names: { [key]: e.target.value } }))} />
+                </label>
+              ))}
+              <div className="row">
+                <span className="meta">选中的 {picked.size} 个词是</span>
+                {[...new Set([...Object.keys(speakers), ..."ABCD".split("")])].slice(0, 6).map((key) => (
+                  <button key={key} type="button" className="btn sm" disabled={!picked.size || action.busy} onClick={() => void assignSpeaker(key)}>
+                    {speakers[key] ?? key}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </details>
           <div className="words" aria-label="识别出的文字">
             {words.length === 0 && <span className="muted">时间线上用到的这段素材里没有识别出话。</span>}
             {words.map((word, i) => {
@@ -311,14 +440,24 @@ function TranscriptPanel({ timeline, state, play }: { timeline: Timeline; state:
               const joined = before && before.piece !== word.piece;
               const gap = before && !joined ? word.start - before.end : 0;
               const here = sourceTime(word.piece);
+              const turn = word.speaker && word.speaker !== before?.speaker;
+              const isHit = hitWords.has(i);
+              const isCurrent = !!current && i >= current.from && i <= current.to;
               return (
-                <span key={`${word.start}-${i}`}>
+                <Fragment key={`${word.start}-${i}`}>
+                  {turn && (
+                    <span className="speaker">
+                      {speakerName(word.speaker)} <Num>{fmt(toTimeline(word.piece, word.start))}</Num>
+                    </span>
+                  )}
+                  <span>
                   {joined && <span className="pause" title="这里剪过一刀">｜</span>}
                   {gap >= minPause && <span className="pause" title={`停了 ${gap.toFixed(1)} 秒`}>{`· ${gap.toFixed(1)}s ·`}</span>}
-                  <button type="button" className={`word${picked.has(i) ? " cut" : ""}${fillers.has(word) ? " filler" : ""}${here >= word.start && here < word.end ? " now" : ""}`} aria-pressed={picked.has(i)} onClick={(e) => toggle(i, e.shiftKey)}>
+                  <button type="button" className={`word${picked.has(i) ? " cut" : ""}${fillers.has(word) ? " filler" : ""}${here >= word.start && here < word.end ? " now" : ""}${isHit ? " hit" : ""}${isCurrent ? " current" : ""}`} aria-pressed={picked.has(i)} onClick={(e) => toggle(i, e.shiftKey)}>
                     {word.text}
                   </button>
-                </span>
+                  </span>
+                </Fragment>
               );
             })}
           </div>
@@ -329,12 +468,14 @@ function TranscriptPanel({ timeline, state, play }: { timeline: Timeline; state:
             <span className="meta">
               按停顿和标点断成 <Num>{lines.length}</Num> 行。加到时间线上是一条新的“字幕”轨，每行是一个文字片段，可以单独改。
             </span>
+            <Seg label="字幕样式" value={style} onChange={setStyle} small options={CAPTION_STYLES.map((c) => ({ value: c.value, label: c.label, title: c.hint }))} />
+            <span className="meta">{CAPTION_STYLES.find((c) => c.value === style)!.hint}。{style !== "plain" && "每一块都是一个文字片段，加上去以后可以单独改。"}</span>
             <div className="row">
               <button type="button" className="btn sm" disabled={lines.length === 0 || action.busy} onClick={() => void addSubtitles()}>
-                {action.busy ? "正在处理…" : "加到时间线"}
+                {action.busy ? "正在处理…" : "生成字幕，加到时间线"}
               </button>
               <button type="button" className="btn sm" disabled={lines.length === 0} onClick={downloadSrt}>
-                下载 SRT 文件
+                导出 SRT
               </button>
             </div>
           </div>
@@ -346,6 +487,33 @@ function TranscriptPanel({ timeline, state, play }: { timeline: Timeline; state:
             <button type="button" className="btn sm" disabled={action.busy || lines.length < 4} onClick={() => void action.run(async () => setHighlights(await call<Highlight[]>("POST", `/api/timelines/${timeline.id}/highlights`, { clipId: longest.id })))}>
               {action.busy ? "正在处理…" : "挑几段出来"}
             </button>
+            {highlights && highlights.length >= 2 && (
+              <div className="row">
+                <Seg label="混剪的画幅" value={montageRatio} onChange={setMontageRatio} small options={[{ value: "same", label: "和原来一样" }, { value: "9:16", label: "竖屏 9:16" }]} />
+                <button type="button" className="btn primary sm" disabled={action.busy} title="这几段按先后接成一条新时间线，这一条不动" onClick={() => void action.run(async () => setMontage(await call<Timeline>("POST", `/api/timelines/${timeline.id}/montage`, { clipId: longest.id, ratio: montageRatio, picks: highlights.map((h) => ({ from: h.from, to: h.to })) })))}>
+                  只要高光，混剪成一条（{highlights.length} 段）
+                </button>
+              </div>
+            )}
+            {montage && (
+              <div className="row between" style={{ padding: "6px 10px", borderRadius: 8, background: "var(--surface)" }}>
+                <span className="name">{montage.title}</span>
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => {
+                    try {
+                      localStorage.setItem("super-media.timeline", montage.id);
+                    } catch {
+                      // 记不住就让剪辑页自己挑最新的那条。
+                    }
+                    navigate("/edit");
+                  }}
+                >
+                  去剪辑里看
+                </button>
+              </div>
+            )}
             {highlights?.map((h) => (
               <article key={h.from} className="stack" style={{ padding: 10, borderRadius: 10, background: "var(--surface)" }}>
                 <div className="row between">

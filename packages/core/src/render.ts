@@ -34,17 +34,20 @@ export interface RenderPlan {
 
 const n = (value: number) => String(Math.round(value * 1000) / 1000);
 
+/** 两帧之间的一段：a.v 到 b.v，按 a 的缓动走。 */
+function segment(a: Keyframe, b: Keyframe, T: string): string {
+  const u = `(${T}-${n(a.t)})/${n(Math.max(0.001, b.t - a.t))}`;
+  const e = a.ease === "in" ? `(${u})*(${u})` : a.ease === "out" ? `(1-(1-(${u}))*(1-(${u})))` : a.ease === "inout" ? `(${u})*(${u})*(3-2*(${u}))` : u;
+  return `${n(a.v)}+(${n(b.v - a.v)})*${e}`;
+}
+
 /** 把一组关键帧写成 ffmpeg 表达式。T 是代表“片段里的第几秒”的那段表达式。 */
 export function keyExpr(keys: Keyframe[] | undefined, fallback: number, T: string): string {
   if (!keys?.length) return n(fallback);
   if (keys.length === 1) return n(keys[0]!.v);
   // 帧多的时候（比如跟踪出来的）按二分排成一棵树：每个像素、每一帧只比几次，不是从头比到尾。
   if (keys.length > 6) {
-    const lerp = (i: number) => {
-      const a = keys[i - 1]!;
-      const b = keys[i]!;
-      return `${n(a.v)}+(${n(b.v - a.v)})*(${T}-${n(a.t)})/${n(Math.max(0.001, b.t - a.t))}`;
-    };
+    const lerp = (i: number) => segment(keys[i - 1]!, keys[i]!, T);
     // 第 lo 到 hi 段（第 i 段在 keys[i-1] 和 keys[i] 之间）。
     const tree = (lo: number, hi: number): string => {
       if (lo === hi) return lerp(lo);
@@ -57,8 +60,7 @@ export function keyExpr(keys: Keyframe[] | undefined, fallback: number, T: strin
   for (let i = keys.length - 1; i >= 1; i -= 1) {
     const a = keys[i - 1]!;
     const b = keys[i]!;
-    const span = Math.max(0.001, b.t - a.t);
-    expr = `if(lt(${T},${n(b.t)}),${n(a.v)}+(${n(b.v - a.v)})*(${T}-${n(a.t)})/${n(span)},${expr})`;
+    expr = `if(lt(${T},${n(b.t)}),${segment(a, b, T)},${expr})`;
   }
   return `if(lt(${T},${n(keys[0]!.t)}),${n(keys[0]!.v)},${expr})`;
 }
@@ -181,7 +183,24 @@ export function renderPlan(timeline: Timeline, resolve: (src: string) => string,
     const T = `(t-${n(clip.start)})`;
     const x = `(W-w)/2+W*(${keyExpr(clip.keys.x, 0, T)})`;
     const y = `(H-h)/2+H*(${keyExpr(clip.keys.y, 0, T)})`;
-    pictures.push(`[${base}][v${index}]overlay=x='${x}':y='${y}':eval=frame:eof_action=pass:enable='between(t,${n(start)},${n(clip.start + clip.duration)})'[b${index}]`);
+    const enable = `enable='between(t,${n(start)},${n(clip.start + clip.duration)})'`;
+    if (clip.blend && clip.blend !== "normal") {
+      // 混合模式：先把这个画面摆到一块全透明的整幅画布上，和下面已经叠好的画面按模式混一遍（只混颜色），
+      // 再用这个画面自己的透明度（蒙版、不透明度、抠像都在里面）把混好的结果盖回去。没盖到的地方还是下面的画面。
+      const mode = { multiply: "multiply", screen: "screen", overlay: "overlay", lighten: "lighten", darken: "darken", add: "addition" }[clip.blend];
+      const k = (label: string) => `[m${index}_${label}]`;
+      pictures.push(
+        `color=c=black@0:s=${W}x${H}:r=${fps}:d=${n(duration)},format=rgba${k("cv")}`,
+        `${k("cv")}[v${index}]overlay=x='${x}':y='${y}':eval=frame:eof_action=pass:format=auto,split=2${k("l1")}${k("l2")}`,
+        `${k("l2")}alphaextract${k("la")}`,
+        `[${base}]split=2${k("b1")}${k("b2")}`,
+        `${k("b1")}format=gbrp${k("bx")}`,
+        `${k("l1")}format=gbrp${k("lx")}`,
+        `${k("bx")}${k("lx")}blend=all_mode=${mode},format=rgba${k("mx")}`,
+        `${k("mx")}${k("la")}alphamerge${k("ma")}`,
+        `${k("b2")}${k("ma")}overlay=eof_action=pass:${enable}[b${index}]`,
+      );
+    } else pictures.push(`[${base}][v${index}]overlay=x='${x}':y='${y}':eval=frame:eof_action=pass:${enable}[b${index}]`);
     base = `b${index}`;
 
     if (clip.kind === "video" && clip.hasAudio && clip.volume > 0) {
