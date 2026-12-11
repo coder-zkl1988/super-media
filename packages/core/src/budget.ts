@@ -47,3 +47,14 @@ export function spentInMonth(tasks: Array<{ status: string; cost: number | null;
   }
   return Math.round(total * 100) / 100;
 }
+
+/** 今天（按这台电脑的日期）花了多少。没成功、取消的不算，导入旧工程带进来的不算。 */
+export function spentOnDay(tasks: Array<{ status: string; cost: number | null; finishedAt?: string; imported?: boolean }>, now: Date): number {
+  const day = (d: Date) => `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+  const today = day(now);
+  let total = 0;
+  for (const t of tasks) {
+    if (t.status === "succeeded" && t.cost !== null && !t.imported && t.finishedAt && day(new Date(t.finishedAt)) === today) total += t.cost;
+  }
+  return Math.round(total * 100) / 100;
+}

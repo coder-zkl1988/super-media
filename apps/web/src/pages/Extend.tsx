@@ -13,6 +13,7 @@ interface Storage {
   groups: Array<{ id: string; label: string; count: number; bytes: number }>;
   orphans: { count: number; bytes: number };
   exports: { count: number; bytes: number };
+  disk: { free: number; total: number } | null;
 }
 
 /** 设置 → 扩展与存储：让外面的智能体连进来、能扩展的地方、占了多少磁盘。 */
@@ -116,7 +117,7 @@ function StoragePanel() {
   useEffect(() => {
     void load();
   }, [state?.exports.length, state?.tasks.length]); // eslint-disable-line react-hooks/exhaustive-deps
-  const clean = (what: "orphans" | "exports") =>
+  const clean = (what: "orphans" | "exports" | "proxies") =>
     action.run(async () => {
       const result = await call<{ removed: number; bytes: number }>("POST", "/api/storage/clean", { what });
       setDone(`删了 ${result.removed} 个文件，腾出 ${size(result.bytes)}。`);
@@ -130,7 +131,9 @@ function StoragePanel() {
           <div className="measure" style={{ gridTemplateColumns: "1fr" }}>
             <div>
               <Num className="big">{size(report.total.bytes)}</Num>
-              <span className="meta">{report.total.count} 个媒体文件</span>
+              <span className="meta">
+                {report.total.count} 个媒体文件{report.disk ? ` · 磁盘还剩 ${size(report.disk.free)}` : ""}
+              </span>
             </div>
           </div>
           {report.groups.map((g) => (
@@ -148,6 +151,13 @@ function StoragePanel() {
           </span>
           <button type="button" className="btn sm" style={{ alignSelf: "flex-start" }} disabled={action.busy || report.orphans.count === 0} onClick={() => void clean("orphans")}>
             删掉这 {report.orphans.count} 个
+          </button>
+          <span className="name">剪辑用的轻量副本</span>
+          <span className="meta">
+            {report.groups.find((g) => g.id === "proxy")?.count ?? 0} 个，{size(report.groups.find((g) => g.id === "proxy")?.bytes ?? 0)}。清掉以后剪辑预览用原片，可能卡一点；要的时候在时间线上再做一份。导出一直用原片，不受影响。
+          </span>
+          <button type="button" className="btn sm" style={{ alignSelf: "flex-start" }} disabled={action.busy || !report.groups.find((g) => g.id === "proxy")?.count} onClick={() => void clean("proxies")}>
+            清掉轻量副本
           </button>
           <span className="name">导出的成片</span>
           <span className="meta">

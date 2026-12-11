@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
-import { ASSET_KIND_LABEL, WRITING_KINDS, estimateCost, gate, selectModel, type AssetKind, type ModelRecord, type Task, type Timeline } from "@super-media/core";
+import { ASSET_KIND_LABEL, AUTONOMY_LABEL, WRITING_KINDS, estimateCost, gate, queueAhead, selectModel, type AssetKind, type ModelRecord, type Task, type Timeline } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState } from "../api";
 import { PromptLibrary } from "../prompts";
 import { Helper as Assist, LookPicks, ModeSwitch } from "../pickers";
@@ -39,7 +39,7 @@ export function QuickGenerate() {
         <Recent tasks={tasks} />
       </div>
       <aside className="col side">
-        <ActiveTasks tasks={tasks} />
+        <ActiveTasks tasks={tasks} queue={state.tasks} />
         <Spend state={state} />
         <Helper state={state} />
       </aside>
@@ -305,11 +305,11 @@ function FromHand() {
         <Drop title="拖进一段视频" does="按文字剪、切成短片" accept="video/*,audio/*" busy={action.busy} onFile={(f) => void take("talk", f)} />
         <Drop title="拖进一张图" does="重绘、扩图、换光" accept="image/png,image/jpeg,image/webp" busy={action.busy} onFile={(f) => void take("image", f)} />
         <Drop title="拖进一段参考片" does="拆开它的节奏照着做" accept="video/*" busy={action.busy || !state.ffmpeg.available} onFile={(f) => void take("reference", f)} hint={state.ffmpeg.available ? "视频链接读不了，先把参考片存到电脑上" : "要先装 ffmpeg"} />
-        <div className="starter-card off" aria-disabled="true">
+        <Link className="starter-card" to="/edit/motion?part=page">
           <span className="name">贴网址或设计稿</span>
           <span className="meta">做成产品介绍</span>
-          <span className="tag">还没做（第 37 阶段）</span>
-        </div>
+          <span className="meta">只读网页上的文字，不跑它的代码；设计稿先发布成网页</span>
+        </Link>
       </div>
       {step && <span className="meta">{step}</span>}
       <ErrorNote error={action.error} />
@@ -695,7 +695,8 @@ function SaveAsset({ task }: { task: Task }) {
   );
 }
 
-function ActiveTasks({ tasks }: { tasks: Task[] }) {
+/** queue：所有项目的任务。排队是全程序一起排的，前面有几个要按全部的算。 */
+function ActiveTasks({ tasks, queue }: { tasks: Task[]; queue: Task[] }) {
   const active = tasks.filter((t) => t.status === "running" || t.status === "queued" || t.status === "awaiting_approval");
   return (
     <section className="card">
@@ -715,7 +716,7 @@ function ActiveTasks({ tasks }: { tasks: Task[] }) {
               <span className="name" style={{ flex: 1 }}>{task.request.prompt.slice(0, 18)}</span>
               <StatusTag task={task} />
             </div>
-            <span className="meta">{task.gateReason ?? task.step ?? "等前面的任务跑完"}</span>
+            <span className="meta">{task.gateReason ?? task.step ?? (task.status === "queued" ? (queueAhead(queue, task) ? `前面还有 ${queueAhead(queue, task)} 个` : "排在最前面，有空位就开始") : "正在做")}</span>
           </div>
         ))
       )}
@@ -748,27 +749,43 @@ function Spend({ state }: { state: AppState }) {
   );
 }
 
+/** 设计稿的“谁在帮你”：助手和放手程度，加上每一类现在接了几个模型。 */
 function Helper({ state }: { state: AppState }) {
   const by = (category: string) => state.models.filter((m) => m.category === category && m.enabled);
-  const chat = by("chat");
-  const image = by("image");
+  const assistant = state.models.find((m) => m.id === state.assistantModelId);
   const line = (ok: boolean, text: string) => (
     <div className="row" style={{ gap: 8 }}>
       <span className={`dot${ok ? "" : " warn"}`} aria-hidden="true" />
       <span className="muted">{text}</span>
     </div>
   );
+  const kinds: Array<[string, string, string]> = [
+    ["image", "图片", "出图"],
+    ["video", "视频", "做视频"],
+    ["speech", "配音", "配音和识别"],
+    ["music", "音乐", "配乐和音效"],
+  ];
   return (
     <section className="card">
       <div className="card-head">
-        <h2>现在接了什么</h2>
+        <h2>谁在帮你</h2>
         <Link to="/settings/models" className="btn sm">
           管理
         </Link>
       </div>
-      {line(image.length > 0, image.length ? `图片模型 ${image.length} 个` : "没有图片模型")}
-      {line(chat.length > 0, chat.length ? `对话模型 ${chat.length} 个，负责把提示词写细` : "没有对话模型，提示词不会改写")}
-      {line(false, "视频、配音、音乐：第 4 阶段接入")}
+      <div className="row between">
+        <span className="muted">
+          {assistant ? `助手 ${assistant.name}` : "还没有能用的助手"} · {AUTONOMY_LABEL[state.settings.autonomy]}
+        </span>
+        <Link to="/settings/agents" className="meta">
+          换
+        </Link>
+      </div>
+      {kinds.map(([category, label, does]) => {
+        const n = by(category).length;
+        return <span key={category}>{line(n > 0, n ? `${label}模型 ${n} 个` : `没接${label}模型，${does}用不了`)}</span>;
+      })}
+      {line(by("chat").length > 0, by("chat").length ? `对话模型 ${by("chat").length} 个，负责把提示词写细` : "没有对话模型，提示词不会改写")}
     </section>
   );
 }
