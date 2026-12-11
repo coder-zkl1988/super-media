@@ -142,6 +142,17 @@ export interface ImageToolParams {
   strength?: number;
   /** 打光的色温。 */
   tone?: "warm" | "neutral" | "cool";
+  /** 打光时拖的光源位置：x 是左右（−1 最左，1 最右），y 是上下（−1 最上，1 最下），都是 0 就是正面。 */
+  light?: { x: number; y: number };
+}
+
+/** 光源位置写成一句话：从哪边来、高低。 */
+export function lightPhrase(light: { x: number; y: number }): string {
+  const x = Math.max(-1, Math.min(1, light.x));
+  const y = Math.max(-1, Math.min(1, light.y));
+  const side = x < -0.66 ? "the far left" : x < -0.2 ? "the front left" : x > 0.66 ? "the far right" : x > 0.2 ? "the front right" : "straight in front";
+  const height = y < -0.5 ? "high above" : y < -0.15 ? "slightly above" : y > 0.5 ? "low, from below" : y > 0.15 ? "slightly below eye level" : "at eye level";
+  return `the main light coming from ${side}, ${height}`;
 }
 
 /** 把工具和参数写成发给改图模型的提示词。写不出来（缺必填项）时抛出说明。 */
@@ -166,7 +177,8 @@ export function imageToolPrompt(tool: ImageTool, params: ImageToolParams): strin
     case "relight": {
       const strength = params.strength === undefined ? "" : params.strength >= 70 ? " The effect is strong and dramatic." : params.strength <= 35 ? " The effect is subtle." : "";
       const tone = params.tone === "warm" ? " Warm colour temperature." : params.tone === "cool" ? " Cool colour temperature." : "";
-      return `Relight the scene with ${preset!.phrase}.${strength}${tone} Change only the lighting and the shadows it casts. ${KEEP}${extra}`;
+      const from = params.light ? ` Place ${lightPhrase(params.light)}; shadows fall on the opposite side.` : "";
+      return `Relight the scene with ${preset!.phrase}.${from}${strength}${tone} Change only the lighting and the shadows it casts. ${KEEP}${extra}`;
     }
     case "expression":
       return `Change the person's facial expression to ${preset!.phrase}. Keep the same person: identical face shape, features, hair, clothing, pose and lighting. ${KEEP}${extra}`;
@@ -191,4 +203,27 @@ export function imageToolPrompt(tool: ImageTool, params: ImageToolParams): strin
     default:
       throw new Error(`“${tool.label}”不是靠模型做的。`);
   }
+}
+
+/**
+ * 一张图改过的版本：往上找它是从哪张图改来的（一直找到原图），往下找拿它改出来的。
+ * 靠的是改图任务记着的“改的是哪张”（edit.source），所以只认在本程序里改出来的。
+ */
+export function imageVersions(tasks: Array<{ status: string; createdAt: string; outputs: Array<{ url: string }>; request: { edit?: { tool: string; source: string } } }>, url: string): Array<{ url: string; label: string; at?: string; current: boolean }> {
+  const made = (u: string) => tasks.find((t) => t.outputs.some((o) => o.url === u));
+  const label = (tool: string | undefined) => (tool ? (imageTool(tool)?.label ?? (tool === "reference" ? "参考生成" : tool === "copy-look" ? "复刻妆造" : tool)) : "原图");
+  const chain: Array<{ url: string; label: string; at?: string; current: boolean }> = [];
+  const seen = new Set<string>();
+  let cursor: string | undefined = url;
+  while (cursor && !seen.has(cursor)) {
+    seen.add(cursor);
+    const task = made(cursor);
+    chain.unshift({ url: cursor, label: task?.request.edit ? label(task.request.edit.tool) : "原图", at: task?.createdAt, current: cursor === url });
+    cursor = task?.request.edit?.source;
+  }
+  const children = tasks
+    .filter((t) => t.status === "succeeded" && t.request.edit?.source === url)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    .flatMap((t) => t.outputs.filter((o) => !seen.has(o.url)).map((o) => ({ url: o.url, label: `${label(t.request.edit!.tool)}（之后改的）`, at: t.createdAt, current: false })));
+  return [...chain, ...children];
 }

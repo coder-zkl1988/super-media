@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { Link, useSearchParams } from "react-router";
-import { CAMERA_MOVES, CANVAS_BACKGROUNDS, NODE_TYPE_LABEL, SHOT_SIZES, composeNode, insertMention, mentionAt, mentionChoices, copyNodes, parentsOf, type CanvasClip, storyboardMembers, linkProblem, type CanvasDoc, type CanvasNode, type CanvasNodeType, type ChatSession, type Task } from "@super-media/core";
+import { ASSET_KIND_LABEL, CAMERA_MOVES, CANVAS_BACKGROUNDS, NODE_TYPE_LABEL, SHOT_SIZES, SIZE_SPREAD, composeNode, referenceHint, sizeSpreadOps, upstreamIds, insertMention, mentionAt, mentionChoices, copyNodes, parentsOf, type CanvasClip, storyboardMembers, linkProblem, type CanvasDoc, type CanvasNode, type CanvasNodeType, type ChatSession, type Task } from "@super-media/core";
 import { call, upload, useAction, useApp, type AppState } from "../api";
 import { Helper } from "../pickers";
 import { ErrorNote, Icon, Media, Num, Seg, StatusTag, Sticker } from "../ui";
@@ -84,7 +84,7 @@ function Board({ doc, docs, state, onPick, onCreate }: { doc: CanvasDoc; docs: C
   const [selected, setSelected] = useState<string[]>([]);
   const [drag, setDrag] = useState<{ ids: string[]; dx: number; dy: number } | null>(null);
   const [link, setLink] = useState<{ from: string; x: number; y: number } | null>(null);
-  const [side, setSide] = useState<"props" | "assistant">("props");
+  const [side, setSide] = useState<"props" | "assistant" | "history">("props");
   /** 框选模式：开着的时候在空白处拖是画框选节点，不是平移。按住 Shift 拖也一样。 */
   const [marqueeMode, setMarqueeMode] = useState(false);
   const [marquee, setMarquee] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
@@ -374,6 +374,10 @@ function Board({ doc, docs, state, onPick, onCreate }: { doc: CanvasDoc; docs: C
           />
         </div>
         <span className="meta">剧本节点可以把一段文字拆成一个分镜组。</span>
+        <Shelf state={state} projectId={doc.projectId} onAdd={(src, title) => {
+          const c = centre();
+          void ops([{ type: "add_node", nodeType: "image", title, src, x: Math.round(c.x - 140), y: Math.round(c.y - 150) }]);
+        }} />
         <ShotBridge doc={doc} state={state} />
         <CanvasMenu doc={doc} />
       </aside>
@@ -438,6 +442,16 @@ function Board({ doc, docs, state, onPick, onCreate }: { doc: CanvasDoc; docs: C
             if (e.ctrlKey || e.metaKey) zoom(view.k - e.deltaY * 0.002);
             else setView((v) => ({ ...v, x: v.x - e.deltaX, y: v.y - e.deltaY }));
           }}
+          // 从左边的素材栏拖过来：在放下的地方加一个图片节点。
+          onDragOver={(e) => e.dataTransfer.types.includes(SHELF_TYPE) && e.preventDefault()}
+          onDrop={(e) => {
+            const raw = e.dataTransfer.getData(SHELF_TYPE);
+            if (!raw) return;
+            e.preventDefault();
+            const item = JSON.parse(raw) as { src: string; title: string };
+            const at = toWorld(e.clientX, e.clientY);
+            void ops([{ type: "add_node", nodeType: "image", title: item.title, src: item.src, x: Math.round(at.x - 140), y: Math.round(at.y - 40) }]);
+          }}
         >
           <div className="world" style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.k})` }}>
             <svg className="edges" aria-hidden="true">
@@ -477,11 +491,17 @@ function Board({ doc, docs, state, onPick, onCreate }: { doc: CanvasDoc; docs: C
           options={[
             { value: "props", label: selected.length ? `属性 ${selected.length}` : "属性" },
             { value: "assistant", label: "助手" },
+            { value: "history", label: "历史" },
           ]}
         />
-        {side === "props" ? (
+        {side === "history" ? (
+          <History doc={doc} state={state} onPlace={(src, title, kind) => {
+            const c = centre();
+            void ops([{ type: "add_node", nodeType: kind, title, src, x: Math.round(c.x - 140), y: Math.round(c.y - 150) }]);
+          }} />
+        ) : side === "props" ? (
           single ? (
-            <Inspector key={single.id} node={single} doc={doc} state={state} ops={ops} />
+            <Inspector key={single.id} node={single} doc={doc} state={state} ops={ops} onTalk={() => setSide("assistant")} />
           ) : (
             <p className="muted">{selected.length > 1 ? `选中了 ${selected.length} 个节点。可以一起拖、分组或删除；按住 Shift 点节点可以加选。` : "点一个节点看它的属性。按住 Shift 点可以多选。"}</p>
           )
@@ -719,7 +739,7 @@ function NodeText({ node, ops }: { node: CanvasNode; ops: Ops }) {
   );
 }
 
-function Inspector({ node, doc, state, ops }: { node: CanvasNode; doc: CanvasDoc; state: AppState; ops: Ops }) {
+function Inspector({ node, doc, state, ops, onTalk }: { node: CanvasNode; doc: CanvasDoc; state: AppState; ops: Ops; onTalk: () => void }) {
   const [title, setTitle] = useState(node.title);
   const [prompt, setPrompt] = useState(node.prompt ?? "");
   useEffect(() => setTitle(node.title), [node.title]);
@@ -969,8 +989,29 @@ function Inspector({ node, doc, state, ops }: { node: CanvasNode; doc: CanvasDoc
               用图片工具处理
             </Link>
           )}
+          {image && node.type === "image" && (
+            <button
+              type="button"
+              className="btn sm"
+              title={`在右边建一个分镜组：${SIZE_SPREAD.map((s) => `${s.title} ${s.ratio}`).join("、")}，都拿这张图当参考，可以整组执行`}
+              onClick={() => void ops(sizeSpreadOps(doc, node.id, () => Math.random().toString(36).slice(2, 8)))}
+            >
+              尺寸延展
+            </button>
+          )}
         </div>
       )}
+      {node.type === "image" && !node.src && composed && composed.images.length > 0 && (
+        <div className="field">
+          <label htmlFor={`n-strength-${node.id}`}>
+            参考强度 <Num>{(node.strength ?? 0.6).toFixed(1)}</Num>
+            {node.strength === undefined ? "（没设，按模型默认）" : ""}
+          </label>
+          <input id={`n-strength-${node.id}`} type="range" min={0.1} max={1} step={0.1} value={node.strength ?? 0.6} onChange={(e) => patch({ strength: Number(e.target.value) })} />
+          <span className="meta">上游的“{composed.images[0]!.title}”当参考。接口没有参考强度这个参数，会写成一句话加在提示词后面：{referenceHint(node.strength ?? 0.6)}</span>
+        </div>
+      )}
+      {(node.type === "image" || node.type === "video" || node.type === "audio" || node.type === "text") && <TalkToNode node={node} doc={doc} state={state} onSent={onTalk} />}
       <ErrorNote error={action.error} />
 
       {task && task.kind === "image" && task.outputs.length > 1 && (
@@ -1276,6 +1317,138 @@ function CanvasMenu({ doc }: { doc: CanvasDoc }) {
       >
         删除这张画布
       </button>
+      <ErrorNote error={action.error} />
+    </div>
+  );
+}
+
+const SHELF_TYPE = "application/x-super-media-shelf";
+
+/** 左边的素材栏：这个项目生成过的图和带图的资产，点一下或拖到画布上就是一个图片节点。 */
+function Shelf({ state, projectId, onAdd }: { state: AppState; projectId: string; onAdd: (src: string, title: string) => void }) {
+  const [tab, setTab] = useState<"results" | "assets">("results");
+  const [query, setQuery] = useState("");
+  const q = query.trim().toLowerCase();
+  const results = state.tasks
+    .filter((t) => t.kind === "image" && t.status === "succeeded" && t.projectId === projectId)
+    .flatMap((t) => t.outputs.map((o, i) => ({ key: `${t.id}-${i}`, src: o.url, title: t.request.prompt.slice(0, 16) || "生成的图", hint: t.request.prompt })))
+    .filter((r) => !q || r.hint.toLowerCase().includes(q))
+    .slice(0, 24);
+  const assets = state.assets
+    .filter((a) => !a.deletedAt && a.images[0] && (a.projectId === null || a.projectId === projectId))
+    .filter((a) => !q || `${a.name} ${a.description} ${a.tags.join(" ")}`.toLowerCase().includes(q))
+    .map((a) => ({ key: a.id, src: a.images[0]!, title: a.name, hint: `${ASSET_KIND_LABEL[a.kind]} · ${a.name}` }))
+    .slice(0, 24);
+  const list = tab === "results" ? results : assets;
+  return (
+    <div className="stack" style={{ gap: 6 }}>
+      <div className="hr" />
+      <Seg
+        label="素材栏"
+        value={tab}
+        onChange={setTab}
+        small
+        options={[
+          { value: "results", label: "生成结果" },
+          { value: "assets", label: "资产" },
+        ]}
+      />
+      <input className="input sm" style={{ width: "100%" }} aria-label="搜素材" placeholder="搜提示词或名字" value={query} onChange={(e) => setQuery(e.target.value)} />
+      <div className="shelf">
+        {list.map((item) => (
+          <button
+            key={item.key}
+            type="button"
+            draggable
+            title={`${item.hint}（拖到画布上，或者点一下放在中间）`}
+            onDragStart={(e) => e.dataTransfer.setData(SHELF_TYPE, JSON.stringify({ src: item.src, title: item.title }))}
+            onClick={() => onAdd(item.src, item.title)}
+          >
+            <img src={item.src} alt={item.title} loading="lazy" />
+          </button>
+        ))}
+      </div>
+      {list.length === 0 && <span className="meta">{tab === "results" ? "这个项目还没有生成过图。" : "还没有带图的资产。"}</span>}
+      <span className="meta">拖到画布上继续用。</span>
+    </div>
+  );
+}
+
+/** 对这个节点说一句话：交给助手，只许它改这个节点和它的上游。 */
+function TalkToNode({ node, doc, state, onSent }: { node: CanvasNode; doc: CanvasDoc; state: AppState; onSent: () => void }) {
+  const [said, setSaid] = useState("");
+  const action = useAction();
+  const upstream = upstreamIds(doc, node.id).length;
+  if (!state.assistantModelId) return null;
+  const send = () =>
+    action.run(async () => {
+      const session = state.chats.find((c) => c.canvasId === doc.id) ?? (await call<ChatSession>("POST", "/api/chats", { projectId: doc.projectId, canvasId: doc.id }));
+      await call("POST", `/api/chats/${session.id}/messages`, { text: said, nodeId: node.id });
+      setSaid("");
+      onSent();
+    });
+  return (
+    <form
+      className="stack"
+      style={{ gap: 4 }}
+      onSubmit={(e) => {
+        e.preventDefault();
+        void send();
+      }}
+    >
+      <label htmlFor={`talk-${node.id}`} className="meta">
+        对这个节点说（只改它{upstream ? `和它上游的 ${upstream} 个节点` : ""}，别的不动）
+      </label>
+      <div className="row" style={{ gap: 6 }}>
+        <input id={`talk-${node.id}`} className="input sm" style={{ flex: 1 }} placeholder="比如：背景换成黄昏，主体别动" value={said} onChange={(e) => setSaid(e.target.value)} />
+        <button type="submit" className="btn sm" disabled={!said.trim() || action.busy}>
+          说
+        </button>
+      </div>
+      <ErrorNote error={action.error} />
+    </form>
+  );
+}
+
+/** 历史：这张画布上生成过的东西，能放回画布、照原样再来一次。 */
+function History({ doc, state, onPlace }: { doc: CanvasDoc; state: AppState; onPlace: (src: string, title: string, kind: "image" | "video" | "audio") => void }) {
+  const action = useAction();
+  const done = state.tasks.filter((t) => t.canvasId === doc.id).slice(0, 30);
+  if (done.length === 0) return <p className="muted">这张画布上还没有生成过东西。</p>;
+  return (
+    <div className="stack" style={{ gap: 10 }}>
+      <span className="meta">这张画布上生成过的，最近的在前面。节点删了这里也还在。</span>
+      {done.map((t) => {
+        const node = doc.nodes.find((n) => n.id === t.nodeId);
+        const out = t.outputs[(t.pick ?? 1) - 1] ?? t.outputs[0];
+        const kind = t.kind === "video" ? "video" : t.kind === "image" ? "image" : "audio";
+        return (
+          <article key={t.id} className="history-item">
+            {out && t.kind === "image" ? <img src={out.url} alt="" loading="lazy" /> : out ? <Media output={out} alt={t.request.prompt} /> : <div className="shot empty slim">{t.step ?? (t.status === "failed" ? "没成功" : t.status)}</div>}
+            <div className="stack" style={{ gap: 2, minWidth: 0 }}>
+              <span className="row" style={{ gap: 4 }}>
+                <StatusTag task={t} />
+                <span className="meta">{node ? `在“${node.title}”上` : "节点已经删了"}</span>
+              </span>
+              <span className="meta" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={t.request.prompt}>
+                {t.request.prompt}
+              </span>
+              <span className="row" style={{ gap: 4 }}>
+                {out && (t.kind === "image" || t.kind === "video" || t.kind === "speech" || t.kind === "music") && (
+                  <button type="button" className="btn sm" onClick={() => onPlace(out.url, `历史 · ${t.request.prompt.slice(0, 10)}`, kind)}>
+                    放回画布
+                  </button>
+                )}
+                {t.kind !== "voice" && (
+                  <button type="button" className="btn quiet sm" disabled={action.busy} title={node ? "照原样再来一次，结果回到那个节点" : "照原样再来一次"} onClick={() => void action.run(() => call("POST", `/api/tasks/${t.id}/again`))}>
+                    重试
+                  </button>
+                )}
+              </span>
+            </div>
+          </article>
+        );
+      })}
       <ErrorNote error={action.error} />
     </div>
   );

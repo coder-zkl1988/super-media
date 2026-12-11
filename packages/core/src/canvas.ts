@@ -65,6 +65,8 @@ export interface CanvasNode {
   /** 镜头卡是从哪个剧本的哪个镜头带过来的。有这两项，画布上出的图和视频才能写回镜头表。 */
   scriptId?: string;
   shotId?: string;
+  /** 图片节点拿上游的图当参考时，参考强度（0.1 到 1）。只是写进提示词的一句话，见 referenceHint。 */
+  strength?: number;
 }
 
 export interface CanvasEdge {
@@ -94,7 +96,7 @@ export interface CanvasDoc {
   updatedAt: string;
 }
 
-type NodePatch = Partial<Pick<CanvasNode, "title" | "w" | "h" | "text" | "prompt" | "ratio" | "count" | "modelId" | "taskId" | "pick" | "src" | "storyboard" | "order" | "seconds" | "audioKind" | "voice" | "shotSize" | "camera" | "line" | "scriptId" | "shotId">>;
+type NodePatch = Partial<Pick<CanvasNode, "title" | "w" | "h" | "text" | "prompt" | "ratio" | "count" | "modelId" | "taskId" | "pick" | "src" | "storyboard" | "order" | "seconds" | "audioKind" | "voice" | "shotSize" | "camera" | "line" | "scriptId" | "shotId" | "strength">>;
 
 export type CanvasOp =
   | { type: "add_node"; node: CanvasNode }
@@ -122,7 +124,7 @@ const SIZE: Record<CanvasNodeType, { w: number; h: number }> = {
 };
 const PAD = 20;
 const PAD_TOP = 48;
-const PATCH_KEYS = ["title", "w", "h", "text", "prompt", "ratio", "count", "modelId", "taskId", "pick", "src", "storyboard", "order", "seconds", "audioKind", "voice", "shotSize", "camera", "line", "scriptId", "shotId"] as const;
+const PATCH_KEYS = ["title", "w", "h", "text", "prompt", "ratio", "count", "modelId", "taskId", "pick", "src", "storyboard", "order", "seconds", "audioKind", "voice", "shotSize", "camera", "line", "scriptId", "shotId", "strength"] as const;
 
 export function emptyCanvas(id: string, projectId: string, title: string, now: string): CanvasDoc {
   return { id, projectId, title, revision: 0, nodes: [], edges: [], createdAt: now, updatedAt: now };
@@ -160,6 +162,8 @@ function readPatch(input: unknown): NodePatch {
     if (value === undefined) continue;
     if (key === "w" || key === "h") {
       if (finite(value)) patch[key] = Math.max(80, Math.min(4000, value));
+    } else if (key === "strength") {
+      if (finite(value)) patch.strength = Math.round(Math.max(0.1, Math.min(1, value)) * 10) / 10;
     } else if (key === "count" || key === "pick" || key === "order" || key === "seconds") {
       if (finite(value)) patch[key] = Math.max(1, Math.round(value));
     } else if (key === "audioKind") {
@@ -629,4 +633,94 @@ export function mentionChoices(doc: CanvasDoc, nodeId: string, query = ""): Canv
 export function insertMention(text: string, start: number, caret: number, title: string): { text: string; caret: number } {
   const piece = `@${title} `;
   return { text: text.slice(0, start) + piece + text.slice(caret).replace(/^ /, ""), caret: start + piece.length };
+}
+
+// ---- 第 33 阶段：参考强度、对节点说话、尺寸延展 ----
+
+/**
+ * 参考强度写成发给改图模型的一句话。OpenAI 兼容的改图接口没有“参考强度”这个参数，
+ * 所以只能靠话：强的要求照着参考图的样子，弱的只借配色和光感。模型照不照办看模型。
+ */
+export function referenceHint(strength: number | undefined): string {
+  if (strength === undefined) return "";
+  if (strength >= 0.8) return "Follow the reference image closely: keep its subject, composition, palette, lighting and style.";
+  if (strength >= 0.5) return "Use the reference image as a guide for style, palette and lighting; the composition may change.";
+  if (strength >= 0.3) return "Take only loose inspiration from the reference image's palette and mood; everything else follows the text.";
+  return "Barely use the reference image: borrow at most its overall colour feel.";
+}
+
+/** 一个节点的全部上游（沿着连线往回走，不含它自己）。 */
+export function upstreamIds(doc: CanvasDoc, id: string): string[] {
+  const seen = new Set<string>();
+  const walk = (to: string) => {
+    for (const edge of doc.edges) {
+      if (edge.to === to && !seen.has(edge.from)) {
+        seen.add(edge.from);
+        walk(edge.from);
+      }
+    }
+  };
+  walk(id);
+  seen.delete(id);
+  return [...seen];
+}
+
+/**
+ * 计划里动了范围以外的哪些节点。新加的节点（这一批里 add_node 的）不算；
+ * 改、删、挪、连到范围外已有的节点都算。用在“对这个节点说”：只许改它和它的上游。
+ */
+export function opsOutsideScope(ops: CanvasOp[], scope: string[]): string[] {
+  const allowed = new Set(scope);
+  for (const op of ops) if (op.type === "add_node") allowed.add(op.node.id);
+  const bad = new Set<string>();
+  const check = (id: string | undefined) => {
+    if (id && !allowed.has(id)) bad.add(id);
+  };
+  for (const op of ops) {
+    if (op.type === "update_node") check(op.id);
+    else if (op.type === "move_nodes") op.items.forEach((i) => check(i.id));
+    else if (op.type === "delete_nodes") op.ids.forEach(check);
+    else if (op.type === "connect") (check(op.edge.from), check(op.edge.to));
+    else if (op.type === "disconnect") (check(op.from), check(op.to));
+    else if (op.type === "group" || op.type === "set_group") op.ids.forEach(check);
+    else if (op.type === "ungroup") check(op.id);
+  }
+  return [...bad];
+}
+
+/** “尺寸延展”出的几种尺寸。 */
+export const SIZE_SPREAD: Array<{ title: string; ratio: string; use: string }> = [
+  { title: "方图", ratio: "1:1", use: "信息流方图" },
+  { title: "竖版", ratio: "9:16", use: "竖屏短视频封面、开屏" },
+  { title: "横幅", ratio: "16:9", use: "横版视频封面、网页横幅" },
+  { title: "封面", ratio: "3:4", use: "图文笔记封面" },
+];
+
+/**
+ * 尺寸延展：在一张图片节点右边新建一个分镜组，里面每种尺寸一个图片节点，都连到这张图（拿它当参考），
+ * 按序号整组执行。提示词要求主体、配色、风格不变，按新比例重新安排构图。
+ */
+export function sizeSpreadOps(doc: CanvasDoc, sourceId: string, makeId: () => string): unknown[] {
+  const source = doc.nodes.find((n) => n.id === sourceId);
+  if (!source || source.type !== "image") throw new CanvasError("尺寸延展要从一个图片节点开始。");
+  const ids = SIZE_SPREAD.map(() => `image-${makeId()}`);
+  const groupId = `group-${makeId()}`;
+  // 放在画布上所有节点的下面，一排四个，不压着已有的节点。
+  const y = Math.max(...doc.nodes.map((n) => n.y + n.h)) + 120;
+  return [
+    ...SIZE_SPREAD.map((s, i) => ({
+      type: "add_node",
+      nodeType: "image",
+      id: ids[i],
+      title: `${s.title} ${s.ratio}`,
+      ratio: s.ratio,
+      count: 1,
+      strength: 0.9,
+      prompt: `把参考图延展成 ${s.ratio}（${s.use}）：主体、配色、光感和风格不变，按新的比例重新安排构图，边上需要的地方补上画面，不要加字。`,
+      x: source.x + i * 310,
+      y,
+    })),
+    ...ids.map((id) => ({ type: "connect", from: sourceId, to: id })),
+    { type: "group", id: groupId, ids, title: "尺寸延展", storyboard: true },
+  ];
 }

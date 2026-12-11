@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { opsOutsideScope, upstreamIds } from "@super-media/core";
 import {
   AGENT_TOOLS,
   ASSET_KIND_LABEL,
@@ -108,9 +109,20 @@ export class ChatManager {
     return parts.length ? `\n（这一轮的参考：${parts.join("；")}。生成时照这个用。）` : "";
   }
 
-  send(id: string, text: string, selected: string[] = [], refs: { first?: string; last?: string; assetIds?: string[] } = {}): ChatSession {
+  send(id: string, text: string, selected: string[] = [], refs: { first?: string; last?: string; assetIds?: string[] } = {}, nodeId?: string): ChatSession {
     const session = this.find(id);
-    const said = text.trim() ? text.trim() + this.refsLine(this.find(id), refs) : "";
+    // “对这个节点说”：只许改它和它的上游。话里说清楚，提交计划时再查一遍。
+    let scope: string[] | undefined;
+    let scoped = "";
+    if (nodeId) {
+      const doc = session.canvasId ? this.store.data.canvases.find((c) => c.id === session.canvasId) : undefined;
+      const node = doc?.nodes.find((n) => n.id === nodeId);
+      if (!doc || !node) throw new RequestError("找不到这个节点。");
+      scope = [node.id, ...upstreamIds(doc, node.id)];
+      selected = scope;
+      scoped = `\n（这句话是对“${node.title}”说的：只改它和它的上游节点（${scope.length - 1} 个），别的节点不要动，可以加新节点。）`;
+    }
+    const said = text.trim() ? text.trim() + this.refsLine(this.find(id), refs) + scoped : "";
     if (!said) throw new RequestError("先说点什么。");
     if (session.running) throw new RequestError("助手还在干上一件事，等它做完或者先点停止。");
     const model = this.requireModel();
@@ -124,6 +136,7 @@ export class ChatManager {
       }
     }
     session.selected = selected;
+    session.scope = scope;
     this.push(session, { role: "user", text: said });
     this.start(session, model);
     return session;
@@ -465,6 +478,10 @@ export class ChatManager {
           const doc = this.canvases.find(session.canvasId);
           const ops = this.canvases.prepare(session.canvasId, args.ops);
           const run = Array.isArray(args.run) ? args.run.filter((id): id is string => typeof id === "string") : [];
+          if (session.scope) {
+            const outside = [...new Set([...opsOutsideScope(ops, session.scope), ...run.filter((id) => !session.scope!.includes(id) && !ops.some((o) => o.type === "add_node" && o.node.id === id))])];
+            if (outside.length) return void this.pushTool(session, call, args, `这次只许改选中的节点和它的上游，计划里动到了 ${outside.map((id) => doc.nodes.find((n) => n.id === id)?.title ?? id).join("、")}，没有提交。改成只动范围里的节点再提一次。`);
+          }
           const proposal: CanvasProposal = { summary: str("summary"), lines: describeOps(doc, ops), ops, run, status: "pending" };
           if (this.store.data.settings.autonomy === "free") {
             const item = this.pushTool(session, call, args, "正在执行…", { proposal });

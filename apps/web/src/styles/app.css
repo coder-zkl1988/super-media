@@ -622,3 +622,35 @@ textarea.input.raw-edit { height: 180px; padding: 8px 10px; font-family: ui-mono
 .sub-panel { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 10px; background: var(--surface); }
 .sub-panel summary { cursor: pointer; }
 .audio-hit { display: flex; flex-direction: column; gap: 4px; padding: 8px 0; border-top: 1px solid var(--divider); }
+
+/* 第 33 阶段：画布的素材栏和历史、图片的光源和版本、资产列表、角色视角 */
+.shelf { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; max-height: 220px; overflow-y: auto; }
+.shelf button { padding: 0; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); cursor: grab; overflow: hidden; }
+.shelf img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; }
+.history-item { display: grid; grid-template-columns: 72px 1fr; gap: 8px; align-items: start; }
+.history-item > img, .history-item > .shot { width: 72px; height: 72px; object-fit: cover; border-radius: 6px; background: var(--surface); }
+.light-pad { position: relative; width: 100%; max-width: 280px; aspect-ratio: 16 / 10; border-radius: 8px; background-size: cover; background-position: center; background-color: var(--surface-2); cursor: crosshair; touch-action: none; box-shadow: inset 0 0 0 1px var(--line); }
+.light-pad:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.light-pad .sun { position: absolute; width: 22px; height: 22px; margin: -11px 0 0 -11px; border-radius: 999px; background: radial-gradient(circle, #fff7d6 0 35%, #ffc53d 36% 60%, transparent 61%); box-shadow: 0 0 18px 6px rgba(255, 197, 61, 0.55); pointer-events: none; }
+.compare { position: relative; overflow: hidden; border-radius: 8px; background: var(--stage); }
+.compare img { display: block; width: 100%; }
+.compare img + img { position: absolute; inset: 0; height: 100%; object-fit: cover; }
+.compare-line { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: #fff; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.3); pointer-events: none; }
+.version-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(88px, 1fr)); gap: 6px; }
+.version-list button { display: flex; flex-direction: column; gap: 2px; padding: 3px; border: 2px solid transparent; border-radius: 8px; background: var(--surface); text-align: left; font: inherit; cursor: pointer; }
+.version-list button.on { border-color: var(--ink); }
+.version-list img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 5px; }
+.asset-cell { position: relative; display: flex; }
+.asset-cell > .asset { flex: 1; min-width: 0; }
+.asset-check { position: absolute; z-index: 1; top: 8px; left: 8px; width: 18px; height: 18px; accent-color: var(--ink); }
+.asset-list { display: flex; flex-direction: column; background: var(--card); border-radius: 12px; border: 1px solid var(--border); }
+.asset-row { display: flex; align-items: center; gap: 8px; padding: 0 10px; border-bottom: 1px solid var(--divider); }
+.asset-row.on { background: var(--surface); }
+.asset-row-main { flex: 1; min-width: 0; display: grid; grid-template-columns: 36px minmax(80px, 2fr) auto 64px minmax(60px, 1fr) 100px 48px; align-items: center; gap: 10px; padding: 6px 0; border: none; background: none; font: inherit; text-align: left; cursor: pointer; }
+.asset-row-main img, .asset-row-main video, .asset-row-main .thumb-none { width: 36px; height: 36px; border-radius: 6px; object-fit: cover; background: var(--surface-2); }
+@media (max-width: 720px) { .asset-row-main { grid-template-columns: 36px 1fr auto; } .asset-row-main > :nth-child(n + 4) { display: none; } }
+.views-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 10px; }
+.view-cell { margin: 0; display: flex; flex-direction: column; gap: 4px; }
+.view-cell > .view-empty { width: 100%; aspect-ratio: 3 / 4; border: 1px dashed var(--border); border-radius: 8px; display: grid; place-items: center; color: var(--text-2); font-size: 12px; }
+.part-dot { display: inline-block; width: 5px; height: 5px; margin-left: 5px; border-radius: 50%; background: currentColor; vertical-align: middle; opacity: 0.6; }
+.view-cell > img { width: 100%; aspect-ratio: 3 / 4; object-fit: cover; border-radius: 8px; background: var(--stage); }
