@@ -5,6 +5,7 @@ import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  DEFAULT_BRAND,
   TimelineError,
   applyTimelineOps,
   emptyTimeline,
@@ -319,7 +320,14 @@ export class TimelineManager {
       const clip = video?.outputs[(video.pick ?? 1) - 1] ?? video?.outputs[0];
       const still = keyframe?.outputs[(keyframe.pick ?? 1) - 1] ?? keyframe?.outputs[0];
       let length = 0;
-      if (clip) {
+      if (shot.kind === "motion") {
+        // 动效块镜头：用渲染好的那段带透明通道的视频，记着是哪个块、什么参数，之后在“动效”里还能改。
+        if (shot.motion?.url && shot.motion.seconds) {
+          length = shot.motion.seconds;
+          const brand = this.store.data.projects.find((p) => p.id === script.projectId)?.brand ?? DEFAULT_BRAND;
+          ops.push({ type: "add_clip", kind: "video", src: shot.motion.url, name, trackId: "v1", sourceDuration: length, hasAudio: false, motion: { block: shot.motion.block, params: shot.motion.params, brand } });
+        } else skipped += 1;
+      } else if (clip) {
         const info = await this.probe(clip.url);
         length = info.seconds ?? shot.seconds;
         ops.push({ type: "add_clip", kind: "video", src: clip.url, name, trackId: "v1", sourceDuration: length, hasAudio: info.hasAudio });

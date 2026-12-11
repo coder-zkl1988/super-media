@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   StoryError,
   assembleSystemPrompt,
@@ -21,6 +22,20 @@ import {
   speakerOf,
   readLooks,
   splitScene,
+  addVersion,
+  applySuggestion,
+  continuityMessages,
+  continuityRules,
+  nextEpisode,
+  readContinuity,
+  readDraft,
+  readEpisode,
+  readMotionParams,
+  readSuggestions,
+  suggestMessages,
+  writeMessages,
+  MOTION_BLOCKS,
+  type WriteHow,
   SHOT_SIZES,
   CAMERA_MOVES,
   type Asset,
@@ -53,6 +68,8 @@ const id = () => randomUUID().slice(0, 8);
 export class StoryManager {
   /** 正在审的关键帧任务，避免同一张图审两遍。 */
   private reviewing = new Set<string>();
+  /** 每份剧本能撤销的几步（划场、拆并、接受改动、恢复版本、代写）。只在内存里，程序重开就没了。 */
+  private history = new Map<string, Array<{ label: string; text: string; scenes: Script["scenes"]; shots: Script["shots"] }>>();
 
   constructor(
     private store: Store,
@@ -75,20 +92,31 @@ export class StoryManager {
     return script;
   }
 
-  create(projectId: string, title: string, text: string): Script {
+  /** 新建一份剧本。episode 为 true 时当成这个项目的下一集。 */
+  create(projectId: string, title: string, text: string, episode = false): Script {
     if (!this.store.data.projects.some((p) => p.id === projectId)) throw new RequestError("找不到这个项目。");
     const now = new Date().toISOString();
-    const count = this.store.data.scripts.filter((s) => s.projectId === projectId).length;
-    const script: Script = { id: id(), projectId, title: title.trim().slice(0, 80) || `剧本 ${count + 1}`, text: text.slice(0, 200_000), scenes: [], objects: [], shots: [], ratio: "16:9", stale: false, createdAt: now, updatedAt: now };
+    const mine = this.store.data.scripts.filter((s) => s.projectId === projectId);
+    const number = episode ? nextEpisode(mine) : undefined;
+    const ratio = this.store.data.projects.find((p) => p.id === projectId)?.defaults?.ratio ?? "16:9";
+    const script: Script = { id: id(), projectId, title: title.trim().slice(0, 80) || (number ? `第 ${number} 集` : `剧本 ${mine.length + 1}`), text: text.slice(0, 200_000), scenes: [], objects: [], shots: [], ratio, stale: false, createdAt: now, updatedAt: now, ...(number ? { episode: number } : {}) };
     this.store.data.scripts.unshift(script);
     this.changed(script);
     return script;
   }
 
-  update(scriptId: string, input: { title?: string; text?: string; ratio?: string }): Script {
+  update(scriptId: string, input: { title?: string; text?: string; ratio?: string; outline?: string; episode?: unknown }): Script {
     const script = this.find(scriptId);
     if (script.working) throw new RequestError(`${script.working}，等它做完再改。`);
     if (input.title?.trim()) script.title = input.title.trim().slice(0, 80);
+    if (typeof input.outline === "string") script.outline = input.outline.trim().slice(0, 2000) || undefined;
+    if (input.episode !== undefined) {
+      try {
+        script.episode = readEpisode(input.episode);
+      } catch (error) {
+        throw new RequestError((error as Error).message);
+      }
+    }
     if (input.ratio && /^\d+:\d+$/.test(input.ratio)) script.ratio = input.ratio;
     if (typeof input.text === "string" && input.text !== script.text) {
       script.text = input.text.slice(0, 200_000);
@@ -106,6 +134,7 @@ export class StoryManager {
 
   remove(scriptId: string): void {
     this.find(scriptId);
+    this.history.delete(scriptId);
     this.store.data.scripts = this.store.data.scripts.filter((s) => s.id !== scriptId);
     this.store.save();
     this.tasks.emit("change");
@@ -115,6 +144,8 @@ export class StoryManager {
   sceneOp(scriptId: string, input: Record<string, unknown>): Script {
     const script = this.find(scriptId);
     const sceneId = String(input.sceneId ?? "");
+    const label = { split: "拆开这一场", merge: "并入上一场", whole: "整篇当一场" }[String(input.op)];
+    const before = label ? this.snapshot(script) : null;
     try {
       if (input.op === "split") {
         script.scenes = splitScene(script.scenes, sceneId, Number(input.at), id());
@@ -142,6 +173,215 @@ export class StoryManager {
     } catch (error) {
       throw error instanceof StoryError ? new RequestError(error.message) : error;
     }
+    if (label && before) this.push(script, label, before);
+    this.changed(script);
+    return script;
+  }
+
+  // ---- 撤销 ----
+
+  private snapshot(script: Script) {
+    return { text: script.text, scenes: structuredClone(script.scenes), shots: structuredClone(script.shots) };
+  }
+
+  private push(script: Script, label: string, before: ReturnType<StoryManager["snapshot"]>): void {
+    const stack = this.history.get(script.id) ?? [];
+    stack.push({ label, ...before });
+    this.history.set(script.id, stack.slice(-10));
+  }
+
+  /** 每份剧本最近一步能撤销的是什么，给界面看。 */
+  undoable(): Array<{ id: string; label: string }> {
+    return [...this.history].flatMap(([scriptId, stack]) => (stack.length ? [{ id: scriptId, label: stack.at(-1)!.label }] : []));
+  }
+
+  undo(scriptId: string): Script {
+    const script = this.find(scriptId);
+    if (script.working) throw new RequestError(`${script.working}，等它做完。`);
+    const step = this.history.get(scriptId)?.pop();
+    if (!step) throw new RequestError("没有能撤销的了。");
+    script.text = step.text;
+    script.scenes = step.scenes;
+    script.shots = step.shots;
+    script.stale = false;
+    this.changed(script);
+    return script;
+  }
+
+  // ---- 版本 ----
+
+  saveVersion(scriptId: string, name: string): Script {
+    const script = this.find(scriptId);
+    if (script.working) throw new RequestError(`${script.working}，等它做完。`);
+    addVersion(script, id(), name, new Date().toISOString());
+    this.changed(script);
+    return script;
+  }
+
+  /** 恢复到一个版本。现在的样子哪个版本都没存过的话，先自动存一版，免得丢。 */
+  restoreVersion(scriptId: string, versionId: string): Script {
+    const script = this.find(scriptId);
+    if (script.working) throw new RequestError(`${script.working}，等它做完。`);
+    const version = script.versions?.find((v) => v.id === versionId);
+    if (!version) throw new RequestError("找不到这个版本。");
+    const same = (v: { text: string; scenes: unknown; shots: unknown }) => v.text === script.text && JSON.stringify(v.scenes) === JSON.stringify(script.scenes) && JSON.stringify(v.shots) === JSON.stringify(script.shots);
+    if (!script.versions!.some(same)) {
+      addVersion(script, id(), `恢复“${version.name}”之前自动存的`, new Date().toISOString());
+    }
+    this.push(script, `恢复到“${version.name}”`, this.snapshot(script));
+    script.text = version.text;
+    script.scenes = structuredClone(version.scenes);
+    script.shots = structuredClone(version.shots);
+    script.stale = false;
+    this.changed(script);
+    return script;
+  }
+
+  removeVersion(scriptId: string, versionId: string): Script {
+    const script = this.find(scriptId);
+    if (!script.versions?.some((v) => v.id === versionId)) throw new RequestError("找不到这个版本。");
+    script.versions = script.versions.filter((v) => v.id !== versionId);
+    this.changed(script);
+    return script;
+  }
+
+  // ---- 让智能体写剧本、改句子 ----
+
+  /**
+   * 让对话模型写一份剧本（原创、改编、照参考片）。原文不是空的话，先把现在的样子存成一版再换掉；
+   * 换掉以后原来的划场和镜头对不上了，清掉（都在那一版里，可以恢复）。
+   */
+  write(scriptId: string, how: string, brief: string, referenceId?: string): Script {
+    const script = this.find(scriptId);
+    if (!["original", "adapt", "reference"].includes(how)) throw new RequestError("写法只能是原创剧本、故事改编或照参考片拉片。");
+    const said = brief.trim().slice(0, 20_000);
+    if (how === "adapt" && said.length < 20) throw new RequestError("故事改编要先把故事贴进来（至少 20 个字）。");
+    if (how === "original" && !said && !script.outline?.trim()) throw new RequestError("说说要写什么，或者先写好这一集的大纲。");
+    const reference = how === "reference" ? this.store.data.references.find((r) => r.id === referenceId && r.projectId === script.projectId && r.status === "done") : undefined;
+    if (how === "reference" && !reference) throw new RequestError("先选一条拆好了的参考片（在“导演 · 拆参考片”里拆）。");
+    return this.work(script, "正在写剧本", async () => {
+      const draft = readDraft(
+        await this.ask(
+          "写一份短片剧本。",
+          writeMessages({
+            how: how as WriteHow,
+            title: script.title,
+            outline: script.outline ?? "",
+            brief: said,
+            reference: reference ? { name: reference.name, seconds: reference.seconds, cuts: reference.cuts.length, summary: reference.report?.summary ?? "", keep: reference.report?.keep ?? [] } : undefined,
+          }),
+        ),
+      );
+      if (script.text.trim()) {
+        addVersion(script, id(), "代写之前的稿子", new Date().toISOString());
+        this.push(script, "让智能体写剧本", this.snapshot(script));
+      }
+      script.text = draft;
+      script.scenes = [];
+      script.shots = [];
+      script.suggestions = [];
+      script.stale = false;
+    });
+  }
+
+  /** 让对话模型按一句要求改几句话。改动先挂着，用户一条一条接受或撤回。 */
+  suggest(scriptId: string, ask: string): Script {
+    const script = this.find(scriptId);
+    const said = ask.trim().slice(0, 500);
+    if (!said) throw new RequestError("说说想怎么改。");
+    if (!script.text.trim()) throw new RequestError("剧本还是空的。");
+    return this.work(script, "智能体在看哪几句要改", async () => {
+      const text = script.text;
+      const { suggestions, dropped } = readSuggestions(await this.ask("按要求改剧本里的几句话。", suggestMessages(text, said)), text, id, new Date().toISOString());
+      if (script.text !== text) throw new StoryError("等的时候原文被改了，这次的建议没有用上。再点一次。");
+      script.suggestions = [...(script.suggestions ?? []), ...suggestions.filter((n) => !script.suggestions?.some((o) => o.from === n.from))].slice(-20);
+      if (dropped) script.error = { message: `模型还想改 ${dropped} 处，但在原文里找不到那几句（或者没改动），没有列出来。` };
+    });
+  }
+
+  /** 接受或撤回一处改动。接受后，别的改动里原文已经找不到的一起去掉。 */
+  suggestion(scriptId: string, suggestionId: string, action: string): Script {
+    const script = this.find(scriptId);
+    if (script.working) throw new RequestError(`${script.working}，等它做完。`);
+    const found = script.suggestions?.find((s) => s.id === suggestionId);
+    if (!found) throw new RequestError("找不到这一处改动。");
+    if (action === "accept") {
+      let text: string;
+      try {
+        text = applySuggestion(script.text, found);
+      } catch (error) {
+        throw new RequestError((error as Error).message);
+      }
+      this.push(script, "接受一处改动", this.snapshot(script));
+      script.text = text;
+      // 改的是一句话，不跨段，场次范围不变；镜头的出处那一句可能对不上了，跟着换掉。
+      for (const shot of script.shots) if (shot.excerpt && shot.excerpt.includes(found.from)) shot.excerpt = shot.excerpt.replace(found.from, found.to);
+      script.suggestions = script.suggestions!.filter((s) => s.id !== suggestionId && script.text.includes(s.from));
+    } else if (action === "reject") {
+      script.suggestions = script.suggestions!.filter((s) => s.id !== suggestionId);
+    } else {
+      throw new RequestError("不认识的操作。");
+    }
+    this.changed(script);
+    return script;
+  }
+
+  // ---- 连贯性 ----
+
+  /** 按规则查一遍；要用模型、并且接了对话模型时，再让模型看一遍，结果一起记下。 */
+  continuity(scriptId: string, useModel: boolean): Script {
+    const script = this.find(scriptId);
+    if (script.shots.length < 2) throw new RequestError("至少要有两个镜头才谈得上连不连贯。");
+    const findings = continuityRules(script.shots, script.objects);
+    script.continuity = { at: new Date().toISOString(), findings, note: useModel ? undefined : "只按规则查了（人物换地方没交代、换场先给近景、相邻镜头太像），没有让模型看。" };
+    if (!useModel || !this.chatModel()) {
+      if (useModel) script.continuity.note = "没有能用的对话模型，只按规则查了。";
+      this.changed(script);
+      return script;
+    }
+    return this.work(script, "正在查连贯性", async () => {
+      const shots = script.shots;
+      const title = (sceneId: string) => script.scenes.find((s) => s.id === sceneId)?.title ?? "";
+      const reply = await this.ask("检查镜头表的连贯性。", continuityMessages(shots, script.objects, title));
+      const { findings: more, dropped } = readContinuity(reply, shots.length);
+      const all = [...findings, ...more.filter((m) => !findings.some((f) => f.from === m.from && f.to === m.to && f.problem === m.problem))];
+      script.continuity = { at: new Date().toISOString(), findings: all.sort((a, b) => a.from - b.from || a.to - b.to), model: this.chatModel()?.model.name, note: dropped ? `模型还说了 ${dropped} 条，镜号对不上，没有列出来。` : undefined };
+    });
+  }
+
+  /** 在一个镜头后面加一个过渡镜头，画面先写上要交代的事，用户再改。 */
+  addTransition(scriptId: string, afterShotId: string, note: string): Script {
+    const script = this.find(scriptId);
+    const after = this.shot(script, afterShotId);
+    const next = script.shots[script.shots.indexOf(after) + 1];
+    const said = note.trim().slice(0, 200);
+    const shot: Shot = {
+      id: id(),
+      sceneId: after.sceneId,
+      excerpt: "",
+      description: said ? `交代：${said}` : `从“${after.description.slice(0, 30)}”过渡到“${(next?.description ?? "").slice(0, 30)}”`,
+      size: "全景",
+      camera: "static",
+      objectIds: [...new Set([...after.objectIds, ...(next?.objectIds ?? [])])],
+      line: "",
+      seconds: 2,
+      acceptance: [],
+      kind: "transition",
+    };
+    script.shots.splice(script.shots.indexOf(after) + 1, 0, shot);
+    this.changed(script);
+    return script;
+  }
+
+  /** 加一个动效块镜头（标题、章节卡、片尾这类），排在这一场的最后。 */
+  addMotionShot(scriptId: string, sceneId: string, blockId: string): Script {
+    const script = this.find(scriptId);
+    if (!script.scenes.some((s) => s.id === sceneId)) throw new RequestError("找不到这一场。");
+    const block = MOTION_BLOCKS.find((b) => b.id === blockId);
+    if (!block) throw new RequestError("没有这个动效块。");
+    const shot: Shot = { id: id(), sceneId, excerpt: "", description: block.label, size: "空镜", camera: "static", objectIds: [], line: "", seconds: block.seconds, acceptance: [], kind: "motion", motion: { block: block.id, params: readMotionParams(block.id, {}) } };
+    const lastOfScene = script.shots.map((s) => s.sceneId).lastIndexOf(sceneId);
+    script.shots.splice(lastOfScene < 0 ? this.insertIndex(script, sceneId, script.shots) : lastOfScene + 1, 0, shot);
     this.changed(script);
     return script;
   }
@@ -190,6 +430,7 @@ export class StoryManager {
       const text = script.text;
       const scenes = readDivision(await this.ask("把一份剧本划成场。", divideMessages(text)), count);
       if (script.text !== text) throw new StoryError("划场的时候原文被改了，这次的结果没有用上。再点一次。");
+      if (script.scenes.length) this.push(script, "智能划场", this.snapshot(script));
       // 重新划场后，原来的镜头对不上新的场了，清掉。已经生成的图还在任务里。
       script.scenes = scenes.map((s) => ({ ...s, id: id(), note: "" }));
       script.shots = [];
@@ -317,6 +558,23 @@ export class StoryManager {
     const script = this.find(scriptId);
     const shot = this.shot(script, shotId);
     if (typeof input.description === "string") shot.description = input.description.slice(0, 1000);
+    if (input.motion !== undefined) {
+      if (shot.kind !== "motion" || !shot.motion) throw new RequestError("这不是动效块镜头。");
+      const asked = (typeof input.motion === "object" && input.motion !== null ? input.motion : {}) as Record<string, unknown>;
+      if (asked.params !== undefined) {
+        const params = readMotionParams(shot.motion.block, asked.params);
+        // 内容改了，之前渲染的就不算数了。
+        if (JSON.stringify(params) !== JSON.stringify(shot.motion.params)) shot.motion = { block: shot.motion.block, params };
+      }
+      if (asked.url !== undefined) {
+        const url = typeof asked.url === "string" ? asked.url : "";
+        const seconds = Number(asked.seconds);
+        if (!/^\/media\/motion-[A-Za-z0-9-]+\.webm$/.test(url) || !existsSync(join(this.store.mediaDir, url.slice("/media/".length)))) throw new RequestError("渲染好的动效文件找不到。");
+        if (!Number.isFinite(seconds) || seconds <= 0 || seconds > 120) throw new RequestError("动效的时长不对。");
+        shot.motion = { ...shot.motion, url, seconds: Math.round(seconds * 100) / 100 };
+        shot.seconds = Math.min(120, Math.max(1, Math.round(seconds)));
+      }
+    }
     if (typeof input.line === "string") shot.line = input.line.slice(0, 500);
     if ((SHOT_SIZES as readonly string[]).includes(input.size as string)) shot.size = input.size as ShotSize;
     if (CAMERA_MOVES.some((c) => c.id === input.camera)) shot.camera = input.camera as string;
@@ -357,6 +615,7 @@ export class StoryManager {
   keyframe(scriptId: string, shotId: string, count = 1): Task {
     const script = this.find(scriptId);
     const shot = this.shot(script, shotId);
+    if (shot.kind === "motion") throw new RequestError("动效块镜头不出关键帧，在镜头里点“渲染”。");
     if (!shot.description.trim()) throw new RequestError("这个镜头还没写画面。");
     const assetIds = shot.objectIds.flatMap((o) => script.objects.find((x) => x.id === o)?.assetId ?? []);
     const task = this.tasks.createImage({ prompt: shotPrompt(shot), ratio: script.ratio, count, modelId: "auto", rewrite: true, assetIds, ...(shot.looks ? { looks: shot.looks } : {}) }, { projectId: script.projectId });

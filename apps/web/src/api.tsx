@@ -42,6 +42,8 @@ export interface AppState {
   canvasRuns: string[];
   /** 现在可以撤销的画布。 */
   canvasUndo: string[];
+  /** 现在可以撤销的剧本，和撤销的是哪一步。 */
+  scriptUndo: Array<{ id: string; label: string }>;
   assistantModelId: string | null;
 }
 
