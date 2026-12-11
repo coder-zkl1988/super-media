@@ -4,7 +4,7 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "
 import { basename, extname, join, resolve } from "node:path";
 import { BUNDLE_LIMIT, exportProject, importProject } from "./bundle";
 import { readJson } from "./web";
-import { CAMERA_EFFECTS, CHARACTER_VIEWS, COPY_LOOK_PROMPT, readParts, type CharacterViewId, mergeAssetFields, mergeDirection, musicBriefMessages, readDirection, readLyrics, readMusicBrief } from "@super-media/core";
+import { CAMERA_EFFECTS, CHARACTER_VIEWS, COPY_LOOK_PROMPT, chainMoves, moveMessages, readMoveSteps, readParts, type CharacterViewId, mergeAssetFields, mergeDirection, musicBriefMessages, readDirection, readLyrics, readMusicBrief } from "@super-media/core";
 import {
   MODES_BY_CATEGORY,
   PROJECT_STATUS,
@@ -468,6 +468,31 @@ export function createApp(options: AppOptions): { server: Server; store: Store; 
     const reply = (await chat({ baseUrl: provider.baseUrl, apiKey }, model.name, [{ role: "user", content }], { timeoutMs: 120_000 })).text;
     const brief = read(() => readMusicBrief(reply));
     return { ...brief, seconds: Math.min(180, Math.max(5, Math.round(info.seconds))), model: model.name, frames: frames.length };
+  });
+  /**
+   * 3D 导演台的“说一句话让镜头自己走”：对话模型只负责把这句话拆成几步现成的运镜（推、拉、环绕、升降、横移、停住），
+   * 路径是本机按这几步从现在的机位算出来的，模型不直接给坐标。
+   */
+  on("POST", "/api/stage/move", async ({ body }) => {
+    const input = asObject(body);
+    const said = text(input.text);
+    if (!said) throw new RequestError("说一句镜头怎么走，比如“先慢慢推近，再绕到左边”。");
+    if (said.length > 200) throw new RequestError("这句话太长了，200 字以内。");
+    const camera = asObject(input.camera);
+    const vec3 = (v: unknown): [number, number, number] | null => (Array.isArray(v) && v.length === 3 && v.every((n) => typeof n === "number" && Number.isFinite(n)) ? [v[0], v[1], v[2]] : null);
+    const p = vec3(camera.p);
+    const target = vec3(camera.target);
+    const fov = typeof camera.fov === "number" && Number.isFinite(camera.fov) ? Math.min(100, Math.max(5, camera.fov)) : 38;
+    if (!p || !target) throw new RequestError("机位的坐标不对。");
+    const seconds = typeof input.seconds === "number" && Number.isFinite(input.seconds) ? Math.min(30, Math.max(1, input.seconds)) : 6;
+    const { models, settings, providers } = store.data;
+    const model = selectModel(models, { category: "chat", mode: "text", preference: settings.preference.chat }).chosen?.model;
+    const provider = model && providers.find((x) => x.id === model.providerId);
+    const apiKey = model && store.key(model.providerId);
+    if (!model || !provider || !apiKey) throw new RequestError("说一句话让镜头自己走，要一个对话模型。去“设置 · 模型与接口”接一个。");
+    const reply = (await chat({ baseUrl: provider.baseUrl, apiKey }, model.name, [{ role: "user", content: moveMessages(said, seconds) }], { timeoutMs: 60_000 })).text;
+    const steps = read(() => readMoveSteps(reply));
+    return { steps, path: chainMoves(steps, { p, target, fov }), model: model.name };
   });
   /** 人声粗分（只用 ffmpeg，见 timeline.separate）。 */
   on("POST", "/api/audio-tools/separate", async ({ body }) => timelines.separate(text(asObject(body).src)));
